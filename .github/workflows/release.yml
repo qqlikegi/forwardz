@@ -40,8 +40,8 @@ jobs:
           cache-dependency-path: agent/go.sum
       - name: Test (agent/x)
         if: matrix.arch == 'amd64'
-        working-directory: agent/x
-        run: go test -v -race ./hop/... ./selector/... ./chain/...
+        working-directory: agent
+        run: go test -v -race github.com/qqlikegi/forwardz/agent/x/hop github.com/qqlikegi/forwardz/agent/x/selector github.com/qqlikegi/forwardz/agent/x/chain
       - name: Build
         working-directory: agent
         env:

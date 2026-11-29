@@ -42,8 +42,11 @@ func (m *failMarker) Time() time.Time {
 	if m == nil {
 		return time.Time{}
 	}
-
-	return time.Unix(atomic.LoadInt64(&m.failTime), 0)
+	ns := atomic.LoadInt64(&m.failTime)
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 func (m *failMarker) Count() int64 {
@@ -60,7 +63,7 @@ func (m *failMarker) Mark() {
 	}
 
 	atomic.AddInt64(&m.failCount, 1)
-	atomic.StoreInt64(&m.failTime, time.Now().Unix())
+	atomic.StoreInt64(&m.failTime, time.Now().UnixNano())
 }
 
 func (m *failMarker) Reset() {
