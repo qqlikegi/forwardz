@@ -84,6 +84,18 @@ function tunnelEntryRetries(db: PanelDB, tunnel: TunnelRow): number {
   return chainRetries(next.length);
 }
 
+function isTunnelBlockedByPause(
+  db: PanelDB,
+  tunnel: TunnelRow,
+  pausedMap: Record<number, number>,
+  nowMs: number,
+): boolean {
+  if (tunnel.type !== 2) return false;
+  const { inNodes, hops, outNodes } = groupChains(db.listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.id));
+  const stages = [inNodes, ...hops, outNodes].filter((s) => s.length > 0);
+  return stages.some((s) => s.every((ct) => isNodePaused(pausedMap, ct.nodeId, nowMs)));
+}
+
 function ownForward(db: PanelDB, id: number, a: Actor): ForwardRow | null {
   const f = db.getForward(id);
   if (!f || (a.roleId !== 0 && a.userId !== f.userId)) return null;
@@ -305,7 +317,9 @@ export async function handleForwardCreate(
         deps.db.sql.exec("DELETE FROM forward WHERE id = ?", id);
         return fail(r.msg);
       }
-      if (isNodePaused(loadNodePauseMap(deps.db), node.id)) {
+      const pausedMap = loadNodePauseMap(deps.db);
+      const pauseNow = Date.now();
+      if (isNodePaused(pausedMap, node.id, pauseNow) || isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)) {
         await agentPauseResume(deps.messenger, node.id, svcName, "PauseService");
       }
       okNodes.push(node.id);
@@ -401,7 +415,13 @@ export async function applyForwardUpdate(
         p,
       );
     }
-    if (wasPaused || isNodePaused(loadNodePauseMap(deps.db), node.id)) {
+    const pausedMap = loadNodePauseMap(deps.db);
+    const pauseNow = Date.now();
+    if (
+      wasPaused ||
+      isNodePaused(pausedMap, node.id, pauseNow) ||
+      isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)
+    ) {
       await agentPauseResume(deps.messenger, node.id, svcName, "PauseService");
     }
   }
@@ -555,11 +575,12 @@ export async function changeForwardStatus(
 
   const pausedMap = loadNodePauseMap(deps.db);
   const nowMs = Date.now();
+  const tunnelPaused = isTunnelBlockedByPause(deps.db, tunnel, pausedMap, nowMs);
   const svcName = serviceName(f.id, f.userId, ut);
   for (const ct of deps.db.entryChains(tunnel.id)) {
     const node = deps.db.getNode(ct.nodeId);
     if (!node) return fail("部分节点不存在");
-    if (target === 1 && isNodePaused(pausedMap, node.id, nowMs)) {
+    if (target === 1 && (isNodePaused(pausedMap, node.id, nowMs) || tunnelPaused)) {
       continue;
     }
     const r = await agentPauseResume(deps.messenger, node.id, svcName, method);
@@ -632,18 +653,23 @@ function recordForwardDiagnoseLatencySample(
   forwardId: number,
   results: DiagResult[],
 ): void {
-  // 仅取最后一跳（出口/入口 -> 目标落地地址），排除隧道内部中转段
+  // 仅取最后一跳（出口/入口 -> 目标落地地址），排除隧道内部中转段与已暂停冗余节点
   const destResults = results.filter((r) => r.toChainType === null || r.toChainType === undefined);
   if (destResults.length === 0) return;
-  const okList = destResults.filter((r) => r.success && r.averageTime >= 0);
+  const activeDest = destResults.filter((r) => !r.paused);
+  if (activeDest.length === 0) {
+    recordLatencySamples(db, [{ key: `f:${forwardId}`, ms: -1, loss: 100, ok: false }]);
+    return;
+  }
+  const okList = activeDest.filter((r) => r.success && r.averageTime >= 0);
   if (okList.length === 0) {
     recordLatencySamples(db, [{ key: `f:${forwardId}`, ms: -1, loss: 100, ok: false }]);
     return;
   }
   const avgMs = okList.reduce((s, r) => s + r.averageTime, 0) / okList.length;
   const avgLoss =
-    destResults.reduce((s, r) => s + (r.success ? clampLoss(r.packetLoss) : 100), 0) /
-    destResults.length;
+    activeDest.reduce((s, r) => s + (r.success ? clampLoss(r.packetLoss) : 100), 0) /
+    activeDest.length;
   recordLatencySamples(db, [{ key: `f:${forwardId}`, ms: avgMs, loss: avgLoss, ok: true }]);
 }
 

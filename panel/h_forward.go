@@ -42,6 +42,38 @@ func tunnelEntryRetries(tunnel *Tunnel) int {
 	return chainRetries(len(next))
 }
 
+func isTunnelBlockedByPause(tunnel *Tunnel, pausedMap map[int64]int64, now int64) bool {
+	if tunnel == nil || tunnel.Type != 2 {
+		return false
+	}
+	in, hops, outs := groupChains(listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.ID))
+	stages := [][]*ChainTunnel{in}
+	for _, h := range hops {
+		if len(h) > 0 {
+			stages = append(stages, h)
+		}
+	}
+	if len(outs) > 0 {
+		stages = append(stages, outs)
+	}
+	for _, st := range stages {
+		if len(st) == 0 {
+			continue
+		}
+		allPaused := true
+		for _, ct := range st {
+			if !isNodePaused(pausedMap, ct.NodeID, now) {
+				allPaused = false
+				break
+			}
+		}
+		if allPaused {
+			return true
+		}
+	}
+	return false
+}
+
 // ownForward 查询转发；普通用户只能操作自己的转发
 func ownForward(id int64, a actor) *Forward {
 	f := getForward(id)
@@ -282,7 +314,9 @@ func forwardCreate(c *Ctx) any {
 			mustExec("DELETE FROM forward WHERE id = ?", id)
 			return fail(r.Msg)
 		}
-		if isNodePaused(loadNodePauseMap(), node.ID, nowMs()) {
+		pausedMap := loadNodePauseMap()
+		pauseNow := nowMs()
+		if isNodePaused(pausedMap, node.ID, pauseNow) || isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
 			agentPauseResume(node.ID, name, "PauseService")
 		}
 		okNodes = append(okNodes, node.ID)
@@ -408,7 +442,9 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64) string {
 		} else {
 			mustExec("INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)", f.ID, node.ID, ct.port())
 		}
-		if wasPaused || isNodePaused(loadNodePauseMap(), node.ID, nowMs()) {
+		pausedMap := loadNodePauseMap()
+		pauseNow := nowMs()
+		if wasPaused || isNodePaused(pausedMap, node.ID, pauseNow) || isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
 			agentPauseResume(node.ID, name, "PauseService")
 		}
 	}
@@ -516,13 +552,14 @@ func changeForwardStatus(c *Ctx, id int64, target int64, method string) any {
 	}
 	pausedMap := loadNodePauseMap()
 	now := nowMs()
+	tunnelPaused := isTunnelBlockedByPause(tunnel, pausedMap, now)
 	name := serviceName(f.ID, f.UserID, ut)
 	for _, ct := range entryChains(tunnel.ID) {
 		node := getNode(ct.NodeID)
 		if node == nil {
 			return fail("部分节点不存在")
 		}
-		if target == 1 && isNodePaused(pausedMap, node.ID, now) {
+		if target == 1 && (isNodePaused(pausedMap, node.ID, now) || tunnelPaused) {
 			continue
 		}
 		if r := agentPauseResume(node.ID, name, method); !r.ok() {

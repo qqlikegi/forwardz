@@ -101,6 +101,8 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 
 	// 隧道转发：入口/中间跳的转发链，中间跳/出口的监听服务
 	entryRetriesByTunnel := map[int64]int{}
+	// 若隧道转发的任一阶段（入口 / 任一中间跳 / 出口）所有节点均已暂停，则整条隧道无可用路径，入口转发同步跟随暂停
+	tunnelBlockedByPause := map[int64]bool{}
 	for tid, chains := range chainsByTunnel {
 		t := tunnels[tid]
 		if t == nil || t.Type != 2 {
@@ -109,6 +111,29 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 		in, hops, outs := groupChains(chains)
 		if !allExist(outs) {
 			continue
+		}
+		stages := [][]*ChainTunnel{in}
+		for _, h := range hops {
+			if len(h) > 0 {
+				stages = append(stages, h)
+			}
+		}
+		stages = append(stages, outs)
+		for _, st := range stages {
+			if len(st) == 0 {
+				continue
+			}
+			allPaused := true
+			for _, ct := range st {
+				if !nodeIsPaused(ct.NodeID) {
+					allPaused = false
+					break
+				}
+			}
+			if allPaused {
+				tunnelBlockedByPause[tid] = true
+				break
+			}
 		}
 		nextOf := func(i int) []*ChainTunnel { // 第 i 跳（-1 为入口）的下一跳
 			if i+1 < len(hops) {
@@ -206,10 +231,11 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 				continue
 			}
 			nodePaused := nodeIsPaused(ct.NodeID)
+			tunnelPaused := tunnelBlockedByPause[f.TunnelID]
 			for _, svc := range forwardServicesData(name, limiter, node, f, port, t, retries) {
 				n := svc["name"].(string)
 				s.services[n] = svc
-				s.paused[n] = f.Status == 0 || nodePaused
+				s.paused[n] = f.Status == 0 || nodePaused || tunnelPaused
 			}
 		}
 	}

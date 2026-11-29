@@ -385,6 +385,7 @@ type diagResult struct {
 	TargetPort    int64   `json:"targetPort"`
 	Description   string  `json:"description"`
 	Success       bool    `json:"success"`
+	Paused        bool    `json:"paused,omitempty"`
 	Message       string  `json:"message"`
 	AverageTime   float64 `json:"averageTime"`
 	PacketLoss    float64 `json:"packetLoss"`
@@ -422,145 +423,98 @@ func tcpPing(node *Node, ip string, port int64, desc string) *diagResult {
 	return res
 }
 
-// diagnoseChain 诊断入口 -> 中间跳 -> 出口之间的连通性；已暂停（拟关机）节点不参与探测
+// diagnoseChain 诊断入口 -> 中间跳 -> 出口之间的连通性；已暂停（拟关机）节点直接返回 paused=true 已暂停标识且不发探测
 func diagnoseChain(tunnel *Tunnel, chains []*ChainTunnel, endpoints func(n *Node, from int64) []*diagResult) []*diagResult {
 	in, hops, out := groupChains(chains)
 	pausedMap := loadNodePauseMap()
 	now := nowMs()
-	filterActive := func(list []*ChainTunnel) []*ChainTunnel {
-		var active []*ChainTunnel
-		for _, ct := range list {
-			if !isNodePaused(pausedMap, ct.NodeID, now) {
-				active = append(active, ct)
-			}
-		}
-		return active
-	}
-	pausedDiag := func(n *Node, fromType int64, fromInx *int64, toType *int64, toInx *int64, desc string, port int64) *diagResult {
+	isPaused := func(nid int64) bool { return isNodePaused(pausedMap, nid, now) }
+	pausedDiag := func(n *Node, targetIP string, targetPort int64, fromType int64, fromInx *int64, toType *int64, toInx *int64, desc string) *diagResult {
 		return &diagResult{
-			NodeID: n.ID, NodeName: n.Name, TargetIP: n.ServerIP, TargetPort: port,
-			Description: desc, Success: false, Message: "节点已暂停（拟关机），已跳过探测",
-			AverageTime: -1, PacketLoss: 100, Timestamp: now,
+			NodeID: n.ID, NodeName: n.Name, TargetIP: targetIP, TargetPort: targetPort,
+			Description: desc, Success: false, Paused: true,
+			Message: "节点已暂停（拟关机），流量已自动摘除",
+			AverageTime: -1, PacketLoss: 0, Timestamp: now,
 			FromChainType: i64(fromType), FromInx: fromInx, ToChainType: toType, ToInx: toInx,
 		}
 	}
 
 	results := []*diagResult{}
 	if tunnel.Type == 1 {
-		activeIn := filterActive(in)
-		if len(activeIn) == 0 {
-			for _, ct := range in {
-				if n := getNode(ct.NodeID); n != nil {
-					results = append(results, pausedDiag(n, 1, nil, nil, nil, "入口("+n.Name+")", 0))
-				}
+		for _, ct := range in {
+			n := getNode(ct.NodeID)
+			if n == nil {
+				continue
 			}
-			return results
-		}
-		for _, ct := range activeIn {
-			if n := getNode(ct.NodeID); n != nil {
+			if isPaused(n.ID) {
+				results = append(results, pausedDiag(n, n.ServerIP, 0, 1, nil, nil, nil, "入口("+n.Name+")->目标"))
+			} else {
 				results = append(results, endpoints(n, 1)...)
 			}
 		}
 		return results
 	}
 
-	activeIn := filterActive(in)
-	activeHops := make([][]*ChainTunnel, len(hops))
-	for i, h := range hops {
-		activeHops[i] = filterActive(h)
-	}
-	activeOut := filterActive(out)
-
 	link := func(from *Node, fromType int64, fromInx *int64, to *ChainTunnel, toType int64, desc string) {
 		toNode := getNode(to.NodeID)
 		if toNode == nil {
 			return
 		}
-		r := tcpPing(from, toNode.ServerIP, to.port(), fmt.Sprintf(desc, toNode.Name))
-		r.FromChainType, r.FromInx, r.ToChainType = i64(fromType), fromInx, i64(toType)
+		fullDesc := fmt.Sprintf(desc, toNode.Name)
+		var toInx *int64
 		if toType == 2 {
-			r.ToInx = to.Inx
+			toInx = to.Inx
 		}
+		if isPaused(from.ID) || isPaused(toNode.ID) {
+			results = append(results, pausedDiag(from, toNode.ServerIP, to.port(), fromType, fromInx, i64(toType), toInx, fullDesc))
+			return
+		}
+		r := tcpPing(from, toNode.ServerIP, to.port(), fullDesc)
+		r.FromChainType, r.FromInx, r.ToChainType, r.ToInx = i64(fromType), fromInx, i64(toType), toInx
 		results = append(results, r)
 	}
 
-	if len(activeIn) == 0 {
-		toType := i64(3)
+	for _, ct := range in {
+		from := getNode(ct.NodeID)
+		if from == nil {
+			continue
+		}
 		if len(hops) > 0 {
-			toType = i64(2)
-		}
-		for _, ct := range in {
-			if n := getNode(ct.NodeID); n != nil {
-				results = append(results, pausedDiag(n, 1, nil, toType, nil, "入口("+n.Name+")", 0))
+			for _, to := range hops[0] {
+				link(from, 1, nil, to, 2, "入口("+from.Name+")->第1跳(%s)")
 			}
-		}
-	} else {
-		firstTargets, firstRaw, firstToType, firstLabel := activeOut, out, int64(3), "出口"
-		if len(hops) > 0 {
-			firstTargets, firstRaw, firstToType, firstLabel = activeHops[0], hops[0], 2, "第1跳"
-		}
-		for _, ct := range activeIn {
-			from := getNode(ct.NodeID)
-			if from == nil {
-				continue
-			}
-			if len(firstTargets) > 0 {
-				for _, to := range firstTargets {
-					link(from, 1, nil, to, firstToType, "入口("+from.Name+")->"+firstLabel+"(%s)")
-				}
-			} else {
-				for _, to := range firstRaw {
-					if toNode := getNode(to.NodeID); toNode != nil {
-						var toInx *int64
-						if firstToType == 2 {
-							toInx = to.Inx
-						}
-						results = append(results, pausedDiag(toNode, 1, nil, i64(firstToType), toInx, "入口("+from.Name+")->"+firstLabel+"("+toNode.Name+")", to.port()))
-					}
-				}
+		} else {
+			for _, to := range out {
+				link(from, 1, nil, to, 3, "入口("+from.Name+")->出口(%s)")
 			}
 		}
 	}
-
-	for i := range hops {
-		nextTargets, nextRaw, nextType, nextLabel := activeOut, out, int64(3), "出口"
-		if i+1 < len(hops) {
-			nextTargets, nextRaw, nextType, nextLabel = activeHops[i+1], hops[i+1], 2, fmt.Sprintf("第%d跳", i+2)
-		}
-		for _, cur := range activeHops[i] {
+	for i, hop := range hops {
+		for _, cur := range hop {
 			from := getNode(cur.NodeID)
 			if from == nil {
 				continue
 			}
-			if len(nextTargets) > 0 {
-				for _, to := range nextTargets {
-					link(from, 2, cur.Inx, to, nextType, fmt.Sprintf("第%d跳(%s)->%s", i+1, from.Name, nextLabel)+"(%s)")
+			if i+1 < len(hops) {
+				for _, to := range hops[i+1] {
+					link(from, 2, cur.Inx, to, 2, fmt.Sprintf("第%d跳(%s)->第%d跳", i+1, from.Name, i+2)+"(%s)")
 				}
 			} else {
-				for _, to := range nextRaw {
-					if toNode := getNode(to.NodeID); toNode != nil {
-						var toInx *int64
-						if nextType == 2 {
-							toInx = to.Inx
-						}
-						results = append(results, pausedDiag(toNode, 2, cur.Inx, i64(nextType), toInx, fmt.Sprintf("第%d跳(%s)->%s(%s)", i+1, from.Name, nextLabel, toNode.Name), to.port()))
-					}
+				for _, to := range out {
+					link(from, 2, cur.Inx, to, 3, fmt.Sprintf("第%d跳(%s)->出口", i+1, from.Name)+"(%s)")
 				}
 			}
 		}
 	}
-
-	if len(activeOut) == 0 {
-		for _, ct := range out {
-			if n := getNode(ct.NodeID); n != nil {
-				results = append(results, pausedDiag(n, 3, nil, nil, nil, "出口("+n.Name+")", 0))
-			}
+	for _, ct := range out {
+		n := getNode(ct.NodeID)
+		if n == nil {
+			continue
 		}
-	} else {
-		for _, ct := range activeOut {
-			if n := getNode(ct.NodeID); n != nil {
-				results = append(results, endpoints(n, 3)...)
-			}
+		if isPaused(n.ID) {
+			results = append(results, pausedDiag(n, n.ServerIP, ct.port(), 3, nil, nil, nil, "出口("+n.Name+")->外网/目标"))
+		} else {
+			results = append(results, endpoints(n, 3)...)
 		}
 	}
 	return results

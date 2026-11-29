@@ -397,8 +397,12 @@ func recordDiagnoseLatencySample(tunnel *Tunnel, results []*diagResult) {
 		survival := 1.0
 		for _, k := range order {
 			st := stages[k]
-			okSum, okCnt, lossSum := 0.0, 0, 0.0
+			okSum, okCnt, lossSum, activeCnt := 0.0, 0, 0.0, 0
 			for _, r := range st {
+				if r.Paused {
+					continue
+				}
+				activeCnt++
 				if r.Success && r.AverageTime >= 0 {
 					okSum += r.AverageTime
 					okCnt++
@@ -407,20 +411,24 @@ func recordDiagnoseLatencySample(tunnel *Tunnel, results []*diagResult) {
 					lossSum += 100
 				}
 			}
-			if okCnt == 0 {
+			if activeCnt == 0 || okCnt == 0 {
 				saveLatencyRow(tunnel.ID, -1, 100, false)
 				return
 			}
 			totalMs += okSum / float64(okCnt)
-			stageLoss := lossSum / float64(len(st))
+			stageLoss := lossSum / float64(activeCnt)
 			survival *= 1 - clampLoss(stageLoss)/100.0
 		}
 		saveLatencyRow(tunnel.ID, totalMs, (1-survival)*100, true)
 		return
 	}
 
-	okSum, okCnt, lossSum := 0.0, 0, 0.0
+	okSum, okCnt, lossSum, activeCnt := 0.0, 0, 0.0, 0
 	for _, r := range links {
+		if r.Paused {
+			continue
+		}
+		activeCnt++
 		if r.Success && r.AverageTime >= 0 {
 			okSum += r.AverageTime
 			okCnt++
@@ -429,11 +437,11 @@ func recordDiagnoseLatencySample(tunnel *Tunnel, results []*diagResult) {
 			lossSum += 100
 		}
 	}
-	if okCnt == 0 {
+	if activeCnt == 0 || okCnt == 0 {
 		saveLatencyRow(tunnel.ID, -1, 100, false)
 		return
 	}
-	saveLatencyRow(tunnel.ID, okSum/float64(okCnt), lossSum/float64(len(links)), true)
+	saveLatencyRow(tunnel.ID, okSum/float64(okCnt), lossSum/float64(activeCnt), true)
 }
 
 type quickPingRes struct {
@@ -711,8 +719,12 @@ func recordForwardDiagnoseLatencySample(forwardID int64, results []*diagResult) 
 	if len(dest) == 0 {
 		return
 	}
-	okSum, okCnt, lossSum := 0.0, 0, 0.0
+	okSum, okCnt, lossSum, activeCnt := 0.0, 0, 0.0, 0
 	for _, r := range dest {
+		if r.Paused {
+			continue
+		}
+		activeCnt++
 		if r.Success && r.AverageTime >= 0 {
 			okSum += r.AverageTime
 			okCnt++
@@ -721,11 +733,11 @@ func recordForwardDiagnoseLatencySample(forwardID int64, results []*diagResult) 
 			lossSum += 100
 		}
 	}
-	if okCnt == 0 {
+	if activeCnt == 0 || okCnt == 0 {
 		saveForwardLatencyRow(forwardID, -1, 100, false)
 		return
 	}
-	saveForwardLatencyRow(forwardID, okSum/float64(okCnt), lossSum/float64(len(dest)), true)
+	saveForwardLatencyRow(forwardID, okSum/float64(okCnt), lossSum/float64(activeCnt), true)
 }
 
 func probeForwardLatencySample(f *Forward, fastMode bool, cache *batchPingCache) *latencySampleInput {

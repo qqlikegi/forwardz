@@ -83,11 +83,17 @@ export function desiredStates(
 
   // 1. 隧道转发链 & 监听服务
   const entryRetriesByTunnel = new Map<number, number>();
+  // 若隧道转发的任一阶段（入口 / 任一中间跳 / 出口）所有节点均已暂停，则整条隧道无可用路径，入口转发同步跟随暂停
+  const tunnelBlockedByPause = new Set<number>();
   for (const [tid, chains] of chainsByTunnel.entries()) {
     const t = tunnels.get(tid);
     if (!t || t.type !== 2) continue;
     const { inNodes, hops, outNodes } = groupChains(chains);
     if (!allExist(outNodes)) continue;
+    const allStages = [inNodes, ...hops, outNodes].filter((s) => s.length > 0);
+    if (allStages.some((s) => s.every((ct) => nodeIsPaused(ct.nodeId)))) {
+      tunnelBlockedByPause.add(tid);
+    }
     const nextOf = (i: number): ChainTunnelRow[] =>
       i + 1 < hops.length ? hops[i + 1] : outNodes;
 
@@ -172,10 +178,11 @@ export function desiredStates(
       const port = portsByForward.get(f.id)?.get(ct.nodeId);
       if (!s || !node || port === undefined) continue;
       const nodePaused = nodeIsPaused(ct.nodeId);
+      const tunnelPaused = tunnelBlockedByPause.has(f.tunnelId);
       for (const svc of forwardServicesData(name, limiter, node, f, port, t, retries)) {
         const n = String(svc.name);
         s.services.set(n, svc);
-        s.paused.set(n, f.status === 0 || nodePaused);
+        s.paused.set(n, f.status === 0 || nodePaused || tunnelPaused);
       }
     }
   }

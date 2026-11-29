@@ -98,6 +98,7 @@ interface DiagnosisResult {
   timestamp: number;
   results: Array<{
     success: boolean;
+    paused?: boolean;
     description: string;
     nodeName: string;
     nodeId: string;
@@ -2118,24 +2119,39 @@ export default function ForwardPage() {
                   ) : diagnosisResult ? (
                     <div className="space-y-4">
                       {/* 统计摘要 */}
-                      <div className="grid grid-cols-3 gap-3">
-                        <div className="text-center p-3 bg-default-100 dark:bg-gray-800 rounded-lg border border-divider">
-                          <div className="text-2xl font-bold text-foreground">{diagnosisResult.results.length}</div>
-                          <div className="text-xs text-default-500 mt-1">总测试数</div>
-                        </div>
-                        <div className="text-center p-3 bg-success-50 dark:bg-success-900/20 rounded-lg border border-success-200 dark:border-success-700">
-                          <div className="text-2xl font-bold text-success-600 dark:text-success-400">
-                            {diagnosisResult.results.filter(r => r.success).length}
+                      {(() => {
+                        const pausedCount = diagnosisResult.results.filter(r => r.paused).length;
+                        const successCount = diagnosisResult.results.filter(r => r.success).length;
+                        const failedCount = diagnosisResult.results.filter(r => !r.success && !r.paused).length;
+                        return (
+                          <div className={`grid ${pausedCount > 0 ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'} gap-3`}>
+                            <div className="text-center p-3 bg-default-100 dark:bg-gray-800 rounded-lg border border-divider">
+                              <div className="text-2xl font-bold text-foreground">{diagnosisResult.results.length}</div>
+                              <div className="text-xs text-default-500 mt-1">总测试数</div>
+                            </div>
+                            <div className="text-center p-3 bg-success-50 dark:bg-success-900/20 rounded-lg border border-success-200 dark:border-success-700">
+                              <div className="text-2xl font-bold text-success-600 dark:text-success-400">
+                                {successCount}
+                              </div>
+                              <div className="text-xs text-success-600 dark:text-success-400/80 mt-1">成功</div>
+                            </div>
+                            {pausedCount > 0 && (
+                              <div className="text-center p-3 bg-warning-50 dark:bg-warning-900/20 rounded-lg border border-warning-200 dark:border-warning-700">
+                                <div className="text-2xl font-bold text-warning-600 dark:text-warning-400">
+                                  {pausedCount}
+                                </div>
+                                <div className="text-xs text-warning-600 dark:text-warning-400/80 mt-1">已暂停</div>
+                              </div>
+                            )}
+                            <div className="text-center p-3 bg-danger-50 dark:bg-danger-900/20 rounded-lg border border-danger-200 dark:border-danger-700">
+                              <div className="text-2xl font-bold text-danger-600 dark:text-danger-400">
+                                {failedCount}
+                              </div>
+                              <div className="text-xs text-danger-600 dark:text-danger-400/80 mt-1">失败</div>
+                            </div>
                           </div>
-                          <div className="text-xs text-success-600 dark:text-success-400/80 mt-1">成功</div>
-                        </div>
-                        <div className="text-center p-3 bg-danger-50 dark:bg-danger-900/20 rounded-lg border border-danger-200 dark:border-danger-700">
-                          <div className="text-2xl font-bold text-danger-600 dark:text-danger-400">
-                            {diagnosisResult.results.filter(r => !r.success).length}
-                          </div>
-                          <div className="text-xs text-danger-600 dark:text-danger-400/80 mt-1">失败</div>
-                        </div>
-                      </div>
+                        );
+                      })()}
 
                       {/* 桌面端表格展示 */}
                       <div className="hidden md:block space-y-3">
@@ -2178,36 +2194,47 @@ export default function ForwardPage() {
                                   <tbody className="divide-y divide-divider bg-white dark:bg-gray-800">
                                     {results.map((result, index) => {
                               const quality = getQualityDisplay(result.averageTime, result.packetLoss);
+                              const targetLabel = result.targetPort ? `${result.targetIp}:${result.targetPort}` : result.targetIp;
                               
                               return (
                                 <tr key={index} className={`hover:bg-default-50 dark:hover:bg-gray-700/50 ${
-                                  result.success ? 'bg-white dark:bg-gray-800' : 'bg-danger-50 dark:bg-danger-900/30'
+                                  result.success
+                                    ? 'bg-white dark:bg-gray-800'
+                                    : result.paused
+                                      ? 'bg-warning-50/70 dark:bg-warning-900/20'
+                                      : 'bg-danger-50 dark:bg-danger-900/30'
                                 }`}>
                                   <td className="px-3 py-2">
                                     <div className="flex items-center gap-2">
-                                      <span className={`w-5 h-5 rounded-full flex items-center justify-center text-xs ${
-                                        result.success 
-                                          ? 'bg-success text-white' 
-                                          : 'bg-danger text-white'
+                                      <span className={`w-5 h-5 rounded-full flex items-center justify-center text-xs flex-shrink-0 ${
+                                        result.success
+                                          ? 'bg-success text-white'
+                                          : result.paused
+                                            ? 'bg-warning text-white'
+                                            : 'bg-danger text-white'
                                       }`}>
-                                        {result.success ? '✓' : '✗'}
+                                        {result.success ? '✓' : result.paused ? '⏸' : '✗'}
                                       </span>
                                       <div className="flex-1 min-w-0">
                                         <div className="font-medium text-foreground truncate">{result.description}</div>
-                                        <div className="text-xs text-default-500 truncate">
-                                          {result.targetIp}:{result.targetPort}
+                                        <div className={`text-xs truncate ${
+                                          result.paused ? 'text-warning-700 dark:text-warning-300' : 'text-default-500'
+                                        }`}>
+                                          {result.paused
+                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停（拟关机），流量已自动摘除'}`
+                                            : targetLabel}
                                         </div>
                                       </div>
                                     </div>
                                   </td>
                                   <td className="px-3 py-2 text-center">
                                     <Chip 
-                                      color={result.success ? 'success' : 'danger'} 
+                                      color={result.success ? 'success' : result.paused ? 'warning' : 'danger'} 
                                       variant="flat"
                                       size="sm"
-                                      className="min-w-[50px]"
+                                      className="min-w-[56px]"
                                     >
-                                      {result.success ? '成功' : '失败'}
+                                      {result.success ? '成功' : result.paused ? '已暂停' : '失败'}
                                     </Chip>
                                   </td>
                                   <td className="px-3 py-2 text-center">
@@ -2301,34 +2328,41 @@ export default function ForwardPage() {
                                 </div>
                                 {results.map((result, index) => {
                                   const quality = getQualityDisplay(result.averageTime, result.packetLoss);
+                                  const targetLabel = result.targetPort ? `${result.targetIp}:${result.targetPort}` : result.targetIp;
                                   
                                   return (
                                     <div key={index} className={`border rounded-lg p-3 ${
                                       result.success 
-                                        ? 'border-divider bg-white dark:bg-gray-800' 
-                                        : 'border-danger-200 dark:border-danger-300/30 bg-danger-50 dark:bg-danger-900/30'
+                                        ? 'border-divider bg-white dark:bg-gray-800'
+                                        : result.paused
+                                          ? 'border-warning-200 dark:border-warning-500/30 bg-warning-50/70 dark:bg-warning-900/20'
+                                          : 'border-danger-200 dark:border-danger-300/30 bg-danger-50 dark:bg-danger-900/30'
                                     }`}>
                                       <div className="flex items-start gap-2 mb-2">
                                         <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs flex-shrink-0 ${
-                                          result.success ? 'bg-success text-white' : 'bg-danger text-white'
+                                          result.success
+                                            ? 'bg-success text-white'
+                                            : result.paused
+                                              ? 'bg-warning text-white'
+                                              : 'bg-danger text-white'
                                         }`}>
-                                          {result.success ? '✓' : '✗'}
+                                          {result.success ? '✓' : result.paused ? '⏸' : '✗'}
                                         </span>
                                         <div className="flex-1 min-w-0">
                                           <div className="font-semibold text-sm text-foreground break-words">
                                             {result.description}
                                           </div>
                                           <div className="text-xs text-default-500 mt-0.5 break-all">
-                                            {result.targetIp}:{result.targetPort}
+                                            {targetLabel}
                                           </div>
                                         </div>
                                         <Chip 
-                                          color={result.success ? 'success' : 'danger'} 
+                                          color={result.success ? 'success' : result.paused ? 'warning' : 'danger'} 
                                           variant="flat"
                                           size="sm"
                                           className="flex-shrink-0"
                                         >
-                                          {result.success ? '成功' : '失败'}
+                                          {result.success ? '成功' : result.paused ? '已暂停' : '失败'}
                                         </Chip>
                                       </div>
                                       
@@ -2366,8 +2400,10 @@ export default function ForwardPage() {
                                         </div>
                                       ) : (
                                         <div className="mt-2 pt-2 border-t border-divider">
-                                          <div className="text-xs text-danger">
-                                            {result.message || '连接失败'}
+                                          <div className={`text-xs ${
+                                            result.paused ? 'text-warning-700 dark:text-warning-400' : 'text-danger'
+                                          }`}>
+                                            {result.message || (result.paused ? '节点已暂停（拟关机），流量已自动摘除' : '连接失败')}
                                           </div>
                                         </div>
                                       )}
@@ -2396,12 +2432,12 @@ export default function ForwardPage() {
                         })()}
                       </div>
 
-                      {/* 失败详情（仅桌面端显示，移动端已在卡片中显示） */}
-                      {diagnosisResult.results.some(r => !r.success) && (
+                      {/* 失败详情（仅桌面端显示，移动端已在卡片中显示；已暂停节点不列入失败详情） */}
+                      {diagnosisResult.results.some(r => !r.success && !r.paused) && (
                         <div className="space-y-2 hidden md:block">
                           <h4 className="text-sm font-semibold text-danger">失败详情</h4>
                           <div className="space-y-2">
-                            {diagnosisResult.results.filter(r => !r.success).map((result, index) => (
+                            {diagnosisResult.results.filter(r => !r.success && !r.paused).map((result, index) => (
                               <Alert
                                 key={index}
                                 color="danger"

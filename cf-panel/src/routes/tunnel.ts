@@ -592,6 +592,7 @@ export interface DiagResult {
   targetPort: number;
   description: string;
   success: boolean;
+  paused?: boolean;
   message: string;
   averageTime: number;
   packetLoss: number;
@@ -668,22 +669,24 @@ export async function diagnoseChain(
   const isPaused = (nid: number) => isNodePaused(pausedMap, nid, nowMs);
   const pausedDiag = (
     node: NodeRow,
+    targetIp: string,
+    targetPort: number,
     fromType: number,
     fromInx: number | null,
     toType: number | null,
     toInx: number | null,
     desc: string,
-    port = 0,
   ): DiagResult => ({
     nodeId: node.id,
     nodeName: node.name,
-    targetIp: node.serverIp,
-    targetPort: port,
+    targetIp,
+    targetPort,
     description: desc,
     success: false,
-    message: "节点已暂停（拟关机），已跳过探测",
+    paused: true,
+    message: "节点已暂停（拟关机），流量已自动摘除",
     averageTime: -1,
-    packetLoss: 100,
+    packetLoss: 0,
     timestamp: nowMs,
     fromChainType: fromType,
     fromInx,
@@ -692,25 +695,18 @@ export async function diagnoseChain(
   });
 
   if (tunnel.type === 1) {
-    const activeIn = inNodes.filter((ct) => !isPaused(ct.nodeId));
-    if (activeIn.length === 0) {
-      return inNodes
-        .map((ct) => db.getNode(ct.nodeId))
-        .filter((n): n is NodeRow => !!n)
-        .map((n) => pausedDiag(n, 1, null, null, null, `入口(${n.name})`));
-    }
     const groups = await Promise.all(
-      activeIn.map(async (ct) => {
+      inNodes.map(async (ct) => {
         const n = db.getNode(ct.nodeId);
-        return n ? endpoints(n, 1) : [];
+        if (!n) return [];
+        if (isPaused(n.id)) {
+          return [pausedDiag(n, n.serverIp, 0, 1, null, null, null, `入口(${n.name})->目标`)];
+        }
+        return endpoints(n, 1);
       }),
     );
     return groups.flat();
   }
-
-  const activeIn = inNodes.filter((ct) => !isPaused(ct.nodeId));
-  const activeHops = hops.map((h) => h.filter((ct) => !isPaused(ct.nodeId)));
-  const activeOut = outNodes.filter((ct) => !isPaused(ct.nodeId));
 
   const tasks: Promise<DiagResult[]>[] = [];
   const link = (
@@ -723,106 +719,62 @@ export async function diagnoseChain(
   ) => {
     const toNode = db.getNode(to.nodeId);
     if (!toNode) return;
+    const desc = `${descPrefix}(${toNode.name})`;
+    const toInxVal = toType === 2 ? to.inx : null;
+    if (isPaused(from.id) || isPaused(toNode.id)) {
+      tasks.push(
+        Promise.resolve([
+          pausedDiag(from, toNode.serverIp, to.port ?? 0, fromType, fromInx, toType, toInxVal, desc),
+        ]),
+      );
+      return;
+    }
     tasks.push(
-      tcpPing(messenger, from, toNode.serverIp, to.port ?? 0, `${descPrefix}(${toNode.name})`).then(
-        (r) => [
-          {
-            ...r,
-            fromChainType: fromType,
-            fromInx,
-            toChainType: toType,
-            toInx: toType === 2 ? to.inx : null,
-          },
-        ],
-      ),
+      tcpPing(messenger, from, toNode.serverIp, to.port ?? 0, desc).then((r) => [
+        {
+          ...r,
+          fromChainType: fromType,
+          fromInx,
+          toChainType: toType,
+          toInx: toInxVal,
+        },
+      ]),
     );
   };
 
-  if (activeIn.length === 0) {
-    for (const ct of inNodes) {
-      const n = db.getNode(ct.nodeId);
-      if (n) tasks.push(Promise.resolve([pausedDiag(n, 1, null, hops.length > 0 ? 2 : 3, null, `入口(${n.name})`)]));
-    }
-  } else {
-    const firstTargets = activeHops.length > 0 ? activeHops[0] : activeOut;
-    const firstRaw = hops.length > 0 ? hops[0] : outNodes;
-    const firstToType = hops.length > 0 ? 2 : 3;
-    const firstLabel = hops.length > 0 ? "第1跳" : "出口";
-    for (const ct of activeIn) {
-      const from = db.getNode(ct.nodeId);
-      if (!from) continue;
-      if (firstTargets.length > 0) {
-        for (const to of firstTargets) {
-          link(from, 1, null, to, firstToType, `入口(${from.name})->${firstLabel}`);
-        }
-      } else {
-        for (const to of firstRaw) {
-          const toNode = db.getNode(to.nodeId);
-          if (toNode) {
-            tasks.push(
-              Promise.resolve([
-                pausedDiag(
-                  toNode,
-                  1,
-                  null,
-                  firstToType,
-                  firstToType === 2 ? to.inx : null,
-                  `入口(${from.name})->${firstLabel}(${toNode.name})`,
-                  to.port ?? 0,
-                ),
-              ]),
-            );
-          }
-        }
-      }
+  for (const ct of inNodes) {
+    const from = db.getNode(ct.nodeId);
+    if (!from) continue;
+    if (hops.length > 0) {
+      for (const to of hops[0]) link(from, 1, null, to, 2, `入口(${from.name})->第1跳`);
+    } else {
+      for (const to of outNodes) link(from, 1, null, to, 3, `入口(${from.name})->出口`);
     }
   }
-
   for (let i = 0; i < hops.length; i++) {
-    const curActive = activeHops[i];
-    const nextActive = i + 1 < hops.length ? activeHops[i + 1] : activeOut;
-    const nextRaw = i + 1 < hops.length ? hops[i + 1] : outNodes;
-    const nextType = i + 1 < hops.length ? 2 : 3;
-    const nextLabel = i + 1 < hops.length ? `第${i + 2}跳` : "出口";
-    for (const cur of curActive) {
+    for (const cur of hops[i]) {
       const from = db.getNode(cur.nodeId);
       if (!from) continue;
-      if (nextActive.length > 0) {
-        for (const to of nextActive) {
-          link(from, 2, cur.inx, to, nextType, `第${i + 1}跳(${from.name})->${nextLabel}`);
+      if (i + 1 < hops.length) {
+        for (const to of hops[i + 1]) {
+          link(from, 2, cur.inx, to, 2, `第${i + 1}跳(${from.name})->第${i + 2}跳`);
         }
       } else {
-        for (const to of nextRaw) {
-          const toNode = db.getNode(to.nodeId);
-          if (toNode) {
-            tasks.push(
-              Promise.resolve([
-                pausedDiag(
-                  toNode,
-                  2,
-                  cur.inx,
-                  nextType,
-                  nextType === 2 ? to.inx : null,
-                  `第${i + 1}跳(${from.name})->${nextLabel}(${toNode.name})`,
-                  to.port ?? 0,
-                ),
-              ]),
-            );
-          }
+        for (const to of outNodes) {
+          link(from, 2, cur.inx, to, 3, `第${i + 1}跳(${from.name})->出口`);
         }
       }
     }
   }
-
-  if (activeOut.length === 0) {
-    for (const ct of outNodes) {
-      const n = db.getNode(ct.nodeId);
-      if (n) tasks.push(Promise.resolve([pausedDiag(n, 3, null, null, null, `出口(${n.name})`)]));
-    }
-  } else {
-    for (const ct of activeOut) {
-      const n = db.getNode(ct.nodeId);
-      if (n) tasks.push(endpoints(n, 3));
+  for (const ct of outNodes) {
+    const n = db.getNode(ct.nodeId);
+    if (!n) continue;
+    if (isPaused(n.id)) {
+      tasks.push(
+        Promise.resolve([pausedDiag(n, n.serverIp, ct.port ?? 0, 3, null, null, null, `出口(${n.name})->外网/目标`)]),
+      );
+    } else {
+      tasks.push(endpoints(n, 3));
     }
   }
   return (await Promise.all(tasks)).flat();
@@ -891,14 +843,20 @@ function recordDiagnoseLatencySample(db: PanelDB, tunnel: TunnelRow, results: Di
     let totalMs = 0;
     let survival = 1;
     for (const stage of stageMap.values()) {
-      const okLinks = stage.filter((r) => r.success && r.averageTime >= 0);
+      const activeStage = stage.filter((r) => !r.paused);
+      if (activeStage.length === 0) {
+        recordLatencySamples(db, [{ key: `t:${tunnel.id}`, ms: -1, loss: 100, ok: false }]);
+        return;
+      }
+      const okLinks = activeStage.filter((r) => r.success && r.averageTime >= 0);
       if (okLinks.length === 0) {
         recordLatencySamples(db, [{ key: `t:${tunnel.id}`, ms: -1, loss: 100, ok: false }]);
         return;
       }
       totalMs += okLinks.reduce((s, r) => s + r.averageTime, 0) / okLinks.length;
       const stageLoss =
-        stage.reduce((s, r) => s + (r.success ? clampLoss(r.packetLoss) : 100), 0) / stage.length;
+        activeStage.reduce((s, r) => s + (r.success ? clampLoss(r.packetLoss) : 100), 0) /
+        activeStage.length;
       survival *= 1 - clampLoss(stageLoss) / 100;
     }
     recordLatencySamples(db, [
@@ -907,15 +865,20 @@ function recordDiagnoseLatencySample(db: PanelDB, tunnel: TunnelRow, results: Di
     return;
   }
 
-  const okLinks = linkResults.filter((r) => r.success && r.averageTime >= 0);
+  const activeLinks = linkResults.filter((r) => !r.paused);
+  if (activeLinks.length === 0) {
+    recordLatencySamples(db, [{ key: `t:${tunnel.id}`, ms: -1, loss: 100, ok: false }]);
+    return;
+  }
+  const okLinks = activeLinks.filter((r) => r.success && r.averageTime >= 0);
   if (okLinks.length === 0) {
     recordLatencySamples(db, [{ key: `t:${tunnel.id}`, ms: -1, loss: 100, ok: false }]);
     return;
   }
   const avgMs = okLinks.reduce((s, r) => s + r.averageTime, 0) / okLinks.length;
   const avgLoss =
-    linkResults.reduce((s, r) => s + (r.success ? clampLoss(r.packetLoss) : 100), 0) /
-    linkResults.length;
+    activeLinks.reduce((s, r) => s + (r.success ? clampLoss(r.packetLoss) : 100), 0) /
+    activeLinks.length;
   recordLatencySamples(db, [{ key: `t:${tunnel.id}`, ms: avgMs, loss: avgLoss, ok: true }]);
 }
 
