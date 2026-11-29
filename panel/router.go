@@ -185,6 +185,7 @@ func newRouter() http.Handler {
 		"POST /api/v1/latency/policy/save":   admin(latencyPolicySave),
 		"POST /api/v1/node/upgrade-info":     admin(nodeUpgradeInfo),
 		"POST /api/v1/node/upgrade-all":      admin(nodeUpgradeAll),
+		"POST /api/v1/node/sync-config":      admin(nodeSyncConfig),
 		// 隧道
 		"POST /api/v1/tunnel/create":      admin(tunnelCreate),
 		"POST /api/v1/tunnel/list":        admin(tunnelList),

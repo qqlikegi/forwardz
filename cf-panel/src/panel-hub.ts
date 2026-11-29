@@ -82,6 +82,7 @@ import {
   handleNodeList,
   handleNodePause,
   handleNodeResume,
+  handleNodeSyncConfig,
   handleNodeUpdate,
   handleNodeUpgradeAll,
   handleNodeUpgradeInfo,
@@ -970,6 +971,13 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       "/api/v1/node/upgrade-all": {
         level: "admin",
         fn: (b) => handleNodeUpgradeAll(this.nodeUpgradeDeps(), b),
+      },
+      "/api/v1/node/sync-config": {
+        level: "admin",
+        fn: (b) =>
+          handleNodeSyncConfig(this.nodeDeps(), b, (policy) =>
+            this.pushFlowPolicyToOnlineNodes(policy),
+          ),
       },
 
       // 隧道 & 用户隧道权限

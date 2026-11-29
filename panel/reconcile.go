@@ -620,3 +620,133 @@ func relatedNodeIDs(nodeID int64) []int64 {
 	}
 	return ids
 }
+
+type nodeSyncResult struct {
+	NodeID      int64  `json:"nodeId"`
+	Name        string `json:"name"`
+	Status      string `json:"status"`
+	SyncedItems int    `json:"syncedItems"`
+	Message     string `json:"message"`
+}
+
+// forceSyncNodeStates 将数据库中的期望配置按「先下游监听 → 再转发链与入口转发」两阶段重新下发到所有在线节点
+func forceSyncNodeStates(nodes []*Node, wantMap map[int64]*nodeState) []nodeSyncResult {
+	type stat struct {
+		synced int
+		errs   []string
+	}
+	var online []*Node
+	stats := map[int64]*stat{}
+	for _, n := range nodes {
+		if nodeOnline(n.ID) {
+			online = append(online, n)
+			stats[n.ID] = &stat{}
+		}
+	}
+	record := func(nodeID int64, action, name string, r *AgentResult) bool {
+		st := stats[nodeID]
+		if r.ok() {
+			st.synced++
+			return true
+		}
+		st.errs = append(st.errs, fmt.Sprintf("%s %s: %s", action, name, r.Msg))
+		return false
+	}
+
+	// Stage 1: 协议开关 + 限速器 + 隧道监听服务 (*_tls)
+	for _, n := range online {
+		want := wantMap[n.ID]
+		if want == nil {
+			want = newNodeState()
+		}
+		record(n.ID, "同步协议", "protocol", sendMsg(n.ID, map[string]any{"http": n.HTTP, "tls": n.TLS, "socks": n.Socks}, "SetProtocol"))
+		for _, name := range sortedKeys(want.limiters) {
+			d := want.limiters[name]
+			r := sendMsg(n.ID, map[string]any{"limiter": name, "data": d}, "UpdateLimiters")
+			if strings.Contains(r.Msg, "not found") {
+				r = okIf(sendMsg(n.ID, d, "AddLimiters"), "exists")
+			}
+			record(n.ID, "同步限速器", name, r)
+		}
+		for _, name := range sortedKeys(want.services) {
+			if !strings.HasSuffix(name, "_tls") {
+				continue
+			}
+			d := want.services[name]
+			r := sendMsg(n.ID, []any{d}, "UpdateService")
+			if strings.Contains(r.Msg, "not found") {
+				r = okIf(sendMsg(n.ID, []any{d}, "AddService"), "exists")
+			}
+			if !record(n.ID, "同步隧道服务", name, r) {
+				continue
+			}
+			if want.paused[name] {
+				record(n.ID, "暂停隧道服务", name, sendMsg(n.ID, map[string]any{"services": []string{name}}, "PauseService"))
+			}
+		}
+	}
+
+	// Stage 2: 转发链 + 入口转发服务及暂停态
+	for _, n := range online {
+		want := wantMap[n.ID]
+		if want == nil {
+			want = newNodeState()
+		}
+		for _, name := range sortedKeys(want.chains) {
+			d := want.chains[name]
+			r := sendMsg(n.ID, map[string]any{"chain": name, "data": d}, "UpdateChains")
+			if strings.Contains(r.Msg, "not found") {
+				r = okIf(sendMsg(n.ID, d, "AddChains"), "exists")
+			}
+			record(n.ID, "同步转发链", name, r)
+		}
+		for _, name := range sortedKeys(want.services) {
+			if strings.HasSuffix(name, "_tls") {
+				continue
+			}
+			d := want.services[name]
+			r := sendMsg(n.ID, []any{d}, "UpdateService")
+			if strings.Contains(r.Msg, "not found") {
+				r = okIf(sendMsg(n.ID, []any{d}, "AddService"), "exists")
+			}
+			if !record(n.ID, "同步转发服务", name, r) {
+				continue
+			}
+			if want.paused[name] {
+				record(n.ID, "暂停转发服务", name, sendMsg(n.ID, map[string]any{"services": []string{name}}, "PauseService"))
+			}
+		}
+	}
+
+	out := make([]nodeSyncResult, 0, len(nodes))
+	for _, n := range nodes {
+		st := stats[n.ID]
+		if st == nil {
+			out = append(out, nodeSyncResult{
+				NodeID:  n.ID,
+				Name:    n.Name,
+				Status:  "offline",
+				Message: "节点离线（上线后自动对账）",
+			})
+			continue
+		}
+		if len(st.errs) > 0 {
+			out = append(out, nodeSyncResult{
+				NodeID:      n.ID,
+				Name:        n.Name,
+				Status:      "failed",
+				SyncedItems: st.synced,
+				Message:     strings.Join(st.errs, "；"),
+			})
+			continue
+		}
+		out = append(out, nodeSyncResult{
+			NodeID:      n.ID,
+			Name:        n.Name,
+			Status:      "synced",
+			SyncedItems: st.synced,
+			Message:     fmt.Sprintf("已同步 %d 项配置", st.synced),
+		})
+	}
+	return out
+}

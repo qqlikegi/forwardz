@@ -580,3 +580,73 @@ func nodeUpgradeAll(c *Ctx) any {
 		"results":       results,
 	})
 }
+
+// nodeSyncConfig 主动全量配置同步：将数据库中的隧道/转发/限速/协议配置重新下发到各在线节点
+func nodeSyncConfig(c *Ctx) any {
+	var d struct {
+		NodeIDs []int64 `json:"nodeIds"`
+	}
+	if len(strings.TrimSpace(string(c.Body))) > 0 {
+		c.bind(&d)
+	}
+
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+
+	allNodes, err := queryList(scanNode, "SELECT "+nodeCols+" FROM node ORDER BY id ASC")
+	must(err)
+
+	idSet := map[int64]bool{}
+	for _, id := range d.NodeIDs {
+		if id > 0 {
+			idSet[id] = true
+		}
+	}
+	var targets []*Node
+	for _, n := range allNodes {
+		if len(idSet) > 0 {
+			if idSet[n.ID] {
+				targets = append(targets, n)
+			}
+		} else {
+			targets = append(targets, n)
+		}
+	}
+	if len(targets) == 0 {
+		return fail("当前没有可同步的节点")
+	}
+
+	var onlineIDs []int64
+	for _, n := range targets {
+		if nodeOnline(n.ID) {
+			onlineIDs = append(onlineIDs, n.ID)
+		}
+	}
+	wantMap := desiredStates(onlineIDs)
+	results := forceSyncNodeStates(targets, wantMap)
+	if len(onlineIDs) > 0 {
+		hub.pushFlowPolicyToOnlineNodes(loadFlowReportPolicy())
+	}
+
+	synced, failed, offline := 0, 0, 0
+	for _, r := range results {
+		switch r.Status {
+		case "synced":
+			synced++
+		case "failed":
+			failed++
+		case "offline":
+			offline++
+		}
+	}
+	return ok(map[string]any{
+		"total":   len(results),
+		"online":  len(onlineIDs),
+		"synced":  synced,
+		"failed":  failed,
+		"offline": offline,
+		"results": results,
+	})
+}

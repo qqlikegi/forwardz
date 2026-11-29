@@ -6,7 +6,7 @@ import {
   nodePausedUntil,
   saveNodePauseMap,
 } from "../agent/node-pause";
-import { desiredStates, pushChanges } from "../agent/reconcile";
+import { desiredStates, forceSyncNodeStates, pushChanges } from "../agent/reconcile";
 import { newFingerprint, simpleUUID } from "../crypto";
 import type { ChainTunnelRow, ForwardPortRow, PanelDB } from "../db/queries";
 import { FINGERPRINT_KEY, FINGERPRINT_RE } from "../db/schema";
@@ -879,5 +879,47 @@ export async function handleNodeUpgradeAll(
   return ok({
     targetVersion,
     results,
+  });
+}
+
+/** 主动全量配置同步：把当前面板数据库中的隧道/转发/限速/协议配置重新下发到各在线 VPS 节点 */
+export async function handleNodeSyncConfig(
+  deps: NodeRouteDeps,
+  body: Record<string, unknown>,
+  pushFlowPolicy?: (policy: FlowReportPolicy) => number,
+): Promise<R> {
+  const rawIds = Array.isArray(body.nodeIds)
+    ? body.nodeIds.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0)
+    : null;
+
+  return deps.withLock(async () => {
+    const allNodes = deps.db.listNodes("ORDER BY id ASC");
+    const targets = rawIds && rawIds.length > 0
+      ? allNodes.filter((n) => rawIds.includes(n.id))
+      : allNodes;
+    if (targets.length === 0) {
+      return fail("当前没有可同步的节点");
+    }
+
+    const onlineIds = targets
+      .filter((n) => deps.messenger.nodeOnline(n.id))
+      .map((n) => n.id);
+    const wantMap = desiredStates(deps.db, onlineIds);
+    const results = await forceSyncNodeStates(deps.messenger, targets, wantMap);
+    if (pushFlowPolicy && onlineIds.length > 0) {
+      pushFlowPolicy(loadFlowReportPolicy(deps.db));
+    }
+
+    const synced = results.filter((r) => r.status === "synced").length;
+    const failed = results.filter((r) => r.status === "failed").length;
+    const offline = results.filter((r) => r.status === "offline").length;
+    return ok({
+      total: results.length,
+      online: onlineIds.length,
+      synced,
+      failed,
+      offline,
+      results,
+    });
   });
 }

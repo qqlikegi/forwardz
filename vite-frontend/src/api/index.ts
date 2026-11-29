@@ -125,3 +125,5 @@ export const getAgentUpgradeInfo = (refresh = false) =>
   Network.post("/node/upgrade-info", { refresh });
 export const upgradeAgents = (data: { nodeIds?: number[]; force?: boolean } = {}) =>
   Network.post("/node/upgrade-all", data);
+export const syncNodesConfig = (data: { nodeIds?: number[] } = {}) =>
+  Network.post("/node/sync-config", data);

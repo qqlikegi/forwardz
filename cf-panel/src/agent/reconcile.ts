@@ -524,3 +524,122 @@ export async function pushChanges(
 
   return errs;
 }
+
+export interface NodeSyncResult {
+  nodeId: number;
+  name: string;
+  status: "synced" | "offline" | "failed";
+  syncedItems: number;
+  message: string;
+}
+
+/**
+ * 主动全量配置同步：将数据库中的期望配置（协议屏蔽、限速器、隧道监听、转发链、转发服务及暂停态）
+ * 按「先下游监听 → 再转发链与入口转发」两阶段安全重新下发到所有在线节点，修复历史丢包导致的配置漂移。
+ */
+export async function forceSyncNodeStates(
+  messenger: AgentMessenger,
+  nodes: NodeRow[],
+  wantMap: Map<number, NodeState>,
+): Promise<NodeSyncResult[]> {
+  const onlineNodes = nodes.filter((n) => messenger.nodeOnline(n.id));
+  const stats = new Map<number, { syncedItems: number; errs: string[] }>();
+  for (const n of onlineNodes) {
+    stats.set(n.id, { syncedItems: 0, errs: [] });
+  }
+
+  const record = (nodeId: number, action: string, name: string, r: { msg: string }): boolean => {
+    const st = stats.get(nodeId)!;
+    if (resultOk(r)) {
+      st.syncedItems++;
+      return true;
+    }
+    st.errs.push(`${action} ${name}: ${r.msg}`);
+    return false;
+  };
+
+  // Stage 1: 协议开关 + 限速器 + 隧道监听服务 (*_tls) 先就绪
+  for (const n of onlineNodes) {
+    const want = wantMap.get(n.id) ?? newNodeState();
+    record(
+      n.id,
+      "同步协议",
+      "protocol",
+      await messenger.sendMsg(n.id, { http: n.http, tls: n.tls, socks: n.socks }, "SetProtocol"),
+    );
+    for (const name of sortedKeys(want.limiters)) {
+      const d = want.limiters.get(name)!;
+      let r = await messenger.sendMsg(n.id, { limiter: name, data: d }, "UpdateLimiters");
+      if (r.msg.includes("not found")) {
+        r = okIf(await messenger.sendMsg(n.id, d, "AddLimiters"), "exists");
+      }
+      record(n.id, "同步限速器", name, r);
+    }
+    for (const name of sortedKeys(want.services)) {
+      if (!name.endsWith("_tls")) continue;
+      const d = want.services.get(name)!;
+      let r = await messenger.sendMsg(n.id, [d], "UpdateService");
+      if (r.msg.includes("not found")) {
+        r = okIf(await messenger.sendMsg(n.id, [d], "AddService"), "exists");
+      }
+      if (!record(n.id, "同步隧道服务", name, r)) continue;
+      if (want.paused.get(name)) {
+        record(n.id, "暂停隧道服务", name, await messenger.sendMsg(n.id, { services: [name] }, "PauseService"));
+      }
+    }
+  }
+
+  // Stage 2: 转发链 + 入口转发服务及暂停状态
+  for (const n of onlineNodes) {
+    const want = wantMap.get(n.id) ?? newNodeState();
+    for (const name of sortedKeys(want.chains)) {
+      const d = want.chains.get(name)!;
+      let r = await messenger.sendMsg(n.id, { chain: name, data: d }, "UpdateChains");
+      if (r.msg.includes("not found")) {
+        r = okIf(await messenger.sendMsg(n.id, d, "AddChains"), "exists");
+      }
+      record(n.id, "同步转发链", name, r);
+    }
+    for (const name of sortedKeys(want.services)) {
+      if (name.endsWith("_tls")) continue;
+      const d = want.services.get(name)!;
+      let r = await messenger.sendMsg(n.id, [d], "UpdateService");
+      if (r.msg.includes("not found")) {
+        r = okIf(await messenger.sendMsg(n.id, [d], "AddService"), "exists");
+      }
+      if (!record(n.id, "同步转发服务", name, r)) continue;
+      if (want.paused.get(name)) {
+        record(n.id, "暂停转发服务", name, await messenger.sendMsg(n.id, { services: [name] }, "PauseService"));
+      }
+    }
+  }
+
+  return nodes.map((n) => {
+    const st = stats.get(n.id);
+    if (!st) {
+      return {
+        nodeId: n.id,
+        name: n.name,
+        status: "offline",
+        syncedItems: 0,
+        message: "节点离线（上线后自动对账）",
+      };
+    }
+    if (st.errs.length > 0) {
+      return {
+        nodeId: n.id,
+        name: n.name,
+        status: "failed",
+        syncedItems: st.syncedItems,
+        message: st.errs.join("；"),
+      };
+    }
+    return {
+      nodeId: n.id,
+      name: n.name,
+      status: "synced",
+      syncedItems: st.syncedItems,
+      message: `已同步 ${st.syncedItems} 项配置`,
+    };
+  });
+}

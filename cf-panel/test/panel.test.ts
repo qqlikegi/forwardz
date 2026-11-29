@@ -982,6 +982,32 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(aChainOfflineResume).toBeDefined();
     expect(aChainOfflineResume!.data.data.hops[0].nodes).toHaveLength(2);
 
+    // 9e. 验证系统设置「配置同步」接口：两阶段重推所有在线节点协议/限速/监听/转发链/转发服务，离线节点直接跳过不阻塞
+    const aLenBeforeSync = agentA.received.length;
+    const cLenBeforeSync = agentC.received.length;
+    const syncRes = await apiPost<{
+      total: number;
+      online: number;
+      synced: number;
+      failed: number;
+      offline: number;
+      results: Array<{ nodeId: number; status: string; syncedItems: number }>;
+    }>("/api/v1/node/sync-config", {}, adminToken);
+    expect(syncRes.code).toBe(0);
+    expect(syncRes.data.total).toBe(3);
+    expect(syncRes.data.online).toBe(2);
+    expect(syncRes.data.synced).toBe(2);
+    expect(syncRes.data.failed).toBe(0);
+    expect(syncRes.data.offline).toBe(1);
+    expect(syncRes.data.results.find((r) => r.nodeId === exitNodeId)?.status).toBe("offline");
+    const aSyncTypes = agentA.received.slice(aLenBeforeSync).map((m) => m.type);
+    const cSyncTypes = agentC.received.slice(cLenBeforeSync).map((m) => m.type);
+    expect(aSyncTypes).toContain("SetProtocol");
+    expect(aSyncTypes).toContain("UpdateChains");
+    expect(aSyncTypes).toContain("UpdateService");
+    expect(cSyncTypes).toContain("SetProtocol");
+    expect(cSyncTypes).toContain("UpdateService");
+
     agentC.close();
     agentA.close();
     await sleep(50);

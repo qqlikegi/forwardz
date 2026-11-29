@@ -7,7 +7,7 @@ import { Modal, ModalBody, ModalContent, ModalFooter, ModalHeader } from "@herou
 import { Switch } from "@heroui/switch";
 import toast from "react-hot-toast";
 
-import { getAgentUpgradeInfo, upgradeAgents } from "@/api";
+import { getAgentUpgradeInfo, syncNodesConfig, upgradeAgents } from "@/api";
 
 interface NodeUpgradeState {
   status:
@@ -53,6 +53,7 @@ export default function AgentUpgradeSettings() {
   const [info, setInfo] = useState<UpgradeInfoData | null>(null);
   const [supported, setSupported] = useState(true);
   const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [upgrading, setUpgrading] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [forceUpgrade, setForceUpgrade] = useState(false);
@@ -140,6 +141,42 @@ export default function AgentUpgradeSettings() {
   ).length;
   const legacyOnlineCount = onlineNodes.filter((n) => !n.supportsRemoteUpgrade).length;
   const anyActive = nodes.some((n) => n.upgradeState && ACTIVE_STATUSES.has(n.upgradeState.status));
+
+  const runSyncConfig = async () => {
+    setSyncing(true);
+    try {
+      const res = await syncNodesConfig();
+      if (res.code === 0 && res.data) {
+        const synced = Number(res.data.synced ?? 0);
+        const failed = Number(res.data.failed ?? 0);
+        const offline = Number(res.data.offline ?? 0);
+        const results = (res.data.results ?? []) as Array<{
+          name: string;
+          status: string;
+          message: string;
+        }>;
+        const parts: string[] = [];
+        if (synced > 0) parts.push(`已同步 ${synced} 台`);
+        if (offline > 0) parts.push(`离线跳过 ${offline} 台`);
+        if (failed > 0) parts.push(`失败 ${failed} 台`);
+        if (failed > 0) {
+          const firstErr = results.find((r) => r.status === "failed");
+          toast.error(
+            `配置同步部分失败（${parts.join("，")}）${firstErr ? `：${firstErr.name} - ${firstErr.message}` : ""}`,
+            { duration: 6000 },
+          );
+        } else {
+          toast.success(`配置同步完成：${parts.join("，") || "无在线节点"}`, { duration: 4000 });
+        }
+      } else {
+        toast.error(res.msg || "配置同步失败");
+      }
+    } catch {
+      toast.error("配置同步失败，请稍后重试");
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const runUpgrade = async (nodeIds?: number[]) => {
     setConfirmOpen(false);
@@ -265,9 +302,21 @@ export default function AgentUpgradeSettings() {
                 className="whitespace-nowrap"
                 onPress={() => fetchInfo(true, false)}
                 isLoading={loading}
-                isDisabled={upgrading}
+                isDisabled={upgrading || syncing}
               >
                 检查更新
+              </Button>
+              <Button
+                size="sm"
+                variant="flat"
+                color="primary"
+                className="whitespace-nowrap"
+                onPress={runSyncConfig}
+                isLoading={syncing}
+                isDisabled={onlineNodes.length === 0 || syncing || upgrading || anyActive}
+                title="把当前所有隧道、转发、限速与协议配置重新同步下发到各在线节点"
+              >
+                {syncing ? "同步中..." : "配置同步"}
               </Button>
               <Button
                 size="sm"
@@ -278,9 +327,9 @@ export default function AgentUpgradeSettings() {
                   setConfirmOpen(true);
                 }}
                 isLoading={upgrading || anyActive}
-                isDisabled={onlineNodes.length === 0 || upgrading}
+                isDisabled={onlineNodes.length === 0 || upgrading || syncing}
               >
-                {anyActive ? "更新中..." : "一键更新全部"}
+                {anyActive ? "更新中..." : "一键更新"}
               </Button>
             </div>
           </div>
@@ -364,7 +413,7 @@ export default function AgentUpgradeSettings() {
       <Modal isOpen={confirmOpen} onOpenChange={setConfirmOpen} placement="center">
         <ModalContent>
           <ModalHeader>
-            {singleTarget ? `确认更新节点「${singleTarget.name}」` : "确认一键更新所有在线节点"}
+            {singleTarget ? `确认更新节点「${singleTarget.name}」` : "确认一键更新"}
           </ModalHeader>
           <ModalBody className="text-sm space-y-2">
             {singleTarget ? (
