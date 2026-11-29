@@ -873,7 +873,7 @@ export default function TunnelPage() {
                           description={
                             fullyPaused
                               ? '当前隧道存在整段节点全部已暂停，该隧道及关联入口转发已跟随暂停；节点恢复后将自动重新启用。'
-                              : '隧道内存在暂停节点，流量已跳过该节点。'
+                              : '隧道存在暂停节点，流量已跳过该节点。'
                           }
                         />
                       );
