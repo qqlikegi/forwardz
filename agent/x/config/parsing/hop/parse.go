@@ -22,6 +22,10 @@ import (
 )
 
 func ParseHop(cfg *config.HopConfig, log logger.Logger) (hop.Hop, error) {
+	return ParseHopWithOptions(cfg, log)
+}
+
+func ParseHopWithOptions(cfg *config.HopConfig, log logger.Logger, extraOpts ...xhop.Option) (hop.Hop, error) {
 	if cfg == nil {
 		return nil, nil
 	}
@@ -141,5 +145,6 @@ func ParseHop(cfg *config.HopConfig, log logger.Logger) (hop.Hop, error) {
 			loader.TimeoutHTTPLoaderOption(cfg.HTTP.Timeout),
 		)))
 	}
+	opts = append(opts, extraOpts...)
 	return xhop.NewHop(opts...), nil
 }

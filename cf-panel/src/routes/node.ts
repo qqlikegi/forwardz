@@ -1,4 +1,11 @@
 import type { AgentMessenger } from "../agent/commands";
+import {
+  duePausedNodeIds,
+  isNodePaused,
+  loadNodePauseMap,
+  nodePausedUntil,
+  saveNodePauseMap,
+} from "../agent/node-pause";
 import { desiredStates, pushChanges } from "../agent/reconcile";
 import { newFingerprint, simpleUUID } from "../crypto";
 import type { ChainTunnelRow, ForwardPortRow, PanelDB } from "../db/queries";
@@ -28,6 +35,7 @@ export interface NodeRouteDeps {
   releaseRepo: string;
   withLock<T>(fn: () => Promise<T>): Promise<T>;
   deleteTunnelInternal(tunnelId: number): Promise<void>;
+  onPauseChanged?: () => Promise<void>;
 }
 
 export function handleNodeCreate(db: PanelDB, body: Record<string, unknown>): R {
@@ -55,8 +63,133 @@ export function handleNodeCreate(db: PanelDB, body: Record<string, unknown>): R 
 }
 
 export function handleNodeList(db: PanelDB): R {
-  const list = db.listNodes("ORDER BY status DESC").map((n) => ({ ...n, secret: null }));
+  const pausedMap = loadNodePauseMap(db);
+  const nowMs = Date.now();
+  const list = db.listNodes("ORDER BY status DESC").map((n) => ({
+    ...n,
+    secret: null,
+    paused: isNodePaused(pausedMap, n.id, nowMs),
+    pausedUntil: nodePausedUntil(pausedMap, n.id, nowMs),
+  }));
   return ok(list);
+}
+
+/** 暂停节点（拟关机）：立即摘除该节点在隧道中的转发流量并暂停节点上的监听服务；支持定时自动恢复或永久暂停 */
+export async function handleNodePause(
+  deps: NodeRouteDeps,
+  body: Record<string, unknown>,
+): Promise<R> {
+  const id = paramInt(body, "id");
+  const permanent = body.permanent === true || body.permanent === 1 || body.permanent === "true";
+  let until = 0;
+  if (!permanent) {
+    const resumeAt = parseNum(body.resumeAt);
+    if (!resumeAt.valid) {
+      return fail("请指定自动恢复时间或选择永久暂停");
+    }
+    until = Math.trunc(resumeAt.v);
+    const now = Date.now();
+    if (until <= now + 10_000) {
+      return fail("自动恢复时间必须晚于当前时间");
+    }
+    if (until > now + 5 * 365 * 86_400_000) {
+      return fail("定时恢复时间不能超过 5 年，如需长期暂停请选择永久暂停");
+    }
+  }
+
+  const res = await deps.withLock(async () => {
+    const node = deps.db.getNode(id);
+    if (!node) return fail("节点不存在");
+    const related = deps.db.relatedNodeIds(id);
+    const before = desiredStates(deps.db, related);
+    const pausedMap = loadNodePauseMap(deps.db);
+    pausedMap[id] = until;
+    saveNodePauseMap(deps.db, pausedMap);
+    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, related));
+    if (errs.length > 0) {
+      return fail(`节点已标记暂停，但部分配置同步失败（节点重连后自动生效）：${errs.join("；")}`);
+    }
+    return ok({ id, paused: true, pausedUntil: until });
+  });
+  if (deps.onPauseChanged) {
+    await deps.onPauseChanged();
+  }
+  return res;
+}
+
+/** 恢复节点：清除暂停标记，先重新开启该节点隧道监听端口，再平滑切回上游转发链 */
+export async function handleNodeResume(
+  deps: NodeRouteDeps,
+  body: Record<string, unknown>,
+): Promise<R> {
+  const id = paramInt(body, "id");
+  const res = await deps.withLock(async () => {
+    const node = deps.db.getNode(id);
+    if (!node) return fail("节点不存在");
+    const related = deps.db.relatedNodeIds(id);
+    const before = desiredStates(deps.db, related);
+    const pausedMap = loadNodePauseMap(deps.db);
+    delete pausedMap[id];
+    saveNodePauseMap(deps.db, pausedMap);
+    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, related));
+    if (errs.length > 0) {
+      return fail(`节点已标记恢复，但部分配置同步失败（节点重连后自动生效）：${errs.join("；")}`);
+    }
+    return ok({ id, paused: false, pausedUntil: null });
+  });
+  if (deps.onPauseChanged) {
+    await deps.onPauseChanged();
+  }
+  return res;
+}
+
+/** 定时扫描并自动恢复已到达恢复时间的节点（无到期节点时零写开销直接返回） */
+export async function resumeDuePausedNodes(deps: NodeRouteDeps): Promise<number> {
+  const now = Date.now();
+  const quick = loadNodePauseMap(deps.db);
+  if (duePausedNodeIds(quick, now).length === 0) {
+    return 0;
+  }
+
+  let resumed = 0;
+  await deps.withLock(async () => {
+    const curNow = Date.now();
+    const pausedMap = loadNodePauseMap(deps.db);
+    const dueIds = duePausedNodeIds(pausedMap, curNow);
+    if (dueIds.length === 0) return;
+
+    const affected = new Set<number>();
+    for (const id of dueIds) {
+      for (const rid of deps.db.relatedNodeIds(id)) {
+        affected.add(rid);
+      }
+    }
+    const related = Array.from(affected);
+    // 计算恢复前的期望状态：显式将到期节点标为暂停态，确保上游节点同步 UpdateChains 回切路由、本节点同步 ResumeService
+    const before = desiredStates(deps.db, related, new Set(dueIds));
+
+    for (const id of dueIds) {
+      delete pausedMap[id];
+    }
+    saveNodePauseMap(deps.db, pausedMap);
+    resumed = dueIds.length;
+
+    const after = desiredStates(deps.db, related);
+    const errs = await pushChanges(deps.messenger, before, after);
+    console.log(
+      JSON.stringify({
+        event: "node_auto_resume",
+        nodeIds: dueIds,
+        failed: errs.length,
+        errs: errs.length > 0 ? errs : undefined,
+      }),
+    );
+  });
+
+  if (resumed > 0 && deps.onPauseChanged) {
+    await deps.onPauseChanged();
+  }
+  return resumed;
 }
 
 function planPortMoves(
@@ -216,6 +349,11 @@ export async function handleNodeDelete(
       await deps.deleteTunnelInternal(Number(r.tunnel_id));
     }
     deps.db.sql.exec("DELETE FROM node WHERE id = ?", id);
+    const pausedMap = loadNodePauseMap(deps.db);
+    if (pausedMap[id] !== undefined) {
+      delete pausedMap[id];
+      saveNodePauseMap(deps.db, pausedMap);
+    }
     return ok();
   });
 }

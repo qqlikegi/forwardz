@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"time"
 
@@ -73,6 +74,14 @@ func (h *forwardHandler) Init(md md.Metadata) (err error) {
 // Forward implements handler.Forwarder.
 func (h *forwardHandler) Forward(hop hop.Hop) {
 	h.hop = hop
+}
+
+// Close stops background reload / health check goroutines on the forwarder hop.
+func (h *forwardHandler) Close() error {
+	if closer, ok := h.hop.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...handler.HandleOption) (err error) {
@@ -176,46 +185,66 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
 		}
 	}
 
-	target := &chain.Node{}
-	if h.hop != nil {
-		target = h.hop.Select(ctx,
-			hop.ProtocolSelectOption(proto),
-		)
-	}
-	if target == nil {
-		err := errors.New("node not available")
-		return err
-	}
-
-	addr := target.Addr
-	if opts := target.Options(); opts != nil {
-		switch opts.Network {
-		case "unix":
-			network = opts.Network
-		default:
-			if _, _, err := net.SplitHostPort(addr); err != nil {
-				addr += ":0"
+	directForward := h.options.Router.Options() == nil || h.options.Router.Options().Chain == nil
+	attempts := 1
+	if directForward && h.hop != nil {
+		if nl, ok := h.hop.(hop.NodeList); ok {
+			if n := len(nl.Nodes()); n > 1 {
+				attempts = n
+				if attempts > 4 {
+					attempts = 4
+				}
 			}
 		}
 	}
 
-	ro.Network = network
-	ro.Host = addr
+	var cc net.Conn
+	for i := 0; i < attempts; i++ {
+		target := &chain.Node{}
+		if h.hop != nil {
+			target = h.hop.Select(ctx,
+				hop.ProtocolSelectOption(proto),
+			)
+		}
+		if target == nil {
+			err = errors.New("node not available")
+			return err
+		}
 
-	var buf bytes.Buffer
-	cc, err := h.options.Router.Dial(ctxvalue.ContextWithBuffer(ctx, &buf), network, addr)
-	ro.Route = buf.String()
-	if err != nil {
+		targetNetwork := network
+		addr := target.Addr
+		if opts := target.Options(); opts != nil {
+			switch opts.Network {
+			case "unix":
+				targetNetwork = opts.Network
+			default:
+				if _, _, splitErr := net.SplitHostPort(addr); splitErr != nil {
+					addr += ":0"
+				}
+			}
+		}
+
+		ro.Network = targetNetwork
+		ro.Host = addr
+
+		var buf bytes.Buffer
+		cc, err = h.options.Router.Dial(ctxvalue.ContextWithBuffer(ctx, &buf), targetNetwork, addr)
+		ro.Route = buf.String()
+		if err == nil {
+			if marker := target.Marker(); marker != nil {
+				marker.Reset()
+			}
+			break
+		}
 		// 仅直连转发（无隧道链）时才标记目标节点失败，避免链节点宕机误标健康的目标地址
-		if opts := h.options.Router.Options(); opts == nil || opts.Chain == nil {
+		if directForward {
 			if marker := target.Marker(); marker != nil {
 				marker.Mark()
 			}
 		}
-		return err
 	}
-	if marker := target.Marker(); marker != nil {
-		marker.Reset()
+	if err != nil {
+		return err
 	}
 	defer cc.Close()
 

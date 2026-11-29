@@ -8,6 +8,7 @@ import (
 	xchain "github.com/qqlikegi/forwardz/agent/x/chain"
 	"github.com/qqlikegi/forwardz/agent/x/config"
 	hop_parser "github.com/qqlikegi/forwardz/agent/x/config/parsing/hop"
+	xhop "github.com/qqlikegi/forwardz/agent/x/hop"
 	mdx "github.com/qqlikegi/forwardz/agent/x/metadata"
 	"github.com/qqlikegi/forwardz/agent/x/registry"
 )
@@ -37,7 +38,15 @@ func ParseChain(cfg *config.ChainConfig, log logger.Logger) (chain.Chainer, erro
 		var err error
 
 		if ch.Nodes != nil || ch.Plugin != nil {
-			if hop, err = hop_parser.ParseHop(ch, log); err != nil {
+			var hopOpts []xhop.Option
+			// 多节点转发链启用后台独立 TCP 探活，避免业务流量撞死节点导致周期性首包慢
+			if len(ch.Nodes) > 1 {
+				hopOpts = append(hopOpts,
+					xhop.HealthCheckIntervalOption(xhop.DefaultHealthCheckInterval),
+					xhop.HealthCheckTimeoutOption(xhop.DefaultHealthCheckTimeout),
+				)
+			}
+			if hop, err = hop_parser.ParseHopWithOptions(ch, log, hopOpts...); err != nil {
 				return nil, err
 			}
 		} else {

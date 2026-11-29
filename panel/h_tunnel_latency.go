@@ -511,14 +511,28 @@ func probeTunnelLatencySample(tunnel *Tunnel, fastMode bool, cache *batchPingCac
 	key := fmt.Sprintf("t:%d", tunnel.ID)
 
 	if tunnel.Type == 2 {
-		stages := [][]*ChainTunnel{inNodes}
+		pausedMap := loadNodePauseMap()
+		now := nowMs()
+		pickActive := func(list []*ChainTunnel) []*ChainTunnel {
+			var active []*ChainTunnel
+			for _, ct := range list {
+				if !isNodePaused(pausedMap, ct.NodeID, now) {
+					active = append(active, ct)
+				}
+			}
+			if len(active) > 0 {
+				return active
+			}
+			return list
+		}
+		stages := [][]*ChainTunnel{pickActive(inNodes)}
 		for _, h := range hops {
 			if len(h) > 0 {
-				stages = append(stages, h)
+				stages = append(stages, pickActive(h))
 			}
 		}
 		if len(outNodes) > 0 {
-			stages = append(stages, outNodes)
+			stages = append(stages, pickActive(outNodes))
 		}
 		if len(stages) < 2 {
 			return nil

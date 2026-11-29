@@ -19,6 +19,7 @@ import {
   resultOk,
   speedToMBps,
 } from "./commands";
+import { isNodePaused, loadNodePauseMap } from "./node-pause";
 
 export interface NodeState {
   limiters: Map<string, Record<string, unknown>>;
@@ -36,7 +37,11 @@ export function newNodeState(): NodeState {
   };
 }
 
-export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number, NodeState> {
+export function desiredStates(
+  db: PanelDB,
+  nodeIds: number[] | null,
+  forcePausedIds?: ReadonlySet<number>,
+): Map<number, NodeState> {
   const nodes = new Map<number, NodeRow>();
   for (const n of db.listNodes()) {
     nodes.set(n.id, n);
@@ -67,6 +72,15 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
   const allExist = (list: ChainTunnelRow[]): boolean =>
     list.length > 0 && list.every((ct) => nodes.has(ct.nodeId));
 
+  const pausedMap = loadNodePauseMap(db);
+  const nowMs = Date.now();
+  const nodeIsPaused = (nid: number): boolean =>
+    (forcePausedIds?.has(nid) ?? false) || isNodePaused(pausedMap, nid, nowMs);
+  const activeNext = (list: ChainTunnelRow[]): ChainTunnelRow[] => {
+    const active = list.filter((ct) => !nodeIsPaused(ct.nodeId));
+    return active.length > 0 ? active : list;
+  };
+
   // 1. 隧道转发链 & 监听服务
   const entryRetriesByTunnel = new Map<number, number>();
   for (const [tid, chains] of chainsByTunnel.entries()) {
@@ -77,7 +91,7 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
     const nextOf = (i: number): ChainTunnelRow[] =>
       i + 1 < hops.length ? hops[i + 1] : outNodes;
 
-    const firstNext = nextOf(-1);
+    const firstNext = activeNext(nextOf(-1));
     entryRetriesByTunnel.set(tid, chainRetries(firstNext.length));
 
     for (const ct of inNodes) {
@@ -91,20 +105,24 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
       for (const ct of hops[i]) {
         const s = states.get(ct.nodeId);
         if (!s || !nodes.has(ct.nodeId)) continue;
-        const next = nextOf(i);
+        const next = activeNext(nextOf(i));
         if (allExist(next)) {
           const d = chainData(ct.nodeId, next, nodes);
           s.chains.set(String(d.name), d);
         }
         const svc = chainServiceData(ct.nodeId, ct, nodes, chainRetries(next.length));
-        s.services.set(String(svc.name), svc);
+        const svcName = String(svc.name);
+        s.services.set(svcName, svc);
+        s.paused.set(svcName, nodeIsPaused(ct.nodeId));
       }
     }
     for (const ct of outNodes) {
       const s = states.get(ct.nodeId);
       if (s) {
         const svc = chainServiceData(ct.nodeId, ct, nodes);
-        s.services.set(String(svc.name), svc);
+        const svcName = String(svc.name);
+        s.services.set(svcName, svc);
+        s.paused.set(svcName, nodeIsPaused(ct.nodeId));
       }
     }
   }
@@ -150,10 +168,11 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
       const node = nodes.get(ct.nodeId);
       const port = portsByForward.get(f.id)?.get(ct.nodeId);
       if (!s || !node || port === undefined) continue;
+      const nodePaused = nodeIsPaused(ct.nodeId);
       for (const svc of forwardServicesData(name, limiter, node, f, port, t, retries)) {
         const n = String(svc.name);
         s.services.set(n, svc);
-        s.paused.set(n, f.status === 0);
+        s.paused.set(n, f.status === 0 || nodePaused);
       }
     }
   }
@@ -320,6 +339,7 @@ async function syncServices(
   want: NodeState,
   kind: "tls" | "forward" | "all",
   note: DiffNote,
+  pauseMode: "all" | "resume-only" | "pause-only" = "all",
 ): Promise<void> {
   for (const name of sortedKeys(want.services)) {
     const isTls = name.endsWith("_tls");
@@ -328,24 +348,28 @@ async function syncServices(
     const d = want.services.get(name)!;
     const old = have.services.get(name);
     let pushed = false;
-    if (!old) {
-      if (!note("创建服务", name, okIf(await messenger.sendMsg(nodeId, [d], "AddService"), "exists"))) {
-        continue;
+    if (pauseMode !== "pause-only") {
+      if (!old) {
+        if (
+          !note("创建服务", name, okIf(await messenger.sendMsg(nodeId, [d], "AddService"), "exists"))
+        ) {
+          continue;
+        }
+        pushed = true;
+      } else if (serviceFP(old) !== serviceFP(d)) {
+        let r = await messenger.sendMsg(nodeId, [d], "UpdateService");
+        if (r.msg.includes("not found")) {
+          r = okIf(await messenger.sendMsg(nodeId, [d], "AddService"), "exists");
+        }
+        if (!note("更新服务", name, r)) continue;
+        pushed = true;
       }
-      pushed = true;
-    } else if (serviceFP(old) !== serviceFP(d)) {
-      let r = await messenger.sendMsg(nodeId, [d], "UpdateService");
-      if (r.msg.includes("not found")) {
-        r = okIf(await messenger.sendMsg(nodeId, [d], "AddService"), "exists");
-      }
-      if (!note("更新服务", name, r)) continue;
-      pushed = true;
     }
     const running = pushed || !have.paused.get(name);
     const wantPaused = !!want.paused.get(name);
-    if (wantPaused && running) {
+    if (wantPaused && running && pauseMode !== "resume-only") {
       note("暂停服务", name, await messenger.sendMsg(nodeId, { services: [name] }, "PauseService"));
-    } else if (!wantPaused && !running) {
+    } else if (!wantPaused && !running && pauseMode !== "pause-only") {
       note("恢复服务", name, await messenger.sendMsg(nodeId, { services: [name] }, "ResumeService"));
     }
   }
@@ -446,30 +470,32 @@ export async function pushChanges(
     return false;
   };
 
-  // Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls)
+  // Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls) 启动/恢复（先就绪再切入路由）
   for (const id of onlineIds) {
     const have = before.get(id) ?? newNodeState();
     const want = after.get(id)!;
     const note = nodeNote(id);
     await syncLimiters(messenger, id, have, want, note);
     await syncChains(messenger, id, have, want, "add", note);
-    await syncServices(messenger, id, have, want, "tls", note);
+    await syncServices(messenger, id, have, want, "tls", note, "resume-only");
   }
 
-  // Phase 2: 更新已有转发链（此时所有新下游监听端口已就绪） + 入口转发服务
+  // Phase 2: 更新已有转发链（切换路由：恢复时切入、暂停时摘除） + 入口转发服务
   for (const id of onlineIds) {
     const have = before.get(id) ?? newNodeState();
     const want = after.get(id)!;
     const note = nodeNote(id);
     await syncChains(messenger, id, have, want, "update", note);
-    await syncServices(messenger, id, have, want, "forward", note);
+    await syncServices(messenger, id, have, want, "forward", note, "all");
   }
 
-  // Phase 3: 删除废弃配置
+  // Phase 3: 暂停已被摘除的 *_tls 隧道监听服务（先摘流后停端口） + 删除废弃配置
   for (const id of onlineIds) {
     const have = before.get(id) ?? newNodeState();
     const want = after.get(id)!;
-    await deleteExtras(messenger, id, have, want, nodeNote(id));
+    const note = nodeNote(id);
+    await syncServices(messenger, id, have, want, "tls", note, "pause-only");
+    await deleteExtras(messenger, id, have, want, note);
   }
 
   return errs;

@@ -756,6 +756,93 @@ describe("ForwardZ CF Panel End-to-End", () => {
     await sleep(100);
     expect(agentA.received.slice(aLenBeforeStable)).toHaveLength(0);
 
+    // 9c. 验证节点拟关机暂停（先摘除入口路由再停出口监听）与恢复（先恢复出口监听再切回入口路由）
+    const prTimeline: string[] = [];
+    const onPauseAMsg = (ev: MessageEvent) => {
+      const raw = typeof ev.data === "string" ? ev.data : "";
+      if (raw === "pong") return;
+      try {
+        const parsed = JSON.parse(decryptIfNeeded(raw, secretA));
+        if (parsed.type === "UpdateChains") prTimeline.push("A:UpdateChains");
+      } catch {
+        // ignore
+      }
+    };
+    const onPauseBMsg = (ev: MessageEvent) => {
+      const raw = typeof ev.data === "string" ? ev.data : "";
+      if (raw === "pong") return;
+      try {
+        const parsed = JSON.parse(decryptIfNeeded(raw, secretB));
+        if (parsed.type === "PauseService" || parsed.type === "ResumeService") {
+          prTimeline.push(`B:${parsed.type}`);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    agentA.ws.addEventListener("message", onPauseAMsg);
+    agentB.ws.addEventListener("message", onPauseBMsg);
+
+    const aLenBeforePause = agentA.received.length;
+    const futureResumeAt = Date.now() + 3600_000;
+    const pauseRes = await apiPost<{ paused: boolean; pausedUntil: number }>(
+      "/api/v1/node/pause",
+      { id: exitNodeId, permanent: false, resumeAt: futureResumeAt },
+      adminToken,
+    );
+    expect(pauseRes.code).toBe(0);
+    expect(pauseRes.data.paused).toBe(true);
+    expect(pauseRes.data.pausedUntil).toBe(futureResumeAt);
+
+    // 节点列表应反映暂停状态与恢复时间戳
+    const listWhilePaused = await apiPost<Array<{ id: number; paused: boolean; pausedUntil: number | null }>>(
+      "/api/v1/node/list",
+      {},
+      adminToken,
+    );
+    const nodeBPaused = listWhilePaused.data.find((n) => n.id === exitNodeId)!;
+    expect(nodeBPaused.paused).toBe(true);
+    expect(nodeBPaused.pausedUntil).toBe(futureResumeAt);
+
+    // 暂停顺序校验：必须先 UpdateChains 把出口 B 从入口 A 摘除（只剩出口 C），再 PauseService 停掉出口 B
+    const aChainAfterPause = agentA.received.slice(aLenBeforePause).find((m) => m.type === "UpdateChains");
+    expect(aChainAfterPause).toBeDefined();
+    expect(aChainAfterPause!.data.data.hops[0].nodes).toHaveLength(1);
+    expect(aChainAfterPause!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
+    expect(prTimeline.indexOf("A:UpdateChains")).toBeGreaterThanOrEqual(0);
+    expect(prTimeline.indexOf("B:PauseService")).toBeGreaterThan(prTimeline.indexOf("A:UpdateChains"));
+
+    // 恢复节点 B：必须先 ResumeService 拉起出口 B 端口，再 UpdateChains 把出口 B 切回入口 A 轮询
+    prTimeline.length = 0;
+    const aLenBeforeResume = agentA.received.length;
+    const resumeRes = await apiPost<{ paused: boolean; pausedUntil: number | null }>(
+      "/api/v1/node/resume",
+      { id: exitNodeId },
+      adminToken,
+    );
+    expect(resumeRes.code).toBe(0);
+    expect(resumeRes.data.paused).toBe(false);
+    expect(resumeRes.data.pausedUntil).toBeNull();
+
+    const aChainAfterResume = agentA.received.slice(aLenBeforeResume).find((m) => m.type === "UpdateChains");
+    expect(aChainAfterResume).toBeDefined();
+    expect(aChainAfterResume!.data.data.hops[0].nodes).toHaveLength(2);
+    expect(prTimeline.indexOf("B:ResumeService")).toBeGreaterThanOrEqual(0);
+    expect(prTimeline.indexOf("A:UpdateChains")).toBeGreaterThan(prTimeline.indexOf("B:ResumeService"));
+
+    // 永久暂停也应正确返回 pausedUntil = 0
+    const permPauseRes = await apiPost<{ paused: boolean; pausedUntil: number }>(
+      "/api/v1/node/pause",
+      { id: exitNodeId, permanent: true },
+      adminToken,
+    );
+    expect(permPauseRes.code).toBe(0);
+    expect(permPauseRes.data.pausedUntil).toBe(0);
+    expect((await apiPost("/api/v1/node/resume", { id: exitNodeId }, adminToken)).code).toBe(0);
+
+    agentA.ws.removeEventListener("message", onPauseAMsg);
+    agentB.ws.removeEventListener("message", onPauseBMsg);
+
     agentC.close();
     agentA.close();
     agentB.close();

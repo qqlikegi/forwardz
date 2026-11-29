@@ -2,8 +2,11 @@ package selector
 
 import (
 	"math/rand"
+	"sync/atomic"
 	"time"
 )
+
+var randSeedSeq int64
 
 type randomWeightedItem[T any] struct {
 	item   T
@@ -17,8 +20,9 @@ type RandomWeighted[T any] struct {
 }
 
 func NewRandomWeighted[T any]() *RandomWeighted[T] {
+	seed := time.Now().UnixNano() ^ (atomic.AddInt64(&randSeedSeq, 1) * 0x517cc1b727220a95)
 	return &RandomWeighted[T]{
-		r: rand.New(rand.NewSource(time.Now().UnixNano())),
+		r: rand.New(rand.NewSource(seed)),
 	}
 }
 

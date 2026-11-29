@@ -99,10 +99,15 @@ func nodeCreate(c *Ctx) any {
 }
 
 func nodeList(c *Ctx) any {
+	resumeDuePausedNodes()
+	pausedMap := loadNodePauseMap()
+	now := nowMs()
 	list, err := queryList(scanNode, "SELECT "+nodeCols+" FROM node ORDER BY status DESC")
 	must(err)
 	for _, n := range list {
 		n.Secret = nil
+		n.Paused = isNodePaused(pausedMap, n.ID, now)
+		n.PausedUntil = nodePausedUntil(pausedMap, n.ID, now)
 	}
 	return ok(list)
 }
@@ -275,6 +280,11 @@ func nodeDelete(c *Ctx) any {
 		deleteTunnelInternal(t)
 	}
 	mustExec("DELETE FROM node WHERE id = ?", id)
+	pausedMap := loadNodePauseMap()
+	if _, ok := pausedMap[id]; ok {
+		delete(pausedMap, id)
+		saveNodePauseMap(pausedMap)
+	}
 	return ok()
 }
 

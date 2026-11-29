@@ -19,8 +19,54 @@ import {
   getNodeList, 
   updateNode, 
   deleteNode,
+  pauseNode,
+  resumeNode,
   getNodeInstallCommand
 } from "@/api";
+
+const CHINA_OFFSET_MS = 8 * 3600_000;
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function chinaPartsFromUtc(utcMs: number): { date: string; hour: string; minute: string } {
+  const d = new Date(utcMs + CHINA_OFFSET_MS);
+  return {
+    date: `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`,
+    hour: pad2(d.getUTCHours()),
+    minute: pad2(d.getUTCMinutes()),
+  };
+}
+
+function formatChinaDateTime(utcMs: number): string {
+  const p = chinaPartsFromUtc(utcMs);
+  return `${p.date} ${p.hour}:${p.minute}`;
+}
+
+function formatChinaDateTimeCN(date: string, hour: string, minute: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
+  if (!m) return '';
+  return `${m[1]}年${m[2]}月${m[3]}日 ${hour}:${minute}`;
+}
+
+function utcFromChinaParts(date: string, hour: string, minute: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const day = Number(m[3]);
+  const h = Number(hour);
+  const min = Number(minute);
+  if (!Number.isInteger(h) || h < 0 || h > 23 || !Number.isInteger(min) || min < 0 || min > 59) {
+    return null;
+  }
+  const ts = Date.UTC(y, mo - 1, day, h - 8, min, 0, 0);
+  if (!Number.isFinite(ts) || chinaPartsFromUtc(ts).date !== date.trim()) {
+    return null;
+  }
+  return ts;
+}
 
 interface Node {
   id: number;
@@ -35,6 +81,8 @@ interface Node {
   tls?: number;  // 0 关 1 开
   socks?: number; // 0 关 1 开
   status: number; // 1: 在线, 0: 离线
+  paused?: boolean; // 是否已暂停（拟关机）
+  pausedUntil?: number | null; // 0: 永久暂停, >0: 自动恢复 UTC 时间戳 ms, null: 未暂停
   connectionStatus: 'online' | 'offline';
   systemInfo?: {
     cpuUsage: number;
@@ -46,6 +94,7 @@ interface Node {
     uptime: number;
   } | null;
   copyLoading?: boolean;
+  pauseLoading?: boolean;
 }
 
 interface NodeForm {
@@ -91,6 +140,15 @@ export default function NodePage() {
   const [installCommandModal, setInstallCommandModal] = useState(false);
   const [installCommand, setInstallCommand] = useState('');
   const [currentNodeName, setCurrentNodeName] = useState('');
+
+  // 节点暂停（拟关机）弹窗状态（统一按中国北京时间 UTC+8 选择）
+  const [pauseModalOpen, setPauseModalOpen] = useState(false);
+  const [nodeToPause, setNodeToPause] = useState<Node | null>(null);
+  const [pauseMode, setPauseMode] = useState<'timed' | 'permanent'>('timed');
+  const [pauseDate, setPauseDate] = useState('');
+  const [pauseHour, setPauseHour] = useState('00');
+  const [pauseMinute, setPauseMinute] = useState('00');
+  const [pauseSubmitting, setPauseSubmitting] = useState(false);
   
   const websocketRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -106,6 +164,19 @@ export default function NodePage() {
     };
   }, []);
 
+  // 若存在定时暂停中的节点，到点后自动刷新列表，使按钮与状态自动切回正常
+  useEffect(() => {
+    const timedNodes = nodeList.filter((n) => n.paused && n.pausedUntil && n.pausedUntil > 0);
+    if (timedNodes.length === 0) return;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      if (timedNodes.some((n) => n.pausedUntil! <= now)) {
+        loadNodes();
+      }
+    }, 10_000);
+    return () => clearInterval(timer);
+  }, [nodeList]);
+
   // 加载节点列表
   const loadNodes = async () => {
     setLoading(true);
@@ -114,9 +185,12 @@ export default function NodePage() {
       if (res.code === 0) {
         setNodeList(res.data.map((node: any) => ({
           ...node,
+          paused: !!node.paused,
+          pausedUntil: node.pausedUntil ?? null,
           connectionStatus: node.status === 1 ? 'online' : 'offline',
           systemInfo: null,
-          copyLoading: false
+          copyLoading: false,
+          pauseLoading: false
         })));
       } else {
         toast.error(res.msg || '加载节点列表失败');
@@ -485,6 +559,101 @@ export default function NodePage() {
     setDeleteModalOpen(true);
   };
 
+  // 打开暂停节点弹窗（默认预填北京时间当前时间 + 1 小时，整点或整分）
+  const handleOpenPauseModal = (node: Node) => {
+    const defaultUtc = Date.now() + 3600_000;
+    const parts = chinaPartsFromUtc(defaultUtc);
+    setNodeToPause(node);
+    setPauseMode('timed');
+    setPauseDate(parts.date);
+    setPauseHour(parts.hour);
+    setPauseMinute(parts.minute);
+    setPauseModalOpen(true);
+  };
+
+  // 快捷填充中国时区恢复时间
+  const applyPauseQuickHours = (hours: number) => {
+    const parts = chinaPartsFromUtc(Date.now() + hours * 3600_000);
+    setPauseMode('timed');
+    setPauseDate(parts.date);
+    setPauseHour(parts.hour);
+    setPauseMinute(parts.minute);
+  };
+
+  // 提交暂停节点（拟关机）
+  const confirmPauseNode = async () => {
+    if (!nodeToPause) return;
+    let resumeAt: number | undefined;
+    if (pauseMode === 'timed') {
+      const ts = utcFromChinaParts(pauseDate, pauseHour, pauseMinute);
+      if (ts === null) {
+        toast.error('请选择有效的北京时间日期与时刻');
+        return;
+      }
+      if (ts <= Date.now() + 10_000) {
+        toast.error('自动恢复时间必须晚于当前北京时间');
+        return;
+      }
+      resumeAt = ts;
+    }
+
+    setPauseSubmitting(true);
+    try {
+      const res = await pauseNode({
+        id: nodeToPause.id,
+        permanent: pauseMode === 'permanent',
+        resumeAt,
+      });
+      if (res.code === 0) {
+        toast.success(
+          pauseMode === 'permanent'
+            ? `节点「${nodeToPause.name}」已永久暂停（拟关机）`
+            : `节点「${nodeToPause.name}」已暂停，将于 ${formatChinaDateTime(resumeAt!)}（北京时间）自动恢复`
+        );
+        setPauseModalOpen(false);
+        setNodeToPause(null);
+        setNodeList(prev =>
+          prev.map(n =>
+            n.id === nodeToPause.id
+              ? { ...n, paused: true, pausedUntil: pauseMode === 'permanent' ? 0 : resumeAt! }
+              : n
+          )
+        );
+      } else {
+        toast.error(res.msg || '暂停失败');
+        loadNodes();
+      }
+    } catch {
+      toast.error('网络错误，请重试');
+    } finally {
+      setPauseSubmitting(false);
+    }
+  };
+
+  // 恢复节点
+  const handleResumeNode = async (node: Node) => {
+    setNodeList(prev => prev.map(n => n.id === node.id ? { ...n, pauseLoading: true } : n));
+    try {
+      const res = await resumeNode(node.id);
+      if (res.code === 0) {
+        toast.success(`节点「${node.name}」已恢复转发`);
+        setNodeList(prev =>
+          prev.map(n =>
+            n.id === node.id
+              ? { ...n, paused: false, pausedUntil: null, pauseLoading: false }
+              : n
+          )
+        );
+      } else {
+        toast.error(res.msg || '恢复失败');
+        loadNodes();
+      }
+    } catch {
+      toast.error('网络错误，请重试');
+      setNodeList(prev => prev.map(n => n.id === node.id ? { ...n, pauseLoading: false } : n));
+    }
+  };
+
   const confirmDelete = async () => {
     if (!nodeToDelete) return;
     
@@ -666,6 +835,16 @@ export default function NodePage() {
                       <h3 className="font-semibold text-foreground truncate text-sm">{node.name}</h3>
                     </div>
                     <div className="flex items-center gap-1.5 ml-2">
+                      {node.paused && (
+                        <Chip
+                          color="warning"
+                          variant="flat"
+                          size="sm"
+                          className="text-xs"
+                        >
+                          已暂停
+                        </Chip>
+                      )}
                       <Chip 
                         color={node.connectionStatus === 'online' ? 'success' : 'danger'} 
                         variant="flat" 
@@ -702,6 +881,13 @@ export default function NodePage() {
                         }
                       </span>
                     </div>
+                    {node.paused && (
+                      <div className="mt-1 px-2.5 py-1.5 rounded-lg bg-warning-50 dark:bg-warning-500/15 border border-warning-200 dark:border-warning-500/30 text-[11px] text-warning-700 dark:text-warning-300 leading-relaxed">
+                        {node.pausedUntil && node.pausedUntil > 0
+                          ? `拟关机暂停中 · 将于 ${formatChinaDateTime(node.pausedUntil)}（北京时间）自动恢复`
+                          : '拟关机暂停中 · 永久暂停（手动恢复前不参与转发）'}
+                      </div>
+                    )}
                   </div>
 
                   {/* 系统监控 */}
@@ -802,16 +988,39 @@ export default function NodePage() {
                         color="success"
                         onPress={() => handleCopyInstallCommand(node)}
                         isLoading={node.copyLoading}
-                        className="flex-1 min-h-8"
+                        className="flex-1 min-h-8 min-w-0 px-2"
                       >
                         安装
                       </Button>
+                      {node.paused ? (
+                        <Button
+                          size="sm"
+                          variant="flat"
+                          color="secondary"
+                          onPress={() => handleResumeNode(node)}
+                          isLoading={node.pauseLoading}
+                          className="flex-1 min-h-8 min-w-0 px-2"
+                        >
+                          恢复
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="flat"
+                          color="warning"
+                          onPress={() => handleOpenPauseModal(node)}
+                          isLoading={node.pauseLoading}
+                          className="flex-1 min-h-8 min-w-0 px-2"
+                        >
+                          暂停
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="flat"
                         color="primary"
                         onPress={() => handleEdit(node)}
-                        className="flex-1 min-h-8"
+                        className="flex-1 min-h-8 min-w-0 px-2"
                       >
                         编辑
                       </Button>
@@ -820,7 +1029,7 @@ export default function NodePage() {
                         variant="flat"
                         color="danger"
                         onPress={() => handleDelete(node)}
-                        className="flex-1 min-h-8"
+                        className="flex-1 min-h-8 min-w-0 px-2"
                       >
                         删除
                       </Button>
@@ -1067,6 +1276,151 @@ export default function NodePage() {
                 </ModalFooter>
               </>
             )}
+          </ModalContent>
+        </Modal>
+
+        {/* 节点暂停（拟关机）模态框 */}
+        <Modal
+          isOpen={pauseModalOpen}
+          onOpenChange={(open) => {
+            setPauseModalOpen(open);
+            if (!open) setNodeToPause(null);
+          }}
+          size="lg"
+          scrollBehavior="outside"
+          backdrop="blur"
+          placement="center"
+        >
+          <ModalContent>
+            {(onClose) => {
+              const nowChina = formatChinaDateTime(Date.now());
+              const previewText = formatChinaDateTimeCN(pauseDate, pauseHour, pauseMinute);
+              return (
+                <>
+                  <ModalHeader className="flex flex-col gap-1">
+                    <h2 className="text-lg font-bold">暂停节点（拟关机）</h2>
+                    <p className="text-xs font-normal text-default-500">
+                      目标节点：<strong className="text-foreground">{nodeToPause?.name}</strong>
+                    </p>
+                  </ModalHeader>
+                  <ModalBody className="space-y-4">
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button
+                        size="sm"
+                        variant={pauseMode === 'timed' ? 'solid' : 'bordered'}
+                        color={pauseMode === 'timed' ? 'warning' : 'default'}
+                        onPress={() => setPauseMode('timed')}
+                      >
+                        定时暂停（自动恢复）
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant={pauseMode === 'permanent' ? 'solid' : 'bordered'}
+                        color={pauseMode === 'permanent' ? 'danger' : 'default'}
+                        onPress={() => setPauseMode('permanent')}
+                      >
+                        永久暂停（手动恢复）
+                      </Button>
+                    </div>
+
+                    {pauseMode === 'timed' ? (
+                      <div className="space-y-3">
+                        <div className="flex items-center justify-between text-xs text-default-500">
+                          <span>选择自动恢复时刻（固定按中国北京时间 UTC+8 计算）</span>
+                          <span className="font-mono">当前：{nowChina}</span>
+                        </div>
+
+                        {/* 快捷时长 */}
+                        <div className="flex flex-wrap gap-1.5">
+                          {[
+                            { label: '+1小时', h: 1 },
+                            { label: '+3小时', h: 3 },
+                            { label: '+6小时', h: 6 },
+                            { label: '+12小时', h: 12 },
+                            { label: '+1天', h: 24 },
+                            { label: '+3天', h: 72 },
+                            { label: '+7天', h: 168 },
+                          ].map((preset) => (
+                            <Button
+                              key={preset.h}
+                              size="sm"
+                              variant="flat"
+                              className="h-7 min-w-0 px-2.5 text-xs"
+                              onPress={() => applyPauseQuickHours(preset.h)}
+                            >
+                              {preset.label}
+                            </Button>
+                          ))}
+                        </div>
+
+                        {/* 精准日期 + 时 + 分（北京时间 UTC+8） */}
+                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs text-default-600 mb-1">日期（年-月-日）</label>
+                            <input
+                              type="date"
+                              value={pauseDate}
+                              onChange={(e) => setPauseDate(e.target.value)}
+                              className="w-full h-10 px-3 rounded-lg border border-default-300 bg-transparent text-sm text-foreground focus:outline-none focus:border-primary"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs text-default-600 mb-1">小时（00–23）</label>
+                            <select
+                              value={pauseHour}
+                              onChange={(e) => setPauseHour(e.target.value)}
+                              className="w-full h-10 px-2.5 rounded-lg border border-default-300 bg-content1 text-sm text-foreground focus:outline-none focus:border-primary"
+                            >
+                              {Array.from({ length: 24 }, (_, i) => pad2(i)).map((hh) => (
+                                <option key={hh} value={hh}>{hh} 时</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs text-default-600 mb-1">分钟（00–59）</label>
+                            <select
+                              value={pauseMinute}
+                              onChange={(e) => setPauseMinute(e.target.value)}
+                              className="w-full h-10 px-2.5 rounded-lg border border-default-300 bg-content1 text-sm text-foreground focus:outline-none focus:border-primary"
+                            >
+                              {Array.from({ length: 60 }, (_, i) => pad2(i)).map((mm) => (
+                                <option key={mm} value={mm}>{mm} 分</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        {previewText && (
+                          <div className="px-3 py-2 rounded-lg bg-warning-50 dark:bg-warning-500/15 border border-warning-200 dark:border-warning-500/30 text-xs text-warning-700 dark:text-warning-300">
+                            将于 <strong>{previewText}（北京时间 UTC+8）</strong> 自动恢复服务
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="px-3 py-2.5 rounded-lg bg-danger-50 dark:bg-danger-500/15 border border-danger-200 dark:border-danger-500/30 text-xs text-danger-700 dark:text-danger-300 leading-relaxed">
+                        将<strong>永久暂停</strong>该节点，不会自动恢复，直到你手动点击「恢复」按钮。
+                      </div>
+                    )}
+
+                    <div className="text-xs text-default-500 leading-relaxed bg-default-50 dark:bg-default-100/50 rounded-lg p-3 border border-divider">
+                      暂停等效于节点关机：面板会先将该节点从隧道的轮询/主备/随机路由中无损摘除，再停止该节点上的监听服务并断开旧连接；恢复时会先拉起端口再切回转发，无需手动开关 VPS。
+                    </div>
+                  </ModalBody>
+                  <ModalFooter>
+                    <Button variant="light" onPress={onClose}>
+                      取消
+                    </Button>
+                    <Button
+                      color={pauseMode === 'permanent' ? 'danger' : 'warning'}
+                      onPress={confirmPauseNode}
+                      isLoading={pauseSubmitting}
+                    >
+                      {pauseSubmitting ? '暂停中...' : '确认暂停'}
+                    </Button>
+                  </ModalFooter>
+                </>
+              );
+            }}
           </ModalContent>
         </Modal>
 

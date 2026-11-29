@@ -180,6 +180,12 @@ func startTasks() {
 			runTask("延迟自动探测", func() { runScheduledLatencyProbe(false) })
 		}
 	}()
+	// 每 15 秒检查定时暂停到期的节点并自动恢复（无到期节点时零写开销）
+	go func() {
+		for range time.Tick(15 * time.Second) {
+			runTask("节点定时恢复", func() { resumeDuePausedNodes() })
+		}
+	}()
 	// 每天 00:00:05 重置流量并处理到期账号/隧道
 	go func() {
 		for {

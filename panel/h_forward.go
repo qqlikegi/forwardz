@@ -282,6 +282,9 @@ func forwardCreate(c *Ctx) any {
 			mustExec("DELETE FROM forward WHERE id = ?", id)
 			return fail(r.Msg)
 		}
+		if isNodePaused(loadNodePauseMap(), node.ID, nowMs()) {
+			agentPauseResume(node.ID, name, "PauseService")
+		}
 		okNodes = append(okNodes, node.ID)
 	}
 	return ok()
@@ -405,7 +408,7 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64) string {
 		} else {
 			mustExec("INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)", f.ID, node.ID, ct.port())
 		}
-		if wasPaused {
+		if wasPaused || isNodePaused(loadNodePauseMap(), node.ID, nowMs()) {
 			agentPauseResume(node.ID, name, "PauseService")
 		}
 	}

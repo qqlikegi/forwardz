@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"io"
 
 	"github.com/qqlikegi/forwardz/agent/x/lib/core/chain"
 	"github.com/qqlikegi/forwardz/agent/x/lib/core/hop"
@@ -77,6 +78,19 @@ func (c *Chain) Marker() selector.Marker {
 
 func (c *Chain) Name() string {
 	return c.name
+}
+
+// Close closes all hops in the chain (stopping background reload / health check goroutines).
+func (c *Chain) Close() error {
+	if c == nil {
+		return nil
+	}
+	for _, h := range c.hops {
+		if closer, ok := h.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	return nil
 }
 
 func (c *Chain) Route(ctx context.Context, network, address string, opts ...chain.RouteOption) chain.Route {

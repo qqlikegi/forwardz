@@ -7,6 +7,7 @@ import {
   chainRetries,
   resultOk,
 } from "../agent/commands";
+import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
 import { desiredStates, pushChanges } from "../agent/reconcile";
 import type { Claims } from "../crypto";
 import {
@@ -868,7 +869,15 @@ export async function probeTunnelLatencySample(
   if (inNodes.length === 0) return null;
 
   if (tunnel.type === 2) {
-    const stages: ChainTunnelRow[][] = [inNodes, ...hops, outNodes].filter((s) => s.length > 0);
+    const pausedMap = loadNodePauseMap(db);
+    const nowMs = Date.now();
+    const pickActive = (list: ChainTunnelRow[]): ChainTunnelRow[] => {
+      const active = list.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
+      return active.length > 0 ? active : list;
+    };
+    const stages: ChainTunnelRow[][] = [inNodes, ...hops, outNodes]
+      .filter((s) => s.length > 0)
+      .map(pickActive);
     if (stages.length < 2) return null;
 
     const stagePairs: Array<Array<{ fromNodeId: number; targetIp: string; targetPort: number }>> = [];

@@ -40,6 +40,10 @@ var reconcileMu sync.Mutex
 
 // desiredStates 计算指定节点（nil 表示全部节点）应有的配置
 func desiredStates(nodeIDs []int64) map[int64]*nodeState {
+	return desiredStatesWithForcePaused(nodeIDs, nil)
+}
+
+func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) map[int64]*nodeState {
 	nodeList, err := queryList(scanNode, "SELECT "+nodeCols+" FROM node")
 	must(err)
 	nodes := map[int64]*Node{}
@@ -77,6 +81,24 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 		return len(list) > 0
 	}
 
+	pausedMap := loadNodePauseMap()
+	now := nowMs()
+	nodeIsPaused := func(nid int64) bool {
+		return forcePaused[nid] || isNodePaused(pausedMap, nid, now)
+	}
+	activeNext := func(list []*ChainTunnel) []*ChainTunnel {
+		var active []*ChainTunnel
+		for _, ct := range list {
+			if !nodeIsPaused(ct.NodeID) {
+				active = append(active, ct)
+			}
+		}
+		if len(active) > 0 {
+			return active
+		}
+		return list
+	}
+
 	// 隧道转发：入口/中间跳的转发链，中间跳/出口的监听服务
 	entryRetriesByTunnel := map[int64]int{}
 	for tid, chains := range chainsByTunnel {
@@ -94,7 +116,7 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 			}
 			return outs
 		}
-		firstNext := nextOf(-1)
+		firstNext := activeNext(nextOf(-1))
 		entryRetriesByTunnel[tid] = chainRetries(len(firstNext))
 		for _, ct := range in {
 			if s := get(ct.NodeID); s != nil && nodes[ct.NodeID] != nil && allExist(firstNext) {
@@ -108,19 +130,23 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 				if s == nil || nodes[ct.NodeID] == nil {
 					continue
 				}
-				next := nextOf(i)
+				next := activeNext(nextOf(i))
 				if allExist(next) {
 					d := chainData(ct.NodeID, next, nodes)
 					s.chains[d["name"].(string)] = d
 				}
 				svc := chainServiceData(ct.NodeID, ct, nodes, chainRetries(len(next)))
-				s.services[svc["name"].(string)] = svc
+				svcName := svc["name"].(string)
+				s.services[svcName] = svc
+				s.paused[svcName] = nodeIsPaused(ct.NodeID)
 			}
 		}
 		for _, ct := range outs {
 			if s := get(ct.NodeID); s != nil {
 				svc := chainServiceData(ct.NodeID, ct, nodes, 0)
-				s.services[svc["name"].(string)] = svc
+				svcName := svc["name"].(string)
+				s.services[svcName] = svc
+				s.paused[svcName] = nodeIsPaused(ct.NodeID)
 			}
 		}
 	}
@@ -176,10 +202,11 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 			if s == nil || node == nil || !hasPort {
 				continue
 			}
+			nodePaused := nodeIsPaused(ct.NodeID)
 			for _, svc := range forwardServicesData(name, limiter, node, f, port, t, retries) {
 				n := svc["name"].(string)
 				s.services[n] = svc
-				s.paused[n] = f.Status == 0
+				s.paused[n] = f.Status == 0 || nodePaused
 			}
 		}
 	}
@@ -377,7 +404,7 @@ func syncChains(nodeID int64, have, want *nodeState, mode string, note diffNoteF
 	}
 }
 
-func syncServices(nodeID int64, have, want *nodeState, kind string, note diffNoteFn) {
+func syncServices(nodeID int64, have, want *nodeState, kind, pauseMode string, note diffNoteFn) {
 	for _, name := range sortedKeys(want.services) {
 		isTLS := strings.HasSuffix(name, "_tls")
 		if kind == "tls" && !isTLS {
@@ -389,26 +416,28 @@ func syncServices(nodeID int64, have, want *nodeState, kind string, note diffNot
 		d := want.services[name]
 		old, exists := have.services[name]
 		pushed := false
-		if !exists {
-			if !note("创建服务", name, okIf(sendMsg(nodeID, []any{d}, "AddService"), "exists")) {
-				continue
+		if pauseMode != "pause-only" {
+			if !exists {
+				if !note("创建服务", name, okIf(sendMsg(nodeID, []any{d}, "AddService"), "exists")) {
+					continue
+				}
+				pushed = true
+			} else if serviceFP(old) != serviceFP(d) {
+				r := sendMsg(nodeID, []any{d}, "UpdateService")
+				if strings.Contains(r.Msg, "not found") {
+					r = okIf(sendMsg(nodeID, []any{d}, "AddService"), "exists")
+				}
+				if !note("更新服务", name, r) {
+					continue
+				}
+				pushed = true
 			}
-			pushed = true
-		} else if serviceFP(old) != serviceFP(d) {
-			r := sendMsg(nodeID, []any{d}, "UpdateService")
-			if strings.Contains(r.Msg, "not found") {
-				r = okIf(sendMsg(nodeID, []any{d}, "AddService"), "exists")
-			}
-			if !note("更新服务", name, r) {
-				continue
-			}
-			pushed = true
 		}
 		// 新建/更新后的服务处于运行状态；其余按上报的暂停状态比较
 		running := pushed || !have.paused[name]
-		if want.paused[name] && running {
+		if want.paused[name] && running && pauseMode != "resume-only" {
 			note("暂停服务", name, sendMsg(nodeID, map[string]any{"services": []string{name}}, "PauseService"))
-		} else if !want.paused[name] && !running {
+		} else if !want.paused[name] && !running && pauseMode != "pause-only" {
 			note("恢复服务", name, sendMsg(nodeID, map[string]any{"services": []string{name}}, "ResumeService"))
 		}
 	}
@@ -451,7 +480,7 @@ func applyDiff(nodeID int64, have, want *nodeState) []string {
 
 	syncLimiters(nodeID, have, want, note)
 	syncChains(nodeID, have, want, "all", note)
-	syncServices(nodeID, have, want, "all", note)
+	syncServices(nodeID, have, want, "all", "all", note)
 	deleteExtras(nodeID, have, want, note)
 
 	if changed > 0 {
@@ -505,23 +534,24 @@ func pushChanges(before, after map[int64]*nodeState) []string {
 		}
 	}
 
-	// Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls)
+	// Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls) 启动/恢复（先就绪再切入路由）
 	for _, id := range ids {
 		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
 		syncLimiters(id, have, want, note)
 		syncChains(id, have, want, "add", note)
-		syncServices(id, have, want, "tls", note)
+		syncServices(id, have, want, "tls", "resume-only", note)
 	}
-	// Phase 2: 更新已有转发链 + 入口转发服务
+	// Phase 2: 更新已有转发链（切换路由：恢复时切入、暂停时摘除） + 入口转发服务
 	for _, id := range ids {
 		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
 		syncChains(id, have, want, "update", note)
-		syncServices(id, have, want, "forward", note)
+		syncServices(id, have, want, "forward", "all", note)
 	}
-	// Phase 3: 删除废弃配置
+	// Phase 3: 暂停已被摘除的 *_tls 隧道监听服务（先摘流后停端口） + 删除废弃配置
 	for _, id := range ids {
-		have, want := stateOrEmpty(before, id), after[id]
-		deleteExtras(id, have, want, nodeNote(id))
+		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
+		syncServices(id, have, want, "tls", "pause-only", note)
+		deleteExtras(id, have, want, note)
 	}
 	return errs
 }

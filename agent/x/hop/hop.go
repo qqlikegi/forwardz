@@ -22,15 +22,17 @@ import (
 )
 
 type options struct {
-	name        string
-	nodes       []*chain.Node
-	bypass      bypass.Bypass
-	selector    selector.Selector[*chain.Node]
-	fileLoader  loader.Loader
-	redisLoader loader.Loader
-	httpLoader  loader.Loader
-	period      time.Duration
-	logger      logger.Logger
+	name                string
+	nodes               []*chain.Node
+	bypass              bypass.Bypass
+	selector            selector.Selector[*chain.Node]
+	fileLoader          loader.Loader
+	redisLoader         loader.Loader
+	httpLoader          loader.Loader
+	period              time.Duration
+	healthCheckInterval time.Duration
+	healthCheckTimeout  time.Duration
+	logger              logger.Logger
 }
 
 type Option func(*options)
@@ -87,6 +89,18 @@ func LoggerOption(logger logger.Logger) Option {
 	}
 }
 
+func HealthCheckIntervalOption(interval time.Duration) Option {
+	return func(opts *options) {
+		opts.healthCheckInterval = interval
+	}
+}
+
+func HealthCheckTimeoutOption(timeout time.Duration) Option {
+	return func(opts *options) {
+		opts.healthCheckTimeout = timeout
+	}
+}
+
 type chainHop struct {
 	nodes      []*chain.Node
 	mu         sync.RWMutex
@@ -113,6 +127,9 @@ func NewHop(opts ...Option) hop.Hop {
 	}
 	if p.options.period > 0 {
 		go p.periodReload(ctx)
+	}
+	if p.options.healthCheckInterval > 0 {
+		go p.healthCheckLoop(ctx)
 	}
 
 	return p
@@ -181,7 +198,8 @@ func (p *chainHop) Select(ctx context.Context, opts ...hop.SelectOption) *chain.
 		return nodes[0]
 	}
 
-	sort.Slice(nodes, func(i, j int) bool {
+	// 使用稳定排序，确保相同优先级（Priority==0）时严格保留主备（fifo）的节点配置顺序
+	sort.SliceStable(nodes, func(i, j int) bool {
 		return nodes[i].Options().Priority > nodes[j].Options().Priority
 	})
 

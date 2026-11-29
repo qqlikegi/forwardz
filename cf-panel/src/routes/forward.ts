@@ -11,6 +11,7 @@ import {
   resultOk,
   speedToMBps,
 } from "../agent/commands";
+import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
 import { type Claims, md5Hex } from "../crypto";
 import {
   type ChainTunnelRow,
@@ -304,6 +305,9 @@ export async function handleForwardCreate(
         deps.db.sql.exec("DELETE FROM forward WHERE id = ?", id);
         return fail(r.msg);
       }
+      if (isNodePaused(loadNodePauseMap(deps.db), node.id)) {
+        await agentPauseResume(deps.messenger, node.id, svcName, "PauseService");
+      }
       okNodes.push(node.id);
     }
     return ok();
@@ -397,7 +401,7 @@ export async function applyForwardUpdate(
         p,
       );
     }
-    if (wasPaused) {
+    if (wasPaused || isNodePaused(loadNodePauseMap(deps.db), node.id)) {
       await agentPauseResume(deps.messenger, node.id, svcName, "PauseService");
     }
   }

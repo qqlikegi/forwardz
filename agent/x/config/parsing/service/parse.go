@@ -29,6 +29,7 @@ import (
 	hop_parser "github.com/qqlikegi/forwardz/agent/x/config/parsing/hop"
 	logger_parser "github.com/qqlikegi/forwardz/agent/x/config/parsing/logger"
 	selector_parser "github.com/qqlikegi/forwardz/agent/x/config/parsing/selector"
+	xhop "github.com/qqlikegi/forwardz/agent/x/hop"
 	tls_util "github.com/qqlikegi/forwardz/agent/x/internal/util/tls"
 	cache_limiter "github.com/qqlikegi/forwardz/agent/x/limiter/traffic/cache"
 	"github.com/qqlikegi/forwardz/agent/x/metadata"
@@ -331,7 +332,9 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	}
 
 	if forwarder, ok := h.(handler.Forwarder); ok {
-		hop, err := parseForwarder(cfg.Forwarder, log)
+		// 仅直连 TCP 多目标转发启用后台 TCP 探活（UDP 转发不发 TCP 探测以免误伤纯 UDP 目标）
+		enableHealthCheck := cfg.Handler.Type == "tcp" && (ignoreChain || (cfg.Handler.Chain == "" && cfg.Handler.ChainGroup == nil))
+		hop, err := parseForwarder(cfg.Forwarder, enableHealthCheck, log)
 		if err != nil {
 			return nil, err
 		}
@@ -374,7 +377,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	return s, nil
 }
 
-func parseForwarder(cfg *config.ForwarderConfig, log logger.Logger) (hop.Hop, error) {
+func parseForwarder(cfg *config.ForwarderConfig, enableHealthCheck bool, log logger.Logger) (hop.Hop, error) {
 	if cfg == nil {
 		return nil, nil
 	}
@@ -429,7 +432,14 @@ func parseForwarder(cfg *config.ForwarderConfig, log logger.Logger) (hop.Hop, er
 			Metadata: node.Metadata,
 		})
 	}
-	return hop_parser.ParseHop(&hc, log)
+	var hopOpts []xhop.Option
+	if enableHealthCheck && len(hc.Nodes) > 1 {
+		hopOpts = append(hopOpts,
+			xhop.HealthCheckIntervalOption(xhop.DefaultHealthCheckInterval),
+			xhop.HealthCheckTimeoutOption(xhop.DefaultHealthCheckTimeout),
+		)
+	}
+	return hop_parser.ParseHopWithOptions(&hc, log, hopOpts...)
 }
 
 func chainGroup(name string, group *config.ChainGroupConfig) chain.Chainer {

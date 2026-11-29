@@ -365,6 +365,28 @@ export default function TunnelPage() {
     });
   };
 
+  // 主备模式：将某一跳的指定节点设为默认主节点（置顶到第 0 位）
+  const promoteChainNodePrimary = (groupIndex: number, nodeId: number) => {
+    setForm(prev => {
+      const chainNodes = [...(prev.chainNodes || [])];
+      const group = (chainNodes[groupIndex] || []).filter(n => n.nodeId !== -1);
+      const target = group.find(n => n.nodeId === nodeId);
+      if (!target) return prev;
+      chainNodes[groupIndex] = [target, ...group.filter(n => n.nodeId !== nodeId)];
+      return { ...prev, chainNodes };
+    });
+  };
+
+  // 主备模式：将出口中的指定节点设为默认主节点（置顶到第 0 位）
+  const promoteOutNodePrimary = (nodeId: number) => {
+    setForm(prev => {
+      const real = (prev.outNodeId || []).filter(n => n.nodeId !== -1);
+      const target = real.find(n => n.nodeId === nodeId);
+      if (!target) return prev;
+      return { ...prev, outNodeId: [target, ...real.filter(n => n.nodeId !== nodeId)] };
+    });
+  };
+
   // 离线节点不可选；编辑时隧道里原有的离线节点仍可保留或移除（方便把坏掉的节点换成新节点）
   const offlineDisabledKeys = nodes
     .filter(node => node.status !== 1 && !(isEdit && originalNodeIds.includes(node.id)))
@@ -1115,6 +1137,38 @@ export default function TunnelPage() {
                                       <SelectItem key="rand">随机</SelectItem>
                                     </Select>
                                   </div>
+                                  {strategy === 'fifo' && groupNodes.filter(ct => ct.nodeId !== -1).length > 1 && (
+                                    <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+                                      <span className="text-default-500">主备顺序：</span>
+                                      {groupNodes
+                                        .filter(ct => ct.nodeId !== -1)
+                                        .map((ct, idx) => {
+                                          const nName = nodes.find(n => n.id === ct.nodeId)?.name || `节点${ct.nodeId}`;
+                                          return (
+                                            <span
+                                              key={ct.nodeId}
+                                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
+                                                idx === 0
+                                                  ? 'bg-success-50 dark:bg-success-500/15 border-success-300 text-success-700 dark:text-success-300 font-medium'
+                                                  : 'bg-default-100 border-default-200 text-default-700'
+                                              }`}
+                                            >
+                                              <span>{idx === 0 ? '主' : `备${idx}`}</span>
+                                              <span>{nName}</span>
+                                              {idx > 0 && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => promoteChainNodePrimary(groupIndex, ct.nodeId)}
+                                                  className="ml-0.5 text-primary hover:underline cursor-pointer"
+                                                >
+                                                  设为主
+                                                </button>
+                                              )}
+                                            </span>
+                                          );
+                                        })}
+                                    </div>
+                                  )}
                                 </div>
                               );
                             })}
@@ -1293,6 +1347,41 @@ export default function TunnelPage() {
                             <SelectItem key="rand">随机</SelectItem>
                           </Select>
                         </div>
+                        {(() => {
+                          const realOuts = (form.outNodeId || []).filter(ct => ct.nodeId !== -1);
+                          const outStrat = realOuts[0]?.strategy || 'round';
+                          if (outStrat !== 'fifo' || realOuts.length < 2) return null;
+                          return (
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                              <span className="text-default-500">主备顺序：</span>
+                              {realOuts.map((ct, idx) => {
+                                const nName = nodes.find(n => n.id === ct.nodeId)?.name || `节点${ct.nodeId}`;
+                                return (
+                                  <span
+                                    key={ct.nodeId}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
+                                      idx === 0
+                                        ? 'bg-success-50 dark:bg-success-500/15 border-success-300 text-success-700 dark:text-success-300 font-medium'
+                                        : 'bg-default-100 border-default-200 text-default-700'
+                                    }`}
+                                  >
+                                    <span>{idx === 0 ? '主' : `备${idx}`}</span>
+                                    <span>{nName}</span>
+                                    {idx > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => promoteOutNodePrimary(ct.nodeId)}
+                                        className="ml-0.5 text-primary hover:underline cursor-pointer"
+                                      >
+                                        设为主
+                                      </button>
+                                    )}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          );
+                        })()}
                       </>
                     )}
                   </div>

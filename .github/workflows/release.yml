@@ -38,6 +38,10 @@ jobs:
         with:
           go-version-file: agent/go.mod
           cache-dependency-path: agent/go.sum
+      - name: Test (agent/x)
+        if: matrix.arch == 'amd64'
+        working-directory: agent/x
+        run: go test -v -race ./hop/... ./selector/... ./chain/...
       - name: Build
         working-directory: agent
         env:

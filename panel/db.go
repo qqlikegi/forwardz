@@ -130,6 +130,8 @@ type Node struct {
 	InterfaceName *string `json:"interfaceName"`
 	TCPListenAddr string  `json:"tcpListenAddr"`
 	UDPListenAddr string  `json:"udpListenAddr"`
+	Paused        bool    `json:"paused"`
+	PausedUntil   *int64  `json:"pausedUntil"`
 }
 
 const nodeCols = "id, created_time, updated_time, status, name, secret, server_ip, version, port, http, tls, socks, interface_name, tcp_listen_addr, udp_listen_addr"

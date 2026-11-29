@@ -1,0 +1,191 @@
+package main
+
+import (
+	"encoding/json"
+	"log"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const nodePauseMapKey = "node_pause_map"
+
+// loadNodePauseMap 从 system_setting 读取节点暂停表（key=nodeID, val=0 永久暂停 / >0 自动恢复 UTC 毫秒时间戳）
+func loadNodePauseMap() map[int64]int64 {
+	raw := strings.TrimSpace(getSetting(nodePauseMapKey))
+	out := map[int64]int64{}
+	if raw == "" {
+		return out
+	}
+	var obj map[string]int64
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return out
+	}
+	for k, v := range obj {
+		id, err := strconv.ParseInt(k, 10, 64)
+		if err == nil && id > 0 && v >= 0 {
+			out[id] = v
+		}
+	}
+	return out
+}
+
+func saveNodePauseMap(m map[int64]int64) {
+	clean := make(map[string]int64, len(m))
+	for id, until := range m {
+		if id > 0 && until >= 0 {
+			clean[strconv.FormatInt(id, 10)] = until
+		}
+	}
+	b, err := json.Marshal(clean)
+	if err != nil {
+		return
+	}
+	setSetting(nodePauseMapKey, string(b))
+}
+
+func isNodePaused(m map[int64]int64, nodeID, now int64) bool {
+	until, ok := m[nodeID]
+	if !ok {
+		return false
+	}
+	return until == 0 || until > now
+}
+
+func nodePausedUntil(m map[int64]int64, nodeID, now int64) *int64 {
+	until, ok := m[nodeID]
+	if !ok {
+		return nil
+	}
+	if until == 0 || until > now {
+		v := until
+		return &v
+	}
+	return nil
+}
+
+func duePausedNodeIDs(m map[int64]int64, now int64) []int64 {
+	var due []int64
+	for id, until := range m {
+		if until > 0 && until <= now {
+			due = append(due, id)
+		}
+	}
+	sort.Slice(due, func(i, j int) bool { return due[i] < due[j] })
+	return due
+}
+
+// nodePause 暂停节点（拟关机）：立即从隧道转发链摘除该节点并暂停该节点监听服务，支持定时自动恢复或永久暂停
+func nodePause(c *Ctx) any {
+	var d struct {
+		ID        Num  `json:"id"`
+		Permanent bool `json:"permanent"`
+		ResumeAt  Num  `json:"resumeAt"`
+	}
+	c.bind(&d)
+	notNull(d.ID, "节点ID不能为空")
+	id := d.ID.Int()
+
+	var until int64
+	if !d.Permanent {
+		if !d.ResumeAt.Valid {
+			return fail("请指定自动恢复时间或选择永久暂停")
+		}
+		until = d.ResumeAt.Int()
+		now := nowMs()
+		if until <= now+10_000 {
+			return fail("自动恢复时间必须晚于当前时间")
+		}
+		if until > now+5*365*86400_000 {
+			return fail("定时恢复时间不能超过 5 年，如需长期暂停请选择永久暂停")
+		}
+	}
+
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+
+	if getNode(id) == nil {
+		return fail("节点不存在")
+	}
+	related := relatedNodeIDs(id)
+	before := desiredStates(related)
+	pausedMap := loadNodePauseMap()
+	pausedMap[id] = until
+	saveNodePauseMap(pausedMap)
+	if errs := pushChanges(before, desiredStates(related)); len(errs) > 0 {
+		return fail("节点已标记暂停，但部分配置同步失败（节点重连后自动生效）：" + strings.Join(errs, "；"))
+	}
+	return ok(map[string]any{"id": id, "paused": true, "pausedUntil": until})
+}
+
+// nodeResume 恢复节点：清除暂停标记，先重启监听端口再切回上游转发链
+func nodeResume(c *Ctx) any {
+	id := c.params().int("id")
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+
+	if getNode(id) == nil {
+		return fail("节点不存在")
+	}
+	related := relatedNodeIDs(id)
+	before := desiredStates(related)
+	pausedMap := loadNodePauseMap()
+	delete(pausedMap, id)
+	saveNodePauseMap(pausedMap)
+	if errs := pushChanges(before, desiredStates(related)); len(errs) > 0 {
+		return fail("节点已标记恢复，但部分配置同步失败（节点重连后自动生效）：" + strings.Join(errs, "；"))
+	}
+	return ok(map[string]any{"id": id, "paused": false, "pausedUntil": nil})
+}
+
+// resumeDuePausedNodes 扫描并自动恢复已到达恢复时间的节点（无到期节点时零写开销）
+func resumeDuePausedNodes() int {
+	now := nowMs()
+	if len(duePausedNodeIDs(loadNodePauseMap(), now)) == 0 {
+		return 0
+	}
+
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+
+	curNow := nowMs()
+	pausedMap := loadNodePauseMap()
+	dueIDs := duePausedNodeIDs(pausedMap, curNow)
+	if len(dueIDs) == 0 {
+		return 0
+	}
+
+	affectedSet := map[int64]bool{}
+	forcePaused := map[int64]bool{}
+	for _, id := range dueIDs {
+		forcePaused[id] = true
+		for _, rid := range relatedNodeIDs(id) {
+			affectedSet[rid] = true
+		}
+	}
+	related := make([]int64, 0, len(affectedSet))
+	for rid := range affectedSet {
+		related = append(related, rid)
+	}
+
+	before := desiredStatesWithForcePaused(related, forcePaused)
+	for _, id := range dueIDs {
+		delete(pausedMap, id)
+	}
+	saveNodePauseMap(pausedMap)
+
+	after := desiredStates(related)
+	errs := pushChanges(before, after)
+	if len(errs) > 0 {
+		log.Printf("定时自动恢复节点 %v 完成，但部分配置同步失败: %s", dueIDs, strings.Join(errs, "；"))
+	} else {
+		log.Printf("定时自动恢复节点 %v 成功", dueIDs)
+	}
+	return len(dueIDs)
+}

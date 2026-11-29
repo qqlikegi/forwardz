@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import type { AgentMessenger, AgentResult } from "./agent/commands";
+import { loadNodePauseMap, nextNodePauseDueMs } from "./agent/node-pause";
 import {
   type Claims,
   decryptIfNeeded,
@@ -79,6 +80,8 @@ import {
   handleNodeDelete,
   handleNodeInstall,
   handleNodeList,
+  handleNodePause,
+  handleNodeResume,
   handleNodeUpdate,
   handleNodeUpgradeAll,
   handleNodeUpgradeInfo,
@@ -88,6 +91,7 @@ import {
   type NodeUpgradeState,
   normalizeVersion,
   type ReleaseCache,
+  resumeDuePausedNodes,
   type UpgradeStatusKind,
 } from "./routes/node";
 import {
@@ -389,6 +393,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       releaseRepo: this.releaseRepo,
       withLock: (fn) => this.withLock(fn),
       deleteTunnelInternal: (tid) => deleteTunnelInternal(tDeps, tid),
+      onPauseChanged: () => this.scheduleNextAlarm(),
     };
   }
 
@@ -431,6 +436,10 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
   async runDailyReset(force = false): Promise<boolean> {
     return runResetFlowTask(this.db, this, this.tzOffsetMin, force);
+  }
+
+  async runScheduledNodeResume(): Promise<number> {
+    return resumeDuePausedNodes(this.nodeDeps());
   }
 
   private async executeLatencyProbeBatch(fastMode: boolean, persistLastMs: boolean): Promise<number> {
@@ -498,7 +507,8 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     const intervalSec = loadLatencyProbeIntervalSec(this.db);
     const probeNext =
       intervalSec > 0 && intervalSec < 60 ? now + intervalSec * 1000 : Number.POSITIVE_INFINITY;
-    const target = Math.min(backupNext, probeNext);
+    const pauseResumeNext = nextNodePauseDueMs(loadNodePauseMap(this.db), now);
+    const target = Math.min(backupNext, probeNext, pauseResumeNext);
     if (!Number.isFinite(target)) {
       await this.ctx.storage.deleteAlarm();
       return;
@@ -508,6 +518,8 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
   override async alarm(): Promise<void> {
     const now = Date.now();
+    await this.runScheduledNodeResume();
+
     const backupDue = this.nextBackupDueMs();
     if (Number.isFinite(backupDue) && now >= backupDue - 2_000) {
       this.db.setSetting("backup_anchor", String(now));
@@ -909,9 +921,17 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
       // 节点
       "/api/v1/node/create": { level: "admin", fn: (b) => handleNodeCreate(this.db, b) },
-      "/api/v1/node/list": { level: "admin", fn: () => handleNodeList(this.db) },
+      "/api/v1/node/list": {
+        level: "admin",
+        fn: async () => {
+          await this.runScheduledNodeResume();
+          return handleNodeList(this.db);
+        },
+      },
       "/api/v1/node/update": { level: "admin", fn: (b) => handleNodeUpdate(this.nodeDeps(), b) },
       "/api/v1/node/delete": { level: "admin", fn: (b) => handleNodeDelete(this.nodeDeps(), b) },
+      "/api/v1/node/pause": { level: "admin", fn: (b) => handleNodePause(this.nodeDeps(), b) },
+      "/api/v1/node/resume": { level: "admin", fn: (b) => handleNodeResume(this.nodeDeps(), b) },
       "/api/v1/node/install": {
         level: "admin",
         fn: (b) => handleNodeInstall(this.nodeDeps(), b, request.url),

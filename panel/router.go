@@ -176,6 +176,8 @@ func newRouter() http.Handler {
 		"POST /api/v1/node/list":             admin(nodeList),
 		"POST /api/v1/node/update":           admin(nodeUpdate),
 		"POST /api/v1/node/delete":           admin(nodeDelete),
+		"POST /api/v1/node/pause":            admin(nodePause),
+		"POST /api/v1/node/resume":           admin(nodeResume),
 		"POST /api/v1/node/install":          admin(nodeInstall),
 		"POST /api/v1/node/flow-policy/get":  admin(nodeFlowPolicyGet),
 		"POST /api/v1/node/flow-policy/save": admin(nodeFlowPolicySave),
