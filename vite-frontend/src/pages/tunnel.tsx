@@ -54,7 +54,7 @@ interface Node {
   id: number;
   name: string;
   status: number; // 1: 在线, 0: 离线
-  paused?: boolean; // 是否已暂停（拟关机）
+  paused?: boolean; // 是否已暂停
   pausedUntil?: number | null;
 }
 
@@ -390,7 +390,7 @@ export default function TunnelPage() {
     });
   };
 
-  // 离线或已暂停（拟关机）节点不可新选；编辑时隧道里原有的节点仍可保留或移除
+  // 离线或已暂停节点不可新选；编辑时隧道里原有的节点仍可保留或移除
   const offlineDisabledKeys = nodes
     .filter(node => (node.status !== 1 || !!node.paused) && !(isEdit && originalNodeIds.includes(node.id)))
     .map(node => node.id.toString());
@@ -693,11 +693,11 @@ export default function TunnelPage() {
                         <div className="pt-2 border-t border-divider">
                           <div className="flex items-center justify-center gap-2 text-xs">
                             {/* 入口节点 */}
-                            <div className="flex items-center gap-1 px-2.5 py-1 bg-primary-50 dark:bg-primary-100/20 rounded-full whitespace-nowrap flex-shrink-0">
-                              <svg className="w-3 h-3 text-primary-600" fill="currentColor" viewBox="0 0 20 20">
+                            <div className="inline-flex items-center justify-center gap-1 px-2.5 py-1 bg-primary-50 dark:bg-primary-100/20 rounded-full whitespace-nowrap flex-shrink-0 leading-none">
+                              <svg className="w-3 h-3 text-primary-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
                                 <path fillRule="evenodd" d="M3 4a1 1 0 011-1h12a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V4zm2 2v8h10V6H5z" clipRule="evenodd" />
                               </svg>
-                              <span className="font-semibold text-primary-700 dark:text-primary-400">
+                              <span className="font-semibold text-primary-700 dark:text-primary-400 leading-none">
                                 {tunnel.inNodeId?.length || 0}入口
                               </span>
                             </div>
@@ -708,11 +708,11 @@ export default function TunnelPage() {
                             </svg>
                             
                             {/* 转发链 */}
-                            <div className="flex items-center gap-1 px-2.5 py-1 bg-secondary-50 dark:bg-secondary-100/20 rounded-full whitespace-nowrap flex-shrink-0">
-                              <svg className="w-3 h-3 text-secondary-600" fill="currentColor" viewBox="0 0 20 20">
+                            <div className="inline-flex items-center justify-center gap-1 px-2.5 py-1 bg-secondary-50 dark:bg-secondary-100/20 rounded-full whitespace-nowrap flex-shrink-0 leading-none">
+                              <svg className="w-3 h-3 text-secondary-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
                                 <path fillRule="evenodd" d="M12.586 4.586a2 2 0 112.828 2.828l-3 3a2 2 0 01-2.828 0 1 1 0 00-1.414 1.414 4 4 0 005.656 0l3-3a4 4 0 00-5.656-5.656l-1.5 1.5a1 1 0 101.414 1.414l1.5-1.5zm-5 5a2 2 0 012.828 0 1 1 0 101.414-1.414 4 4 0 00-5.656 0l-3 3a4 4 0 105.656 5.656l1.5-1.5a1 1 0 10-1.414-1.414l-1.5 1.5a2 2 0 11-2.828-2.828l3-3z" clipRule="evenodd" />
                               </svg>
-                              <span className="font-semibold text-secondary-700 dark:text-secondary-400">
+                              <span className="font-semibold text-secondary-700 dark:text-secondary-400 leading-none">
                                 {tunnel.type === 2 ? (tunnel.chainNodes?.length || 0) : 0}跳
                               </span>
                             </div>
@@ -723,11 +723,11 @@ export default function TunnelPage() {
                             </svg>
                             
                             {/* 出口节点 */}
-                            <div className="flex items-center gap-1 px-2.5 py-1 bg-success-50 dark:bg-success-100/20 rounded-full whitespace-nowrap flex-shrink-0">
-                              <svg className="w-3 h-3 text-success-600" fill="currentColor" viewBox="0 0 20 20">
+                            <div className="inline-flex items-center justify-center gap-1 px-2.5 py-1 bg-success-50 dark:bg-success-100/20 rounded-full whitespace-nowrap flex-shrink-0 leading-none">
+                              <svg className="w-3 h-3 text-success-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
                                 <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-8.707l-3-3a1 1 0 00-1.414 0l-3 3a1 1 0 001.414 1.414L9 9.414V13a1 1 0 102 0V9.414l1.293 1.293a1 1 0 001.414-1.414z" clipRule="evenodd" />
                               </svg>
-                              <span className="font-semibold text-success-700 dark:text-success-400">
+                              <span className="font-semibold text-success-700 dark:text-success-400 leading-none">
                                 {tunnel.type === 2 ? (tunnel.outNodeId?.length || 0) : (tunnel.inNodeId?.length || 0)}出口
                               </span>
                             </div>
@@ -737,15 +737,15 @@ export default function TunnelPage() {
 
                       {/* 流量配置 */}
                       <div className={`grid grid-cols-2 gap-2 ${isAdmin ? '' : 'pt-2 border-t border-divider'}`}>
-                        <div className="text-center p-1.5 bg-default-50 dark:bg-default-100/30 rounded">
-                          <div className="text-xs text-default-500">流量计算</div>
-                          <div className="text-sm font-semibold text-foreground mt-0.5">
+                        <div className="flex flex-col items-center justify-center text-center py-2 px-1.5 bg-default-50 dark:bg-default-100/30 rounded">
+                          <div className="text-xs text-default-500 leading-tight">流量计算</div>
+                          <div className="text-sm font-semibold text-foreground mt-1 leading-tight">
                             {getFlowDisplay(tunnel.flow)}
                           </div>
                         </div>
-                        <div className="text-center p-1.5 bg-default-50 dark:bg-default-100/30 rounded">
-                          <div className="text-xs text-default-500">流量倍率</div>
-                          <div className="text-sm font-semibold text-foreground mt-0.5">
+                        <div className="flex flex-col items-center justify-center text-center py-2 px-1.5 bg-default-50 dark:bg-default-100/30 rounded">
+                          <div className="text-xs text-default-500 leading-tight">流量倍率</div>
+                          <div className="text-sm font-semibold text-foreground mt-1 leading-tight">
                             {tunnel.trafficRatio}x
                           </div>
                         </div>
@@ -1578,29 +1578,29 @@ export default function TunnelPage() {
                         const failedCount = diagnosisResult.results.filter(r => !r.success && !r.paused).length;
                         return (
                           <div className={`grid ${pausedCount > 0 ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'} gap-3`}>
-                            <div className="text-center p-3 bg-default-100 dark:bg-gray-800 rounded-lg border border-divider">
-                              <div className="text-2xl font-bold text-foreground">{diagnosisResult.results.length}</div>
-                              <div className="text-xs text-default-500 mt-1">总测试数</div>
+                            <div className="flex flex-col items-center justify-center text-center py-3 px-2 bg-default-100 dark:bg-gray-800 rounded-lg border border-divider">
+                              <div className="text-2xl font-bold leading-none text-foreground">{diagnosisResult.results.length}</div>
+                              <div className="text-xs leading-none text-default-500 mt-1.5">总测试数</div>
                             </div>
-                            <div className="text-center p-3 bg-success-50 dark:bg-success-900/20 rounded-lg border border-success-200 dark:border-success-700">
-                              <div className="text-2xl font-bold text-success-600 dark:text-success-400">
+                            <div className="flex flex-col items-center justify-center text-center py-3 px-2 bg-success-50 dark:bg-success-900/20 rounded-lg border border-success-200 dark:border-success-700">
+                              <div className="text-2xl font-bold leading-none text-success-600 dark:text-success-400">
                                 {successCount}
                               </div>
-                              <div className="text-xs text-success-600 dark:text-success-400/80 mt-1">成功</div>
+                              <div className="text-xs leading-none text-success-600 dark:text-success-400/80 mt-1.5">成功</div>
                             </div>
                             {pausedCount > 0 && (
-                              <div className="text-center p-3 bg-warning-50 dark:bg-warning-900/20 rounded-lg border border-warning-200 dark:border-warning-700">
-                                <div className="text-2xl font-bold text-warning-600 dark:text-warning-400">
+                              <div className="flex flex-col items-center justify-center text-center py-3 px-2 bg-warning-50 dark:bg-warning-900/20 rounded-lg border border-warning-200 dark:border-warning-700">
+                                <div className="text-2xl font-bold leading-none text-warning-600 dark:text-warning-400">
                                   {pausedCount}
                                 </div>
-                                <div className="text-xs text-warning-600 dark:text-warning-400/80 mt-1">已暂停</div>
+                                <div className="text-xs leading-none text-warning-600 dark:text-warning-400/80 mt-1.5">已暂停</div>
                               </div>
                             )}
-                            <div className="text-center p-3 bg-danger-50 dark:bg-danger-900/20 rounded-lg border border-danger-200 dark:border-danger-700">
-                              <div className="text-2xl font-bold text-danger-600 dark:text-danger-400">
+                            <div className="flex flex-col items-center justify-center text-center py-3 px-2 bg-danger-50 dark:bg-danger-900/20 rounded-lg border border-danger-200 dark:border-danger-700">
+                              <div className="text-2xl font-bold leading-none text-danger-600 dark:text-danger-400">
                                 {failedCount}
                               </div>
-                              <div className="text-xs text-danger-600 dark:text-danger-400/80 mt-1">失败</div>
+                              <div className="text-xs leading-none text-danger-600 dark:text-danger-400/80 mt-1.5">失败</div>
                             </div>
                           </div>
                         );
@@ -1609,6 +1609,22 @@ export default function TunnelPage() {
                       {/* 桌面端表格展示 */}
                       <div className="hidden md:block space-y-3">
                         {(() => {
+                          const renderStatusSvg = (r: { success: boolean; paused?: boolean }, cls: string) =>
+                            r.success ? (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M3.5 8.5L6.5 11.5L12.5 4.5" />
+                              </svg>
+                            ) : r.paused ? (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                <rect x="4.25" y="3.5" width="2.75" height="9" rx="0.85" />
+                                <rect x="9" y="3.5" width="2.75" height="9" rx="0.85" />
+                              </svg>
+                            ) : (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" aria-hidden="true">
+                                <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" />
+                              </svg>
+                            );
+
                           // 使用后端返回的 chainType 和 inx 字段进行分组
                           const groupedResults = {
                             entry: diagnosisResult.results.filter(r => r.fromChainType === 1),
@@ -1637,11 +1653,11 @@ export default function TunnelPage() {
                                 <table className="w-full text-sm">
                                   <thead className="bg-default-100 dark:bg-gray-700">
                                     <tr>
-                                      <th className="px-3 py-2 text-left font-semibold text-xs">路径</th>
-                                      <th className="px-3 py-2 text-center font-semibold text-xs w-20">状态</th>
-                                      <th className="px-3 py-2 text-center font-semibold text-xs w-24">延迟(ms)</th>
-                                      <th className="px-3 py-2 text-center font-semibold text-xs w-24">丢包率</th>
-                                      <th className="px-3 py-2 text-center font-semibold text-xs w-20">质量</th>
+                                      <th className="px-3 py-2 text-left align-middle font-semibold text-xs">路径</th>
+                                      <th className="px-3 py-2 text-center align-middle font-semibold text-xs w-24">状态</th>
+                                      <th className="px-3 py-2 text-center align-middle font-semibold text-xs w-24">延迟(ms)</th>
+                                      <th className="px-3 py-2 text-center align-middle font-semibold text-xs w-24">丢包率</th>
+                                      <th className="px-3 py-2 text-center align-middle font-semibold text-xs w-24">质量</th>
                                     </tr>
                                   </thead>
                                   <tbody className="divide-y divide-divider bg-white dark:bg-gray-800">
@@ -1657,16 +1673,16 @@ export default function TunnelPage() {
                                       ? 'bg-warning-50/70 dark:bg-warning-900/20'
                                       : 'bg-danger-50 dark:bg-danger-900/30'
                                 }`}>
-                                  <td className="px-3 py-2">
-                                    <div className="flex items-center gap-2">
-                                      <span className={`w-5 h-5 rounded-full flex items-center justify-center text-xs flex-shrink-0 ${
+                                  <td className="px-3 py-2.5 align-middle">
+                                    <div className="flex items-center gap-2.5">
+                                      <span className={`w-5 h-5 rounded-full inline-flex items-center justify-center flex-shrink-0 ${
                                         result.success
                                           ? 'bg-success text-white'
                                           : result.paused
                                             ? 'bg-warning text-white'
                                             : 'bg-danger text-white'
                                       }`}>
-                                        {result.success ? '✓' : result.paused ? '⏸' : '✗'}
+                                        {renderStatusSvg(result, 'w-3 h-3')}
                                       </span>
                                       <div className="flex-1 min-w-0">
                                         <div className="font-medium text-foreground truncate">{result.description}</div>
@@ -1674,23 +1690,26 @@ export default function TunnelPage() {
                                           result.paused ? 'text-warning-700 dark:text-warning-300' : 'text-default-500'
                                         }`}>
                                           {result.paused
-                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停（拟关机），流量已自动摘除'}`
+                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停，流量已自动摘除'}`
                                             : targetLabel}
                                         </div>
                                       </div>
                                     </div>
                                   </td>
-                                  <td className="px-3 py-2 text-center">
+                                  <td className="px-3 py-2.5 text-center align-middle">
                                     <Chip 
                                       color={result.success ? 'success' : result.paused ? 'warning' : 'danger'} 
                                       variant="flat"
                                       size="sm"
-                                      className="min-w-[56px]"
+                                      classNames={{
+                                        base: "min-w-[60px] justify-center",
+                                        content: "text-center leading-none"
+                                      }}
                                     >
                                       {result.success ? '成功' : result.paused ? '已暂停' : '失败'}
                                     </Chip>
                                   </td>
-                                  <td className="px-3 py-2 text-center">
+                                  <td className="px-3 py-2.5 text-center align-middle">
                                     {result.success ? (
                                       <span className="font-semibold text-primary">
                                         {result.averageTime?.toFixed(0)}
@@ -1699,7 +1718,7 @@ export default function TunnelPage() {
                                       <span className="text-default-400">-</span>
                                     )}
                                   </td>
-                                  <td className="px-3 py-2 text-center">
+                                  <td className="px-3 py-2.5 text-center align-middle">
                                     {result.success ? (
                                       <span className={`font-semibold ${
                                         (result.packetLoss || 0) > 0 ? 'text-warning' : 'text-success'
@@ -1710,13 +1729,16 @@ export default function TunnelPage() {
                                       <span className="text-default-400">-</span>
                                     )}
                                   </td>
-                                  <td className="px-3 py-2 text-center">
+                                  <td className="px-3 py-2.5 text-center align-middle">
                                     {result.success && quality ? (
                                       <Chip 
                                         color={quality.color as any} 
                                         variant="flat" 
                                         size="sm"
-                                        className="text-xs"
+                                        classNames={{
+                                          base: "justify-center",
+                                          content: "text-xs text-center leading-none"
+                                        }}
                                       >
                                         {quality.text}
                                       </Chip>
@@ -1754,6 +1776,22 @@ export default function TunnelPage() {
                       {/* 移动端卡片展示 */}
                       <div className="md:hidden space-y-3">
                         {(() => {
+                          const renderStatusSvg = (r: { success: boolean; paused?: boolean }, cls: string) =>
+                            r.success ? (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M3.5 8.5L6.5 11.5L12.5 4.5" />
+                              </svg>
+                            ) : r.paused ? (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                <rect x="4.25" y="3.5" width="2.75" height="9" rx="0.85" />
+                                <rect x="9" y="3.5" width="2.75" height="9" rx="0.85" />
+                              </svg>
+                            ) : (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" aria-hidden="true">
+                                <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" />
+                              </svg>
+                            );
+
                           // 使用后端返回的 chainType 和 inx 字段进行分组
                           const groupedResults = {
                             entry: diagnosisResult.results.filter(r => r.fromChainType === 1),
@@ -1791,15 +1829,15 @@ export default function TunnelPage() {
                                   ? 'border-warning-200 dark:border-warning-500/30 bg-warning-50/70 dark:bg-warning-900/20'
                                   : 'border-danger-200 dark:border-danger-300/30 bg-danger-50 dark:bg-danger-900/30'
                             }`}>
-                              <div className="flex items-start gap-2 mb-2">
-                                <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs flex-shrink-0 ${
+                              <div className="flex items-center gap-2.5 mb-2">
+                                <span className={`w-6 h-6 rounded-full inline-flex items-center justify-center flex-shrink-0 ${
                                   result.success
                                     ? 'bg-success text-white'
                                     : result.paused
                                       ? 'bg-warning text-white'
                                       : 'bg-danger text-white'
                                 }`}>
-                                  {result.success ? '✓' : result.paused ? '⏸' : '✗'}
+                                  {renderStatusSvg(result, 'w-3.5 h-3.5')}
                                 </span>
                                 <div className="flex-1 min-w-0">
                                   <div className="font-semibold text-sm text-foreground break-words">
@@ -1813,7 +1851,10 @@ export default function TunnelPage() {
                                   color={result.success ? 'success' : result.paused ? 'warning' : 'danger'} 
                                   variant="flat"
                                   size="sm"
-                                  className="flex-shrink-0"
+                                  classNames={{
+                                    base: "min-w-[56px] justify-center flex-shrink-0",
+                                    content: "text-center leading-none"
+                                  }}
                                 >
                                   {result.success ? '成功' : result.paused ? '已暂停' : '失败'}
                                 </Chip>
@@ -1821,32 +1862,35 @@ export default function TunnelPage() {
                               
                               {result.success ? (
                                 <div className="grid grid-cols-3 gap-2 mt-2 pt-2 border-t border-divider">
-                                  <div className="text-center">
-                                    <div className="text-lg font-bold text-primary">
+                                  <div className="flex flex-col items-center justify-center text-center">
+                                    <div className="text-lg font-bold leading-none text-primary">
                                       {result.averageTime?.toFixed(0)}
                                     </div>
-                                    <div className="text-xs text-default-500">延迟(ms)</div>
+                                    <div className="text-xs leading-none text-default-500 mt-1">延迟(ms)</div>
                                   </div>
-                                  <div className="text-center">
-                                    <div className={`text-lg font-bold ${
+                                  <div className="flex flex-col items-center justify-center text-center">
+                                    <div className={`text-lg font-bold leading-none ${
                                       (result.packetLoss || 0) > 0 ? 'text-warning' : 'text-success'
                                     }`}>
                                       {result.packetLoss?.toFixed(1)}%
                                     </div>
-                                    <div className="text-xs text-default-500">丢包率</div>
+                                    <div className="text-xs leading-none text-default-500 mt-1">丢包率</div>
                                   </div>
-                                  <div className="text-center">
+                                  <div className="flex flex-col items-center justify-center text-center">
                                     {quality && (
                                       <>
                                         <Chip 
                                           color={quality.color as any} 
                                           variant="flat" 
                                           size="sm"
-                                          className="text-xs"
+                                          classNames={{
+                                            base: "justify-center",
+                                            content: "text-xs text-center leading-none"
+                                          }}
                                         >
                                           {quality.text}
                                         </Chip>
-                                        <div className="text-xs text-default-500 mt-0.5">质量</div>
+                                        <div className="text-xs leading-none text-default-500 mt-1">质量</div>
                                       </>
                                     )}
                                   </div>
@@ -1856,7 +1900,7 @@ export default function TunnelPage() {
                                   <div className={`text-xs ${
                                     result.paused ? 'text-warning-700 dark:text-warning-400' : 'text-danger'
                                   }`}>
-                                    {result.message || (result.paused ? '节点已暂停（拟关机），流量已自动摘除' : '连接失败')}
+                                    {result.message || (result.paused ? '节点已暂停，流量已自动摘除' : '连接失败')}
                                   </div>
                                 </div>
                               )}

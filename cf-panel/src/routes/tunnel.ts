@@ -684,7 +684,7 @@ export async function diagnoseChain(
     description: desc,
     success: false,
     paused: true,
-    message: "节点已暂停（拟关机），流量已自动摘除",
+    message: "节点已暂停，流量已自动摘除",
     averageTime: -1,
     packetLoss: 0,
     timestamp: nowMs,

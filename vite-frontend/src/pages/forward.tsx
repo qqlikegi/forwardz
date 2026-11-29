@@ -2125,29 +2125,29 @@ export default function ForwardPage() {
                         const failedCount = diagnosisResult.results.filter(r => !r.success && !r.paused).length;
                         return (
                           <div className={`grid ${pausedCount > 0 ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'} gap-3`}>
-                            <div className="text-center p-3 bg-default-100 dark:bg-gray-800 rounded-lg border border-divider">
-                              <div className="text-2xl font-bold text-foreground">{diagnosisResult.results.length}</div>
-                              <div className="text-xs text-default-500 mt-1">总测试数</div>
+                            <div className="flex flex-col items-center justify-center text-center py-3 px-2 bg-default-100 dark:bg-gray-800 rounded-lg border border-divider">
+                              <div className="text-2xl font-bold leading-none text-foreground">{diagnosisResult.results.length}</div>
+                              <div className="text-xs leading-none text-default-500 mt-1.5">总测试数</div>
                             </div>
-                            <div className="text-center p-3 bg-success-50 dark:bg-success-900/20 rounded-lg border border-success-200 dark:border-success-700">
-                              <div className="text-2xl font-bold text-success-600 dark:text-success-400">
+                            <div className="flex flex-col items-center justify-center text-center py-3 px-2 bg-success-50 dark:bg-success-900/20 rounded-lg border border-success-200 dark:border-success-700">
+                              <div className="text-2xl font-bold leading-none text-success-600 dark:text-success-400">
                                 {successCount}
                               </div>
-                              <div className="text-xs text-success-600 dark:text-success-400/80 mt-1">成功</div>
+                              <div className="text-xs leading-none text-success-600 dark:text-success-400/80 mt-1.5">成功</div>
                             </div>
                             {pausedCount > 0 && (
-                              <div className="text-center p-3 bg-warning-50 dark:bg-warning-900/20 rounded-lg border border-warning-200 dark:border-warning-700">
-                                <div className="text-2xl font-bold text-warning-600 dark:text-warning-400">
+                              <div className="flex flex-col items-center justify-center text-center py-3 px-2 bg-warning-50 dark:bg-warning-900/20 rounded-lg border border-warning-200 dark:border-warning-700">
+                                <div className="text-2xl font-bold leading-none text-warning-600 dark:text-warning-400">
                                   {pausedCount}
                                 </div>
-                                <div className="text-xs text-warning-600 dark:text-warning-400/80 mt-1">已暂停</div>
+                                <div className="text-xs leading-none text-warning-600 dark:text-warning-400/80 mt-1.5">已暂停</div>
                               </div>
                             )}
-                            <div className="text-center p-3 bg-danger-50 dark:bg-danger-900/20 rounded-lg border border-danger-200 dark:border-danger-700">
-                              <div className="text-2xl font-bold text-danger-600 dark:text-danger-400">
+                            <div className="flex flex-col items-center justify-center text-center py-3 px-2 bg-danger-50 dark:bg-danger-900/20 rounded-lg border border-danger-200 dark:border-danger-700">
+                              <div className="text-2xl font-bold leading-none text-danger-600 dark:text-danger-400">
                                 {failedCount}
                               </div>
-                              <div className="text-xs text-danger-600 dark:text-danger-400/80 mt-1">失败</div>
+                              <div className="text-xs leading-none text-danger-600 dark:text-danger-400/80 mt-1.5">失败</div>
                             </div>
                           </div>
                         );
@@ -2156,6 +2156,22 @@ export default function ForwardPage() {
                       {/* 桌面端表格展示 */}
                       <div className="hidden md:block space-y-3">
                         {(() => {
+                          const renderStatusSvg = (r: { success: boolean; paused?: boolean }, cls: string) =>
+                            r.success ? (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M3.5 8.5L6.5 11.5L12.5 4.5" />
+                              </svg>
+                            ) : r.paused ? (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                <rect x="4.25" y="3.5" width="2.75" height="9" rx="0.85" />
+                                <rect x="9" y="3.5" width="2.75" height="9" rx="0.85" />
+                              </svg>
+                            ) : (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" aria-hidden="true">
+                                <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" />
+                              </svg>
+                            );
+
                           // 使用后端返回的 chainType 和 inx 字段进行分组
                           const groupedResults = {
                             entry: diagnosisResult.results.filter(r => r.fromChainType === 1),
@@ -2184,11 +2200,11 @@ export default function ForwardPage() {
                                 <table className="w-full text-sm">
                                   <thead className="bg-default-100 dark:bg-gray-700">
                                     <tr>
-                                      <th className="px-3 py-2 text-left font-semibold text-xs">路径</th>
-                                      <th className="px-3 py-2 text-center font-semibold text-xs w-20">状态</th>
-                                      <th className="px-3 py-2 text-center font-semibold text-xs w-24">延迟(ms)</th>
-                                      <th className="px-3 py-2 text-center font-semibold text-xs w-24">丢包率</th>
-                                      <th className="px-3 py-2 text-center font-semibold text-xs w-20">质量</th>
+                                      <th className="px-3 py-2 text-left align-middle font-semibold text-xs">路径</th>
+                                      <th className="px-3 py-2 text-center align-middle font-semibold text-xs w-24">状态</th>
+                                      <th className="px-3 py-2 text-center align-middle font-semibold text-xs w-24">延迟(ms)</th>
+                                      <th className="px-3 py-2 text-center align-middle font-semibold text-xs w-24">丢包率</th>
+                                      <th className="px-3 py-2 text-center align-middle font-semibold text-xs w-24">质量</th>
                                     </tr>
                                   </thead>
                                   <tbody className="divide-y divide-divider bg-white dark:bg-gray-800">
@@ -2204,16 +2220,16 @@ export default function ForwardPage() {
                                       ? 'bg-warning-50/70 dark:bg-warning-900/20'
                                       : 'bg-danger-50 dark:bg-danger-900/30'
                                 }`}>
-                                  <td className="px-3 py-2">
-                                    <div className="flex items-center gap-2">
-                                      <span className={`w-5 h-5 rounded-full flex items-center justify-center text-xs flex-shrink-0 ${
+                                  <td className="px-3 py-2.5 align-middle">
+                                    <div className="flex items-center gap-2.5">
+                                      <span className={`w-5 h-5 rounded-full inline-flex items-center justify-center flex-shrink-0 ${
                                         result.success
                                           ? 'bg-success text-white'
                                           : result.paused
                                             ? 'bg-warning text-white'
                                             : 'bg-danger text-white'
                                       }`}>
-                                        {result.success ? '✓' : result.paused ? '⏸' : '✗'}
+                                        {renderStatusSvg(result, 'w-3 h-3')}
                                       </span>
                                       <div className="flex-1 min-w-0">
                                         <div className="font-medium text-foreground truncate">{result.description}</div>
@@ -2221,23 +2237,26 @@ export default function ForwardPage() {
                                           result.paused ? 'text-warning-700 dark:text-warning-300' : 'text-default-500'
                                         }`}>
                                           {result.paused
-                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停（拟关机），流量已自动摘除'}`
+                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停，流量已自动摘除'}`
                                             : targetLabel}
                                         </div>
                                       </div>
                                     </div>
                                   </td>
-                                  <td className="px-3 py-2 text-center">
+                                  <td className="px-3 py-2.5 text-center align-middle">
                                     <Chip 
                                       color={result.success ? 'success' : result.paused ? 'warning' : 'danger'} 
                                       variant="flat"
                                       size="sm"
-                                      className="min-w-[56px]"
+                                      classNames={{
+                                        base: "min-w-[60px] justify-center",
+                                        content: "text-center leading-none"
+                                      }}
                                     >
                                       {result.success ? '成功' : result.paused ? '已暂停' : '失败'}
                                     </Chip>
                                   </td>
-                                  <td className="px-3 py-2 text-center">
+                                  <td className="px-3 py-2.5 text-center align-middle">
                                     {result.success ? (
                                       <span className="font-semibold text-primary">
                                         {result.averageTime?.toFixed(0)}
@@ -2246,7 +2265,7 @@ export default function ForwardPage() {
                                       <span className="text-default-400">-</span>
                                     )}
                                   </td>
-                                  <td className="px-3 py-2 text-center">
+                                  <td className="px-3 py-2.5 text-center align-middle">
                                     {result.success ? (
                                       <span className={`font-semibold ${
                                         (result.packetLoss || 0) > 0 ? 'text-warning' : 'text-success'
@@ -2257,13 +2276,16 @@ export default function ForwardPage() {
                                       <span className="text-default-400">-</span>
                                     )}
                                   </td>
-                                  <td className="px-3 py-2 text-center">
+                                  <td className="px-3 py-2.5 text-center align-middle">
                                     {result.success && quality ? (
                                       <Chip 
                                         color={quality.color as any} 
                                         variant="flat" 
                                         size="sm"
-                                        className="text-xs"
+                                        classNames={{
+                                          base: "justify-center",
+                                          content: "text-xs text-center leading-none"
+                                        }}
                                       >
                                         {quality.text}
                                       </Chip>
@@ -2301,6 +2323,22 @@ export default function ForwardPage() {
                       {/* 移动端卡片展示 */}
                       <div className="md:hidden space-y-3">
                         {(() => {
+                          const renderStatusSvg = (r: { success: boolean; paused?: boolean }, cls: string) =>
+                            r.success ? (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                                <path d="M3.5 8.5L6.5 11.5L12.5 4.5" />
+                              </svg>
+                            ) : r.paused ? (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                                <rect x="4.25" y="3.5" width="2.75" height="9" rx="0.85" />
+                                <rect x="9" y="3.5" width="2.75" height="9" rx="0.85" />
+                              </svg>
+                            ) : (
+                              <svg className={`${cls} block`} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" aria-hidden="true">
+                                <path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" />
+                              </svg>
+                            );
+
                           // 使用后端返回的 chainType 和 inx 字段进行分组
                           const groupedResults = {
                             entry: diagnosisResult.results.filter(r => r.fromChainType === 1),
@@ -2338,15 +2376,15 @@ export default function ForwardPage() {
                                           ? 'border-warning-200 dark:border-warning-500/30 bg-warning-50/70 dark:bg-warning-900/20'
                                           : 'border-danger-200 dark:border-danger-300/30 bg-danger-50 dark:bg-danger-900/30'
                                     }`}>
-                                      <div className="flex items-start gap-2 mb-2">
-                                        <span className={`w-6 h-6 rounded-full flex items-center justify-center text-xs flex-shrink-0 ${
+                                      <div className="flex items-center gap-2.5 mb-2">
+                                        <span className={`w-6 h-6 rounded-full inline-flex items-center justify-center flex-shrink-0 ${
                                           result.success
                                             ? 'bg-success text-white'
                                             : result.paused
                                               ? 'bg-warning text-white'
                                               : 'bg-danger text-white'
                                         }`}>
-                                          {result.success ? '✓' : result.paused ? '⏸' : '✗'}
+                                          {renderStatusSvg(result, 'w-3.5 h-3.5')}
                                         </span>
                                         <div className="flex-1 min-w-0">
                                           <div className="font-semibold text-sm text-foreground break-words">
@@ -2360,7 +2398,10 @@ export default function ForwardPage() {
                                           color={result.success ? 'success' : result.paused ? 'warning' : 'danger'} 
                                           variant="flat"
                                           size="sm"
-                                          className="flex-shrink-0"
+                                          classNames={{
+                                            base: "min-w-[56px] justify-center flex-shrink-0",
+                                            content: "text-center leading-none"
+                                          }}
                                         >
                                           {result.success ? '成功' : result.paused ? '已暂停' : '失败'}
                                         </Chip>
@@ -2368,32 +2409,35 @@ export default function ForwardPage() {
                                       
                                       {result.success ? (
                                         <div className="grid grid-cols-3 gap-2 mt-2 pt-2 border-t border-divider">
-                                          <div className="text-center">
-                                            <div className="text-lg font-bold text-primary">
+                                          <div className="flex flex-col items-center justify-center text-center">
+                                            <div className="text-lg font-bold leading-none text-primary">
                                               {result.averageTime?.toFixed(0)}
                                             </div>
-                                            <div className="text-xs text-default-500">延迟(ms)</div>
+                                            <div className="text-xs leading-none text-default-500 mt-1">延迟(ms)</div>
                                           </div>
-                                          <div className="text-center">
-                                            <div className={`text-lg font-bold ${
+                                          <div className="flex flex-col items-center justify-center text-center">
+                                            <div className={`text-lg font-bold leading-none ${
                                               (result.packetLoss || 0) > 0 ? 'text-warning' : 'text-success'
                                             }`}>
                                               {result.packetLoss?.toFixed(1)}%
                                             </div>
-                                            <div className="text-xs text-default-500">丢包率</div>
+                                            <div className="text-xs leading-none text-default-500 mt-1">丢包率</div>
                                           </div>
-                                          <div className="text-center">
+                                          <div className="flex flex-col items-center justify-center text-center">
                                             {quality && (
                                               <>
                                                 <Chip 
                                                   color={quality.color as any} 
                                                   variant="flat" 
                                                   size="sm"
-                                                  className="text-xs"
+                                                  classNames={{
+                                                    base: "justify-center",
+                                                    content: "text-xs text-center leading-none"
+                                                  }}
                                                 >
                                                   {quality.text}
                                                 </Chip>
-                                                <div className="text-xs text-default-500 mt-0.5">质量</div>
+                                                <div className="text-xs leading-none text-default-500 mt-1">质量</div>
                                               </>
                                             )}
                                           </div>
@@ -2403,7 +2447,7 @@ export default function ForwardPage() {
                                           <div className={`text-xs ${
                                             result.paused ? 'text-warning-700 dark:text-warning-400' : 'text-danger'
                                           }`}>
-                                            {result.message || (result.paused ? '节点已暂停（拟关机），流量已自动摘除' : '连接失败')}
+                                            {result.message || (result.paused ? '节点已暂停，流量已自动摘除' : '连接失败')}
                                           </div>
                                         </div>
                                       )}

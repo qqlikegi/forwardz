@@ -189,25 +189,25 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
 
       {/* 四格核心指标：最快 / 平均 / 最慢 / 丢包率 */}
       <div className="grid grid-cols-4 gap-1 text-center">
-        <div className={`${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
+        <div className={`flex flex-col items-center justify-center ${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
           <div className="text-[10px] text-default-500 leading-tight whitespace-nowrap">最快</div>
           <div className={`${compact ? "text-[11px]" : "text-[11.5px]"} font-bold tabular-nums text-success mt-0.5 leading-tight whitespace-nowrap`}>
             {fmtMs(summary?.minLatency ?? null)}
           </div>
         </div>
-        <div className={`${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
+        <div className={`flex flex-col items-center justify-center ${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
           <div className="text-[10px] text-default-500 leading-tight whitespace-nowrap">平均</div>
           <div className={`${compact ? "text-[11px]" : "text-[11.5px]"} font-bold tabular-nums text-foreground mt-0.5 leading-tight whitespace-nowrap`}>
             {fmtMs(summary?.avgLatency ?? null)}
           </div>
         </div>
-        <div className={`${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
+        <div className={`flex flex-col items-center justify-center ${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
           <div className="text-[10px] text-default-500 leading-tight whitespace-nowrap">最慢</div>
           <div className={`${compact ? "text-[11px]" : "text-[11.5px]"} font-bold tabular-nums text-warning mt-0.5 leading-tight whitespace-nowrap`}>
             {fmtMs(summary?.maxLatency ?? null)}
           </div>
         </div>
-        <div className={`${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
+        <div className={`flex flex-col items-center justify-center ${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
           <div className="text-[10px] text-default-500 leading-tight whitespace-nowrap">丢包率</div>
           <div className={`${compact ? "text-[11px]" : "text-[11.5px]"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${lossColorClass}`}>
             {fmtLoss(summary?.packetLoss ?? null)}

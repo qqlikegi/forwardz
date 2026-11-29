@@ -314,7 +314,10 @@ export default function AgentUpgradeSettings() {
                     <Chip
                       size="sm"
                       variant="bordered"
-                      className="font-mono text-xs tabular-nums min-w-[56px] text-center"
+                      classNames={{
+                        base: "min-w-[60px] justify-center",
+                        content: "font-mono text-xs tabular-nums text-center leading-none",
+                      }}
                     >
                       {n.version ? `v${n.version}` : "未知版本"}
                     </Chip>

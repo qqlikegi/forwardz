@@ -433,7 +433,7 @@ func diagnoseChain(tunnel *Tunnel, chains []*ChainTunnel, endpoints func(n *Node
 		return &diagResult{
 			NodeID: n.ID, NodeName: n.Name, TargetIP: targetIP, TargetPort: targetPort,
 			Description: desc, Success: false, Paused: true,
-			Message: "节点已暂停（拟关机），流量已自动摘除",
+			Message: "节点已暂停，流量已自动摘除",
 			AverageTime: -1, PacketLoss: 0, Timestamp: now,
 			FromChainType: i64(fromType), FromInx: fromInx, ToChainType: toType, ToInx: toInx,
 		}

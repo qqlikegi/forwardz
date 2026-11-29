@@ -81,7 +81,7 @@ interface Node {
   tls?: number;  // 0 关 1 开
   socks?: number; // 0 关 1 开
   status: number; // 1: 在线, 0: 离线
-  paused?: boolean; // 是否已暂停（拟关机）
+  paused?: boolean; // 是否已暂停
   pausedUntil?: number | null; // 0: 永久暂停, >0: 自动恢复 UTC 时间戳 ms, null: 未暂停
   connectionStatus: 'online' | 'offline';
   systemInfo?: {
@@ -141,7 +141,7 @@ export default function NodePage() {
   const [installCommand, setInstallCommand] = useState('');
   const [currentNodeName, setCurrentNodeName] = useState('');
 
-  // 节点暂停（拟关机）弹窗状态（统一按中国北京时间 UTC+8 选择）
+  // 节点暂停弹窗状态（统一按中国北京时间 UTC+8 选择）
   const [pauseModalOpen, setPauseModalOpen] = useState(false);
   const [nodeToPause, setNodeToPause] = useState<Node | null>(null);
   const [pauseMode, setPauseMode] = useState<'timed' | 'permanent'>('timed');
@@ -580,7 +580,7 @@ export default function NodePage() {
     setPauseMinute(parts.minute);
   };
 
-  // 提交暂停节点（拟关机）
+  // 提交暂停节点
   const confirmPauseNode = async () => {
     if (!nodeToPause) return;
     let resumeAt: number | undefined;
@@ -607,7 +607,7 @@ export default function NodePage() {
       if (res.code === 0) {
         toast.success(
           pauseMode === 'permanent'
-            ? `节点「${nodeToPause.name}」已永久暂停（拟关机）`
+            ? `节点「${nodeToPause.name}」已永久暂停`
             : `节点「${nodeToPause.name}」已暂停，将于 ${formatChinaDateTime(resumeAt!)}（北京时间）自动恢复`
         );
         setPauseModalOpen(false);
@@ -882,10 +882,10 @@ export default function NodePage() {
                       </span>
                     </div>
                     {node.paused && (
-                      <div className="mt-1 px-2.5 py-1.5 rounded-lg bg-warning-50 dark:bg-warning-500/15 border border-warning-200 dark:border-warning-500/30 text-[11px] text-warning-700 dark:text-warning-300 leading-relaxed">
+                      <div className="mt-1 px-2.5 py-1.5 rounded-lg bg-warning-50 dark:bg-warning-500/15 border border-warning-200 dark:border-warning-500/30 text-[11px] text-warning-700 dark:text-warning-300 leading-relaxed text-center">
                         {node.pausedUntil && node.pausedUntil > 0
-                          ? `拟关机暂停中 · 将于 ${formatChinaDateTime(node.pausedUntil)}（北京时间）自动恢复`
-                          : '拟关机暂停中 · 永久暂停（手动恢复前不参与转发）'}
+                          ? `已暂停 · 将于 ${formatChinaDateTime(node.pausedUntil)}（北京时间）自动恢复`
+                          : '已暂停 · 永久暂停（手动恢复前不参与转发）'}
                       </div>
                     )}
                   </div>
@@ -936,18 +936,18 @@ export default function NodePage() {
                     </div>
 
                     <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="text-center p-2 bg-default-50 dark:bg-default-100 rounded">
-                        <div className="text-default-600 mb-0.5">上传</div>
-                        <div className="font-mono">
+                      <div className="flex flex-col items-center justify-center text-center p-2 bg-default-50 dark:bg-default-100 rounded">
+                        <div className="text-default-600 leading-tight">上传</div>
+                        <div className="font-mono mt-1 leading-tight">
                           {node.connectionStatus === 'online' && node.systemInfo 
                             ? formatSpeed(node.systemInfo.uploadSpeed) 
                             : '-'
                           }
                         </div>
                       </div>
-                      <div className="text-center p-2 bg-default-50 dark:bg-default-100 rounded">
-                        <div className="text-default-600 mb-0.5">下载</div>
-                        <div className="font-mono">
+                      <div className="flex flex-col items-center justify-center text-center p-2 bg-default-50 dark:bg-default-100 rounded">
+                        <div className="text-default-600 leading-tight">下载</div>
+                        <div className="font-mono mt-1 leading-tight">
                           {node.connectionStatus === 'online' && node.systemInfo 
                             ? formatSpeed(node.systemInfo.downloadSpeed) 
                             : '-'
@@ -958,18 +958,18 @@ export default function NodePage() {
 
                     {/* 流量统计 */}
                     <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="text-center p-2 bg-primary-50 dark:bg-primary-100/20 rounded border border-primary-200 dark:border-primary-300/20">
-                        <div className="text-primary-600 dark:text-primary-400 mb-0.5">↑ 上行流量</div>
-                        <div className="font-mono text-primary-700 dark:text-primary-300">
+                      <div className="flex flex-col items-center justify-center text-center p-2 bg-primary-50 dark:bg-primary-100/20 rounded border border-primary-200 dark:border-primary-300/20">
+                        <div className="text-primary-600 dark:text-primary-400 leading-tight">↑ 上行流量</div>
+                        <div className="font-mono text-primary-700 dark:text-primary-300 mt-1 leading-tight">
                           {node.connectionStatus === 'online' && node.systemInfo 
                             ? formatTraffic(node.systemInfo.uploadTraffic) 
                             : '-'
                           }
                         </div>
                       </div>
-                      <div className="text-center p-2 bg-success-50 dark:bg-success-100/20 rounded border border-success-200 dark:border-success-300/20">
-                        <div className="text-success-600 dark:text-success-400 mb-0.5">↓ 下行流量</div>
-                        <div className="font-mono text-success-700 dark:text-success-300">
+                      <div className="flex flex-col items-center justify-center text-center p-2 bg-success-50 dark:bg-success-100/20 rounded border border-success-200 dark:border-success-300/20">
+                        <div className="text-success-600 dark:text-success-400 leading-tight">↓ 下行流量</div>
+                        <div className="font-mono text-success-700 dark:text-success-300 mt-1 leading-tight">
                           {node.connectionStatus === 'online' && node.systemInfo 
                             ? formatTraffic(node.systemInfo.downloadTraffic) 
                             : '-'
@@ -1279,7 +1279,7 @@ export default function NodePage() {
           </ModalContent>
         </Modal>
 
-        {/* 节点暂停（拟关机）模态框 */}
+        {/* 节点暂停模态框 */}
         <Modal
           isOpen={pauseModalOpen}
           onOpenChange={(open) => {
@@ -1298,7 +1298,7 @@ export default function NodePage() {
               return (
                 <>
                   <ModalHeader className="flex flex-col gap-1">
-                    <h2 className="text-lg font-bold">暂停节点（拟关机）</h2>
+                    <h2 className="text-lg font-bold">暂停节点</h2>
                     <p className="text-xs font-normal text-default-500">
                       目标节点：<strong className="text-foreground">{nodeToPause?.name}</strong>
                     </p>
@@ -1403,7 +1403,7 @@ export default function NodePage() {
                     )}
 
                     <div className="text-xs text-default-500 leading-relaxed bg-default-50 dark:bg-default-100/50 rounded-lg p-3 border border-divider">
-                      暂停等效于节点关机：面板会先将该节点从隧道的轮询/主备/随机路由中无损摘除，再停止该节点上的监听服务并断开旧连接；恢复时会先拉起端口再切回转发，无需手动开关 VPS。
+                      暂停后，面板会先将该节点从隧道的轮询/主备/随机路由中无损摘除，再停止该节点上的监听服务并断开旧连接；恢复时自动拉起端口并重新接入转发。
                     </div>
                   </ModalBody>
                   <ModalFooter>
