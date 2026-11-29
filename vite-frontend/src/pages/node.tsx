@@ -608,7 +608,7 @@ export default function NodePage() {
         toast.success(
           pauseMode === 'permanent'
             ? `节点「${nodeToPause.name}」已永久暂停`
-            : `节点「${nodeToPause.name}」已暂停，将于 ${formatChinaDateTime(resumeAt!)}（北京时间）自动恢复`
+            : `节点「${nodeToPause.name}」已暂停，将于 ${formatChinaDateTime(resumeAt!)} 自动恢复`
         );
         setPauseModalOpen(false);
         setNodeToPause(null);
@@ -830,11 +830,11 @@ export default function NodePage() {
                 className="fz-card"
               >
                 <CardHeader className="pb-2">
-                  <div className="flex justify-between items-start w-full">
+                  <div className="flex justify-between items-center gap-2 w-full">
                     <div className="flex-1 min-w-0">
-                      <h3 className="font-semibold text-foreground truncate text-sm">{node.name}</h3>
+                      <h3 className="font-semibold text-foreground truncate text-sm" title={node.name}>{node.name}</h3>
                     </div>
-                    <div className="flex items-center gap-1.5 ml-2">
+                    <div className="flex items-center gap-1.5 flex-shrink-0">
                       {node.paused && (
                         <Chip
                           color="warning"
@@ -857,7 +857,7 @@ export default function NodePage() {
                   </div>
                 </CardHeader>
 
-                <CardBody className="pt-0 pb-3">
+                <CardBody className="pt-0 pb-3 flex flex-col">
                   {/* 基础信息 */}
                   <div className="space-y-2 mb-4">
                     <div className="flex justify-between items-center text-sm min-w-0">
@@ -881,59 +881,69 @@ export default function NodePage() {
                         }
                       </span>
                     </div>
-                    {node.paused && (
-                      <div className="mt-1 px-2.5 py-1.5 rounded-lg bg-warning-50 dark:bg-warning-500/15 border border-warning-200 dark:border-warning-500/30 text-[11px] text-warning-700 dark:text-warning-300 leading-relaxed text-center">
-                        {node.pausedUntil && node.pausedUntil > 0
-                          ? `已暂停 · 将于 ${formatChinaDateTime(node.pausedUntil)}（北京时间）自动恢复`
-                          : '已暂停 · 永久暂停（手动恢复前不参与转发）'}
-                      </div>
-                    )}
                   </div>
 
                   {/* 系统监控 */}
                   <div className="space-y-3 mb-4">
-                    <div className="grid grid-cols-2 gap-3">
-                      <div>
-                        <div className="flex justify-between text-xs mb-1">
-                          <span>CPU</span>
-                          <span className="font-mono">
-                            {node.connectionStatus === 'online' && node.systemInfo 
-                              ? `${node.systemInfo.cpuUsage.toFixed(1)}%` 
-                              : '-'
-                            }
-                          </span>
-                        </div>
-                        <Progress
-                          value={node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.cpuUsage : 0}
-                          color={getProgressColor(
-                            node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.cpuUsage : 0,
-                            node.connectionStatus !== 'online'
-                          )}
-                          size="sm"
-                          aria-label="CPU使用率"
-                        />
+                    {node.paused ? (
+                      <div
+                        className="h-[28px] px-2.5 rounded-lg bg-warning-50 dark:bg-warning-500/15 border border-warning-200 dark:border-warning-500/30 text-[11px] text-warning-700 dark:text-warning-300 flex items-center justify-center text-center leading-none truncate"
+                        title={
+                          node.pausedUntil && node.pausedUntil > 0
+                            ? `将于 ${formatChinaDateTime(node.pausedUntil)} 自动恢复`
+                            : '永久暂停（手动恢复前不参与转发）'
+                        }
+                      >
+                        <span className="truncate">
+                          {node.pausedUntil && node.pausedUntil > 0
+                            ? `将于 ${formatChinaDateTime(node.pausedUntil)} 自动恢复`
+                            : '永久暂停（手动恢复前不参与转发）'}
+                        </span>
                       </div>
-                      <div>
-                        <div className="flex justify-between text-xs mb-1">
-                          <span>内存</span>
-                          <span className="font-mono">
-                            {node.connectionStatus === 'online' && node.systemInfo 
-                              ? `${node.systemInfo.memoryUsage.toFixed(1)}%` 
-                              : '-'
-                            }
-                          </span>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-3 h-[28px] items-center">
+                        <div>
+                          <div className="flex justify-between text-xs mb-1 leading-none">
+                            <span>CPU</span>
+                            <span className="font-mono">
+                              {node.connectionStatus === 'online' && node.systemInfo 
+                                ? `${node.systemInfo.cpuUsage.toFixed(1)}%` 
+                                : '-'
+                              }
+                            </span>
+                          </div>
+                          <Progress
+                            value={node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.cpuUsage : 0}
+                            color={getProgressColor(
+                              node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.cpuUsage : 0,
+                              node.connectionStatus !== 'online'
+                            )}
+                            size="sm"
+                            aria-label="CPU使用率"
+                          />
                         </div>
-                        <Progress
-                          value={node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.memoryUsage : 0}
-                          color={getProgressColor(
-                            node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.memoryUsage : 0,
-                            node.connectionStatus !== 'online'
-                          )}
-                          size="sm"
-                          aria-label="内存使用率"
-                        />
+                        <div>
+                          <div className="flex justify-between text-xs mb-1 leading-none">
+                            <span>内存</span>
+                            <span className="font-mono">
+                              {node.connectionStatus === 'online' && node.systemInfo 
+                                ? `${node.systemInfo.memoryUsage.toFixed(1)}%` 
+                                : '-'
+                              }
+                            </span>
+                          </div>
+                          <Progress
+                            value={node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.memoryUsage : 0}
+                            color={getProgressColor(
+                              node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.memoryUsage : 0,
+                              node.connectionStatus !== 'online'
+                            )}
+                            size="sm"
+                            aria-label="内存使用率"
+                          />
+                        </div>
                       </div>
-                    </div>
+                    )}
 
                     <div className="grid grid-cols-2 gap-2 text-xs">
                       <div className="flex flex-col items-center justify-center text-center p-2 bg-default-50 dark:bg-default-100 rounded">
@@ -980,7 +990,7 @@ export default function NodePage() {
                   </div>
 
                   {/* 操作按钮 */}
-                  <div className="space-y-1.5">
+                  <div className="mt-auto space-y-1.5">
                     <div className="flex gap-1.5">
                       <Button
                         size="sm"
