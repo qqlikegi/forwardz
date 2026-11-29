@@ -4,7 +4,6 @@ import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Divider } from "@heroui/divider";
 import toast from "react-hot-toast";
 
-import { NumberInput, isValidNumber } from "@/components/number-input";
 import { getLatencyPolicy, saveLatencyPolicy } from "@/api";
 
 const DEFAULT_INTERVAL_SEC = 60;
@@ -30,7 +29,7 @@ const formatIntervalLabel = (sec: number): string => {
   return `每 ${m} 分 ${s} 秒`;
 };
 
-/** 隧道与转发 24h 延迟自动探测间隔配置：支持 10s–60m 预设或自定义秒数，底层 5 分钟分桶聚合省额度 */
+/** 隧道与转发 24h 延迟自动探测间隔配置：支持 10s–60m 预设档位与关闭 */
 export default function LatencyProbeSettings() {
   const [intervalSec, setIntervalSec] = useState<number>(DEFAULT_INTERVAL_SEC);
   const [original, setOriginal] = useState<number>(DEFAULT_INTERVAL_SEC);
@@ -62,26 +61,9 @@ export default function LatencyProbeSettings() {
 
   if (!supported) return null;
 
-  const valid = intervalSec === 0 || isValidNumber(intervalSec, 10, 3600);
+  const valid =
+    intervalSec === 0 || (Number.isInteger(intervalSec) && intervalSec >= 10 && intervalSec <= 3600);
   const changed = intervalSec !== original;
-  const dailyRuns = intervalSec > 0 ? Math.floor(86400 / intervalSec) : 0;
-
-  // 基于 5 分钟分桶聚合存储（每轮仅写 1 行 SQLite，亚分钟走 DO alarm，≥1m 走单 Cron）估算 CF Free 日额度占比
-  const quotaHint = (() => {
-    if (intervalSec === 0) {
-      return "后台 0 探测、0 数据库写入；点击卡片「测速」或「诊断」仍可即时更新。";
-    }
-    if (!valid) {
-      return "请输入 0（关闭）或 10–3600 秒之间的整数。";
-    }
-    if (intervalSec < 60) {
-      const writesPct = Math.max(1, Math.round(((dailyRuns * 3) / 100000) * 100));
-      const reqPct = Math.max(1, Math.round(((dailyRuns * 2) / 100000) * 100));
-      return `已启用 5 分钟分桶聚合 + 单次快探（count=1）：CF Free 约占 ~${writesPct}% 写行 / ~${reqPct}% DO 请求，免费版可稳跑。`;
-    }
-    const writesPct = ((dailyRuns / 100000) * 100).toFixed(1);
-    return `走统一单 Cron + 5 分钟分桶聚合：CF Free 仅占约 ${writesPct}% 写行，极度省额度。`;
-  })();
 
   const handleSave = async () => {
     if (!valid) return;
@@ -137,57 +119,29 @@ export default function LatencyProbeSettings() {
         </div>
       </CardHeader>
       <Divider />
-      <CardBody className="px-5 py-5 space-y-4">
-        {/* 快捷预设档位 */}
-        <div className="space-y-2">
-          <div className="text-xs font-medium text-default-600">常用频率预设</div>
-          <div className="grid grid-cols-3 md:grid-cols-9 gap-2">
-            {PRESETS.map((p) => {
-              const active = intervalSec === p.value;
-              return (
-                <button
-                  key={p.value}
-                  type="button"
-                  onClick={() => setIntervalSec(p.value)}
-                  className={`px-2 py-2 text-center border transition-colors cursor-pointer ${
-                    active
-                      ? "bg-primary/15 border-primary text-primary font-semibold"
-                      : "fz-cell hover:bg-[var(--fz-fill)] text-foreground"
-                  }`}
-                  style={{ borderRadius: "var(--fz-r-cell)" }}
-                >
-                  <div className="text-xs leading-tight whitespace-nowrap">{p.label}</div>
-                  <div className={`text-[10px] mt-0.5 leading-tight ${active ? "text-primary/80" : "text-default-400"}`}>
-                    {p.tag}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* 自定义输入 + 每日采样密度与 CF 额度预估 */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
-          <NumberInput
-            label="自定义探测间隔（秒）"
-            value={intervalSec}
-            onValueChange={(v) => setIntervalSec(v)}
-            min={0}
-            max={3600}
-            variant="bordered"
-            description="支持 10–3600 秒（10秒–60分钟），填 0 表示关闭自动探测"
-          />
-          <div className="fz-cell px-3.5 py-3 space-y-1">
-            <div className="text-xs font-medium text-default-600">采样密度与 CF Free 额度预估</div>
-            <div className="text-sm font-semibold text-foreground tabular-nums">
-              {intervalSec === 0
-                ? "仅手动测速 / 诊断记录"
-                : !valid
-                  ? "请输入 0 或 10–3600 之间的整数"
-                  : `${formatIntervalLabel(intervalSec)} · 约 ${dailyRuns.toLocaleString()} 次 / 天`}
-            </div>
-            <div className="text-[11px] text-default-500 leading-relaxed">{quotaHint}</div>
-          </div>
+      <CardBody className="px-5 py-5">
+        <div className="grid grid-cols-3 md:grid-cols-9 gap-2">
+          {PRESETS.map((p) => {
+            const active = intervalSec === p.value;
+            return (
+              <button
+                key={p.value}
+                type="button"
+                onClick={() => setIntervalSec(p.value)}
+                className={`px-2 py-2 text-center border transition-colors cursor-pointer ${
+                  active
+                    ? "bg-primary/15 border-primary text-primary font-semibold"
+                    : "fz-cell hover:bg-[var(--fz-fill)] text-foreground"
+                }`}
+                style={{ borderRadius: "var(--fz-r-cell)" }}
+              >
+                <div className="text-xs leading-tight whitespace-nowrap">{p.label}</div>
+                <div className={`text-[10px] mt-0.5 leading-tight ${active ? "text-primary/80" : "text-default-400"}`}>
+                  {p.tag}
+                </div>
+              </button>
+            );
+          })}
         </div>
       </CardBody>
     </Card>
