@@ -1690,7 +1690,7 @@ export default function TunnelPage() {
                                           result.paused ? 'text-warning-700 dark:text-warning-300' : 'text-default-500'
                                         }`}>
                                           {result.paused
-                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停，流量已自动摘除'}`
+                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停'}`
                                             : targetLabel}
                                         </div>
                                       </div>
@@ -1900,7 +1900,7 @@ export default function TunnelPage() {
                                   <div className={`text-xs ${
                                     result.paused ? 'text-warning-700 dark:text-warning-400' : 'text-danger'
                                   }`}>
-                                    {result.message || (result.paused ? '节点已暂停，流量已自动摘除' : '连接失败')}
+                                    {result.message || (result.paused ? '节点已暂停' : '连接失败')}
                                   </div>
                                 </div>
                               )}
