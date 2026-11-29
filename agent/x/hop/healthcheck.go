@@ -37,6 +37,9 @@ func (p *chainHop) healthCheckLoop(ctx context.Context) {
 	if log == nil {
 		log = logger.Default()
 	}
+	if log == nil {
+		log = logger.LoggerGroup()
+	}
 
 	var mu sync.Mutex
 	healthyFails := make(map[*chain.Node]int)

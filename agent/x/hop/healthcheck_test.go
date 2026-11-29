@@ -65,7 +65,7 @@ func TestRoundRobinBackgroundHealthCheckAndRecovery(t *testing.T) {
 		SelectorOption(sel),
 		HealthCheckIntervalOption(60*time.Millisecond),
 		HealthCheckTimeoutOption(150*time.Millisecond),
-		LoggerOption(logger.Nop()),
+		LoggerOption(logger.LoggerGroup()),
 	)
 	defer func() {
 		if c, ok := h.(io.Closer); ok {
@@ -148,7 +148,7 @@ func TestFIFOPrimaryBackupOrderAndFailover(t *testing.T) {
 		SelectorOption(sel),
 		HealthCheckIntervalOption(60*time.Millisecond),
 		HealthCheckTimeoutOption(150*time.Millisecond),
-		LoggerOption(logger.Nop()),
+		LoggerOption(logger.LoggerGroup()),
 	)
 	defer func() {
 		if c, ok := h.(io.Closer); ok {
@@ -202,7 +202,7 @@ func TestRandomStrategyAndAllFailedFallback(t *testing.T) {
 		NameOption("test-rand"),
 		NodeOption(nodeA, nodeB),
 		SelectorOption(sel),
-		LoggerOption(logger.Nop()),
+		LoggerOption(logger.LoggerGroup()),
 	)
 	defer func() {
 		if c, ok := h.(io.Closer); ok {
