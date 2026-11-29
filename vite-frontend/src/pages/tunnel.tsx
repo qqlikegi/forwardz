@@ -386,13 +386,23 @@ export default function TunnelPage() {
     
     setSubmitLoading(true);
     try {
-      // 过滤掉占位节点（nodeId === -1 的节点）
+      // 过滤掉占位节点（nodeId === -1 的节点），并统一补齐同组所有节点的协议与负载策略
       const cleanedChainNodes = (form.chainNodes || [])
-        .map(group => group.filter(node => node.nodeId !== -1))
+        .map(group => {
+          const groupProtocol = group[0]?.protocol || 'tls';
+          const groupStrategy = group[0]?.strategy || 'round';
+          return group
+            .filter(node => node.nodeId !== -1)
+            .map(node => ({ ...node, protocol: node.protocol || groupProtocol, strategy: groupStrategy }));
+        })
         .filter(group => group.length > 0); // 移除空组
       
-      // 过滤掉出口节点中的占位节点
-      const cleanedOutNodeId = (form.outNodeId || []).filter(node => node.nodeId !== -1);
+      // 过滤掉出口节点中的占位节点，并统一补齐协议与负载策略
+      const outProtocol = form.outNodeId?.[0]?.protocol || 'tls';
+      const outStrategy = form.outNodeId?.[0]?.strategy || 'round';
+      const cleanedOutNodeId = (form.outNodeId || [])
+        .filter(node => node.nodeId !== -1)
+        .map(node => ({ ...node, protocol: node.protocol || outProtocol, strategy: outStrategy }));
       
       // 将换行符分隔的IP转换为逗号分隔
       const inIpString = form.inIp
@@ -1152,7 +1162,9 @@ export default function TunnelPage() {
                                 const realNodes = currentOutNodes.filter(ct => ct.nodeId !== -1);
                                 const newOutNodeId: ChainTunnel[] = selectedIds.map(nodeId => {
                                   const existing = realNodes.find(ct => ct.nodeId === nodeId);
-                                  return existing || { nodeId, chainType: 3, protocol, strategy };
+                                  return existing
+                                    ? { ...existing, protocol: existing.protocol || protocol, strategy }
+                                    : { nodeId, chainType: 3, protocol, strategy };
                                 });
                                 setForm(prev => ({ ...prev, outNodeId: newOutNodeId }));
                               }}

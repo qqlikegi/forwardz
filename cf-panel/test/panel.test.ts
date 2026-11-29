@@ -641,6 +641,122 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(newCmds).toContain("AddService");
     expect(newCmds).toContain("PauseService");
 
+    // 9b. 验证新增更高 ID 出口节点并切换轮询（TCP 协议）时的三阶段安全下发顺序、重试与对账收敛
+    expect(
+      (
+        await apiPost(
+          "/api/v1/node/create",
+          {
+            name: "新增出口C",
+            serverIp: "3.3.3.3",
+            port: "30000-30050",
+            tcpListenAddr: "[::]",
+            udpListenAddr: "[::]",
+          },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const nodesAfterC = await apiPost<Array<{ id: number; name: string }>>(
+      "/api/v1/node/list",
+      {},
+      adminToken,
+    );
+    const nodeC = nodesAfterC.data.find((n) => n.name === "新增出口C")!;
+    expect(nodeC.id).toBeGreaterThan(entryNodeId);
+    const installC = await apiPost<string>("/api/v1/node/install", { id: nodeC.id }, adminToken);
+    expect(installC.code).toBe(0);
+    const secretC = /-s (\S+)/.exec(installC.data)![1];
+    const timeline: string[] = [];
+    const onAMsg = (ev: MessageEvent) => {
+      const raw = typeof ev.data === "string" ? ev.data : "";
+      if (raw === "pong") return;
+      try {
+        const parsed = JSON.parse(decryptIfNeeded(raw, secretA));
+        if (parsed.type === "UpdateChains" || parsed.type === "UpdateService") {
+          timeline.push(`A:${parsed.type}`);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    agentA.ws.addEventListener("message", onAMsg);
+    const agentC = await connectFakeAgent(secretC, (cmd) => {
+      if (cmd.type === "AddService" || cmd.type === "UpdateService") {
+        timeline.push(`C:${cmd.type}`);
+      }
+      return {};
+    });
+    await sleep(50);
+
+    const aLenBeforeEdit = agentA.received.length;
+    const editRes = await apiPost(
+      "/api/v1/tunnel/update",
+      {
+        id: tunnelId,
+        name: "测试隧道1",
+        type: 2,
+        flow: 2,
+        trafficRatio: 1,
+        inNodeId: [{ nodeId: entryNodeId, chainType: 1 }],
+        chainNodes: [],
+        outNodeId: [
+          { nodeId: exitNodeId, chainType: 3, protocol: "tcp", strategy: "round" },
+          { nodeId: nodeC.id, chainType: 3, protocol: "tcp", strategy: "round" },
+        ],
+      },
+      adminToken,
+    );
+    agentA.ws.removeEventListener("message", onAMsg);
+    expect(editRes.code).toBe(0);
+
+    const aEditCmds = agentA.received.slice(aLenBeforeEdit);
+    const updChain = aEditCmds.find((m) => m.type === "UpdateChains");
+    expect(updChain).toBeDefined();
+    expect(updChain!.data.data.hops[0].selector.strategy).toBe("round");
+    expect(updChain!.data.data.hops[0].selector.failTimeout).toBe(30_000_000_000);
+    expect(updChain!.data.data.hops[0].nodes).toHaveLength(2);
+    // 出口 C 的 AddService 必须在入口 A 的 UpdateChains 之前下发完成（先开端口再切路由）
+    const cAddIdx = timeline.indexOf("C:AddService");
+    const aUpdChainIdx = timeline.indexOf("A:UpdateChains");
+    expect(cAddIdx).toBeGreaterThanOrEqual(0);
+    expect(aUpdChainIdx).toBeGreaterThan(cAddIdx);
+    const cAddSvc = agentC.received.find((m) => m.type === "AddService");
+    expect(cAddSvc).toBeDefined();
+    expect(cAddSvc!.data[0].listener.type).toBe("tcp");
+    // 入口转发服务必须下发 retries=1 与 dialTimeout=5s，支持单次连接内自动故障重试
+    const aUpdSvcs = aEditCmds.filter((m) => m.type === "UpdateService").flatMap((m) => m.data);
+    expect(aUpdSvcs.length).toBeGreaterThanOrEqual(2);
+    for (const s of aUpdSvcs) {
+      expect(s.handler.retries).toBe(1);
+      expect(s.metadata.dialTimeout).toBe("5s");
+    }
+
+    // 入口 A 回报当前已同步好的配置（模拟 Go 序列化），/flow/config 对账应 0 变更收敛
+    const reportedServices = aUpdSvcs.map((s: any) => ({
+      ...s,
+      metadata: { ...s.metadata, paused: true },
+    }));
+    const aLenBeforeStable = agentA.received.length;
+    const stableCfgResp = await SELF.fetch(
+      `https://panel.test/flow/config?secret=${secretA}`,
+      {
+        method: "POST",
+        body: encryptForNode(
+          secretA,
+          JSON.stringify({
+            limiters: [],
+            chains: [updChain!.data.data],
+            services: reportedServices,
+          }),
+        ),
+      },
+    );
+    expect(await stableCfgResp.text()).toBe("ok");
+    await sleep(100);
+    expect(agentA.received.slice(aLenBeforeStable)).toHaveLength(0);
+
+    agentC.close();
     agentA.close();
     agentB.close();
     await sleep(50);

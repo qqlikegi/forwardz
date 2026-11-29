@@ -60,6 +60,9 @@ func (f *failFilter[T]) Filter(ctx context.Context, vs ...T) []T {
 		}
 		l = append(l, v)
 	}
+	if len(l) == 0 {
+		return vs
+	}
 	return l
 }
 

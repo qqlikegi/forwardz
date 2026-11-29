@@ -200,13 +200,39 @@ func tunnelCreate(c *Ctx) any {
 	if tunnelType != 2 {
 		return ok()
 	}
-	// 下发配置：任何一步失败都整体回滚（删除已下发的 chain/service 和数据库记录）
+	// 下发配置（下游优先：出口 -> 中间跳逆序 -> 入口），避免入口提前连向尚未开启监听的下游节点；
+	// 任何一步失败都整体回滚（删除已下发的 chain/service 和数据库记录）
 	var chainOK, serviceOK []int64
 	rollback := func(r *AgentResult) R {
 		rollbackCreateTunnel(tunnelID, chainOK, serviceOK)
 		return fail(r.Msg)
 	}
-	// 1. 入口节点：Chain 指向第一跳，没有中间跳时直接指向出口
+	// 1. 出口节点：监听 Service
+	for _, out := range outNodes {
+		if r := agentAddChainService(out.NodeID, out, nodes, 0); !r.ok() {
+			return rollback(r)
+		}
+		serviceOK = append(serviceOK, out.NodeID)
+	}
+	// 2. 中间跳（从靠近出口的一跳往前）：Chain 指向下一跳 + 监听 Service
+	for i := len(hops) - 1; i >= 0; i-- {
+		next := outNodes
+		if i+1 < len(hops) {
+			next = hops[i+1]
+		}
+		retries := chainRetries(len(next))
+		for _, ct := range hops[i] {
+			if r := agentAddChains(ct.NodeID, next, nodes); !r.ok() {
+				return rollback(r)
+			}
+			chainOK = append(chainOK, ct.NodeID)
+			if r := agentAddChainService(ct.NodeID, ct, nodes, retries); !r.ok() {
+				return rollback(r)
+			}
+			serviceOK = append(serviceOK, ct.NodeID)
+		}
+	}
+	// 3. 入口节点：Chain 指向第一跳，没有中间跳时直接指向出口
 	for _, in := range inNodes {
 		next := outNodes
 		if len(hops) > 0 {
@@ -216,30 +242,6 @@ func tunnelCreate(c *Ctx) any {
 			return rollback(r)
 		}
 		chainOK = append(chainOK, in.NodeID)
-	}
-	// 2. 中间跳：Chain 指向下一跳（最后一跳指向出口）+ 监听 Service
-	for i, hop := range hops {
-		next := outNodes
-		if i+1 < len(hops) {
-			next = hops[i+1]
-		}
-		for _, ct := range hop {
-			if r := agentAddChains(ct.NodeID, next, nodes); !r.ok() {
-				return rollback(r)
-			}
-			chainOK = append(chainOK, ct.NodeID)
-			if r := agentAddChainService(ct.NodeID, ct, nodes); !r.ok() {
-				return rollback(r)
-			}
-			serviceOK = append(serviceOK, ct.NodeID)
-		}
-	}
-	// 3. 出口节点：监听 Service
-	for _, out := range outNodes {
-		if r := agentAddChainService(out.NodeID, out, nodes); !r.ok() {
-			return rollback(r)
-		}
-		serviceOK = append(serviceOK, out.NodeID)
 	}
 	return ok()
 }

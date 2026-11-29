@@ -11,6 +11,7 @@ import {
   type AgentMessenger,
   type AgentResult,
   chainData,
+  chainRetries,
   chainServiceData,
   forwardServicesData,
   limiterData,
@@ -67,6 +68,7 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
     list.length > 0 && list.every((ct) => nodes.has(ct.nodeId));
 
   // 1. 隧道转发链 & 监听服务
+  const entryRetriesByTunnel = new Map<number, number>();
   for (const [tid, chains] of chainsByTunnel.entries()) {
     const t = tunnels.get(tid);
     if (!t || t.type !== 2) continue;
@@ -75,11 +77,13 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
     const nextOf = (i: number): ChainTunnelRow[] =>
       i + 1 < hops.length ? hops[i + 1] : outNodes;
 
+    const firstNext = nextOf(-1);
+    entryRetriesByTunnel.set(tid, chainRetries(firstNext.length));
+
     for (const ct of inNodes) {
       const s = states.get(ct.nodeId);
-      const next = nextOf(-1);
-      if (s && nodes.has(ct.nodeId) && allExist(next)) {
-        const d = chainData(ct.nodeId, next, nodes);
+      if (s && nodes.has(ct.nodeId) && allExist(firstNext)) {
+        const d = chainData(ct.nodeId, firstNext, nodes);
         s.chains.set(String(d.name), d);
       }
     }
@@ -92,7 +96,7 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
           const d = chainData(ct.nodeId, next, nodes);
           s.chains.set(String(d.name), d);
         }
-        const svc = chainServiceData(ct.nodeId, ct, nodes);
+        const svc = chainServiceData(ct.nodeId, ct, nodes, chainRetries(next.length));
         s.services.set(String(svc.name), svc);
       }
     }
@@ -138,6 +142,7 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
     const ut = utByKey.get(`${f.userId}:${f.tunnelId}`) ?? null;
     const limiter = ut ? ut.speedId : null;
     const name = serviceName(f.id, f.userId, ut);
+    const retries = t.type === 2 ? (entryRetriesByTunnel.get(f.tunnelId) ?? 0) : 0;
     const chains = chainsByTunnel.get(f.tunnelId) ?? [];
     for (const ct of chains) {
       if (ct.chainType !== 1) continue;
@@ -145,7 +150,7 @@ export function desiredStates(db: PanelDB, nodeIds: number[] | null): Map<number
       const node = nodes.get(ct.nodeId);
       const port = portsByForward.get(f.id)?.get(ct.nodeId);
       if (!s || !node || port === undefined) continue;
-      for (const svc of forwardServicesData(name, limiter, node, f, port, t)) {
+      for (const svc of forwardServicesData(name, limiter, node, f, port, t, retries)) {
         const n = String(svc.name);
         s.services.set(n, svc);
         s.paused.set(n, f.status === 0);
@@ -186,6 +191,12 @@ function strVal(v: unknown): string {
   return typeof v === "string" ? v : String(v);
 }
 
+function intStr(v: unknown): string {
+  if (v === null || v === undefined || v === "") return "0";
+  const n = Number(v);
+  return Number.isFinite(n) ? String(Math.trunc(n)) : strVal(v);
+}
+
 function subObj(m: Record<string, unknown>, key: string): Record<string, unknown> {
   const v = m[key];
   return v && typeof v === "object" && !Array.isArray(v)
@@ -201,26 +212,38 @@ function objList(m: Record<string, unknown>, key: string): Record<string, unknow
 
 function serviceFP(m: Record<string, unknown>): string {
   const fwd = subObj(m, "forwarder");
+  const handler = subObj(m, "handler");
+  const listener = subObj(m, "listener");
+  const listenerMeta = subObj(listener, "metadata");
+  const meta = subObj(m, "metadata");
   const targets = objList(fwd, "nodes").map((n) => strVal(n.addr));
   return [
     strVal(m.addr),
     strVal(m.limiter),
-    strVal(subObj(m, "handler").type),
-    strVal(subObj(m, "handler").chain),
-    strVal(subObj(m, "listener").type),
+    strVal(handler.type),
+    strVal(handler.chain),
+    intStr(handler.retries),
+    strVal(listener.type),
+    strVal(listenerMeta["mux.keepaliveTimeout"]),
     targets.join(","),
     strVal(subObj(fwd, "selector").strategy),
-    strVal(subObj(m, "metadata").interface),
+    strVal(meta.interface),
+    strVal(meta.dialTimeout),
   ].join("|");
 }
 
 function chainFP(m: Record<string, unknown>): string {
   const parts: string[] = [];
   for (const hop of objList(m, "hops")) {
-    parts.push(`hop:${strVal(subObj(hop, "selector").strategy)}:${strVal(hop.interface)}`);
+    const sel = subObj(hop, "selector");
+    parts.push(
+      `hop:${strVal(sel.strategy)}:${intStr(sel.failTimeout)}:${strVal(hop.interface)}`,
+    );
     for (const n of objList(hop, "nodes")) {
+      const dialer = subObj(n, "dialer");
+      const dMeta = subObj(dialer, "metadata");
       parts.push(
-        `${strVal(n.addr)}:${strVal(subObj(n, "dialer").type)}:${strVal(subObj(n, "connector").type)}`,
+        `${strVal(n.addr)}:${strVal(dialer.type)}:${strVal(dMeta.handshakeTimeout)}:${strVal(dMeta["mux.keepaliveTimeout"])}:${strVal(subObj(n, "connector").type)}`,
       );
     }
   }
@@ -241,22 +264,15 @@ function sortedKeys<V>(m: Map<string, V>): string[] {
   return Array.from(m.keys()).sort();
 }
 
-export async function applyDiff(
+type DiffNote = (action: string, name: string, r: AgentResult) => boolean;
+
+async function syncLimiters(
   messenger: AgentMessenger,
   nodeId: number,
   have: NodeState,
   want: NodeState,
-): Promise<string[]> {
-  const errs: string[] = [];
-  let changed = 0;
-  const note = (action: string, name: string, r: AgentResult): boolean => {
-    changed++;
-    if (resultOk(r)) return true;
-    errs.push(`${action} ${name}: ${r.msg}`);
-    return false;
-  };
-
-  // 1. 限速器
+  note: DiffNote,
+): Promise<void> {
   for (const name of sortedKeys(want.limiters)) {
     const d = want.limiters.get(name)!;
     const old = have.limiters.get(name);
@@ -270,14 +286,24 @@ export async function applyDiff(
       note("更新限速器", name, r);
     }
   }
+}
 
-  // 2. 转发链
+async function syncChains(
+  messenger: AgentMessenger,
+  nodeId: number,
+  have: NodeState,
+  want: NodeState,
+  mode: "add" | "update" | "all",
+  note: DiffNote,
+): Promise<void> {
   for (const name of sortedKeys(want.chains)) {
     const d = want.chains.get(name)!;
     const old = have.chains.get(name);
     if (!old) {
+      if (mode === "update") continue;
       note("创建转发链", name, okIf(await messenger.sendMsg(nodeId, d, "AddChains"), "exists"));
     } else if (chainFP(old) !== chainFP(d)) {
+      if (mode === "add") continue;
       let r = await messenger.sendMsg(nodeId, { chain: name, data: d }, "UpdateChains");
       if (r.msg.includes("not found")) {
         r = okIf(await messenger.sendMsg(nodeId, d, "AddChains"), "exists");
@@ -285,9 +311,20 @@ export async function applyDiff(
       note("更新转发链", name, r);
     }
   }
+}
 
-  // 3. 服务
+async function syncServices(
+  messenger: AgentMessenger,
+  nodeId: number,
+  have: NodeState,
+  want: NodeState,
+  kind: "tls" | "forward" | "all",
+  note: DiffNote,
+): Promise<void> {
   for (const name of sortedKeys(want.services)) {
+    const isTls = name.endsWith("_tls");
+    if (kind === "tls" && !isTls) continue;
+    if (kind === "forward" && isTls) continue;
     const d = want.services.get(name)!;
     const old = have.services.get(name);
     let pushed = false;
@@ -312,8 +349,15 @@ export async function applyDiff(
       note("恢复服务", name, await messenger.sendMsg(nodeId, { services: [name] }, "ResumeService"));
     }
   }
+}
 
-  // 4. 删除多余配置：服务 -> 转发链 -> 限速器
+async function deleteExtras(
+  messenger: AgentMessenger,
+  nodeId: number,
+  have: NodeState,
+  want: NodeState,
+  note: DiffNote,
+): Promise<void> {
   const extraSvc: string[] = [];
   for (const name of sortedKeys(have.services)) {
     if (!want.services.has(name) && PANEL_SERVICE_RE.test(name)) {
@@ -345,6 +389,27 @@ export async function applyDiff(
       );
     }
   }
+}
+
+export async function applyDiff(
+  messenger: AgentMessenger,
+  nodeId: number,
+  have: NodeState,
+  want: NodeState,
+): Promise<string[]> {
+  const errs: string[] = [];
+  let changed = 0;
+  const note: DiffNote = (action, name, r) => {
+    changed++;
+    if (resultOk(r)) return true;
+    errs.push(`${action} ${name}: ${r.msg}`);
+    return false;
+  };
+
+  await syncLimiters(messenger, nodeId, have, want, note);
+  await syncChains(messenger, nodeId, have, want, "all", note);
+  await syncServices(messenger, nodeId, have, want, "all", note);
+  await deleteExtras(messenger, nodeId, have, want, note);
 
   if (changed > 0) {
     console.log(
@@ -359,20 +424,53 @@ export async function applyDiff(
   return errs;
 }
 
+/**
+ * 多节点安全三阶段下发：
+ * 1. 先在所有在线节点创建/更新限速器、新增转发链与 *_tls 隧道监听服务（确保新加入的出口/中转端口先就绪）；
+ * 2. 再更新已有转发链（切换路由指向已就绪的新节点）并同步入口转发服务；
+ * 3. 最后清理废弃的服务 / 转发链 / 限速器，避免切换瞬间出现“先切路由后开端口”导致的误杀拉黑。
+ */
 export async function pushChanges(
   messenger: AgentMessenger,
   before: Map<number, NodeState>,
   after: Map<number, NodeState>,
 ): Promise<string[]> {
   const errs: string[] = [];
-  const ids = Array.from(after.keys()).sort((a, b) => a - b);
-  for (const id of ids) {
-    if (!messenger.nodeOnline(id)) continue;
-    const b = before.get(id) ?? newNodeState();
-    const diffs = await applyDiff(messenger, id, b, after.get(id)!);
-    for (const e of diffs) {
-      errs.push(`节点${id} ${e}`);
-    }
+  const onlineIds = Array.from(after.keys())
+    .sort((a, b) => a - b)
+    .filter((id) => messenger.nodeOnline(id));
+
+  const nodeNote = (id: number): DiffNote => (action, name, r) => {
+    if (resultOk(r)) return true;
+    errs.push(`节点${id} ${action} ${name}: ${r.msg}`);
+    return false;
+  };
+
+  // Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls)
+  for (const id of onlineIds) {
+    const have = before.get(id) ?? newNodeState();
+    const want = after.get(id)!;
+    const note = nodeNote(id);
+    await syncLimiters(messenger, id, have, want, note);
+    await syncChains(messenger, id, have, want, "add", note);
+    await syncServices(messenger, id, have, want, "tls", note);
   }
+
+  // Phase 2: 更新已有转发链（此时所有新下游监听端口已就绪） + 入口转发服务
+  for (const id of onlineIds) {
+    const have = before.get(id) ?? newNodeState();
+    const want = after.get(id)!;
+    const note = nodeNote(id);
+    await syncChains(messenger, id, have, want, "update", note);
+    await syncServices(messenger, id, have, want, "forward", note);
+  }
+
+  // Phase 3: 删除废弃配置
+  for (const id of onlineIds) {
+    const have = before.get(id) ?? newNodeState();
+    const want = after.get(id)!;
+    await deleteExtras(messenger, id, have, want, nodeNote(id));
+  }
+
   return errs;
 }

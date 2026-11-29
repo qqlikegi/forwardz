@@ -53,27 +53,31 @@ func (d *mtcpDialer) Multiplex() bool {
 }
 
 func (d *mtcpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialOption) (conn net.Conn, err error) {
+	var options dialer.DialOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	key := options.Host
+	if key == "" {
+		key = addr
+	}
+
 	d.sessionMutex.Lock()
 	defer d.sessionMutex.Unlock()
 
-	session, ok := d.sessions[addr]
+	session, ok := d.sessions[key]
 	if session != nil && session.IsClosed() {
-		delete(d.sessions, addr) // session is dead
+		delete(d.sessions, key) // session is dead
 		ok = false
 	}
 	if !ok {
-		var options dialer.DialOptions
-		for _, opt := range opts {
-			opt(&options)
-		}
-
 		conn, err = options.Dialer.Dial(ctx, "tcp", addr)
 		if err != nil {
 			return
 		}
 
 		session = &muxSession{conn: conn}
-		d.sessions[addr] = session
+		d.sessions[key] = session
 	}
 
 	return session.conn, err

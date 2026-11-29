@@ -206,10 +206,11 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
 	cc, err := h.options.Router.Dial(ctxvalue.ContextWithBuffer(ctx, &buf), network, addr)
 	ro.Route = buf.String()
 	if err != nil {
-		// TODO: the router itself may be failed due to the failed node in the router,
-		// the dead marker may be a wrong operation.
-		if marker := target.Marker(); marker != nil {
-			marker.Mark()
+		// 仅直连转发（无隧道链）时才标记目标节点失败，避免链节点宕机误标健康的目标地址
+		if opts := h.options.Router.Options(); opts == nil || opts.Chain == nil {
+			if marker := target.Marker(); marker != nil {
+				marker.Mark()
+			}
 		}
 		return err
 	}

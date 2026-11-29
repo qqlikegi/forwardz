@@ -14,6 +14,7 @@ import (
 	"log"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -77,6 +78,7 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 	}
 
 	// 隧道转发：入口/中间跳的转发链，中间跳/出口的监听服务
+	entryRetriesByTunnel := map[int64]int{}
 	for tid, chains := range chainsByTunnel {
 		t := tunnels[tid]
 		if t == nil || t.Type != 2 {
@@ -92,9 +94,11 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 			}
 			return outs
 		}
+		firstNext := nextOf(-1)
+		entryRetriesByTunnel[tid] = chainRetries(len(firstNext))
 		for _, ct := range in {
-			if s := get(ct.NodeID); s != nil && nodes[ct.NodeID] != nil && allExist(nextOf(-1)) {
-				d := chainData(ct.NodeID, nextOf(-1), nodes)
+			if s := get(ct.NodeID); s != nil && nodes[ct.NodeID] != nil && allExist(firstNext) {
+				d := chainData(ct.NodeID, firstNext, nodes)
 				s.chains[d["name"].(string)] = d
 			}
 		}
@@ -104,17 +108,18 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 				if s == nil || nodes[ct.NodeID] == nil {
 					continue
 				}
-				if allExist(nextOf(i)) {
-					d := chainData(ct.NodeID, nextOf(i), nodes)
+				next := nextOf(i)
+				if allExist(next) {
+					d := chainData(ct.NodeID, next, nodes)
 					s.chains[d["name"].(string)] = d
 				}
-				svc := chainServiceData(ct.NodeID, ct, nodes)
+				svc := chainServiceData(ct.NodeID, ct, nodes, chainRetries(len(next)))
 				s.services[svc["name"].(string)] = svc
 			}
 		}
 		for _, ct := range outs {
 			if s := get(ct.NodeID); s != nil {
-				svc := chainServiceData(ct.NodeID, ct, nodes)
+				svc := chainServiceData(ct.NodeID, ct, nodes, 0)
 				s.services[svc["name"].(string)] = svc
 			}
 		}
@@ -157,6 +162,10 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 			limiter = ut.SpeedID
 		}
 		name := serviceName(f.ID, f.UserID, ut)
+		retries := 0
+		if t.Type == 2 {
+			retries = entryRetriesByTunnel[f.TunnelID]
+		}
 		for _, ct := range chainsByTunnel[f.TunnelID] {
 			if ct.ChainType != 1 {
 				continue
@@ -167,7 +176,7 @@ func desiredStates(nodeIDs []int64) map[int64]*nodeState {
 			if s == nil || node == nil || !hasPort {
 				continue
 			}
-			for _, svc := range forwardServicesData(name, limiter, node, f, port, t) {
+			for _, svc := range forwardServicesData(name, limiter, node, f, port, t, retries) {
 				n := svc["name"].(string)
 				s.services[n] = svc
 				s.paused[n] = f.Status == 0
@@ -216,6 +225,31 @@ func str(v any) string {
 	return fmt.Sprint(v)
 }
 
+func intStr(v any) string {
+	if v == nil {
+		return "0"
+	}
+	switch n := v.(type) {
+	case int:
+		return strconv.Itoa(n)
+	case int64:
+		return strconv.FormatInt(n, 10)
+	case float64:
+		return strconv.FormatInt(int64(n), 10)
+	case string:
+		s := strings.TrimSpace(n)
+		if s == "" {
+			return "0"
+		}
+		if parsed, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return strconv.FormatInt(parsed, 10)
+		}
+		return s
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
 // generic 把 map 统一成 json 解码后的形式，便于期望配置和上报配置用同一套规则取值
 func generic(m map[string]any) map[string]any {
 	b, _ := json.Marshal(m)
@@ -245,16 +279,21 @@ func list(m map[string]any, key string) []map[string]any {
 
 func serviceFP(raw map[string]any) string {
 	m := generic(raw)
+	fwd := sub(m, "forwarder")
+	handler := sub(m, "handler")
+	listener := sub(m, "listener")
+	listenerMeta := sub(listener, "metadata")
+	meta := sub(m, "metadata")
 	var targets []string
-	for _, n := range list(sub(m, "forwarder"), "nodes") {
+	for _, n := range list(fwd, "nodes") {
 		targets = append(targets, str(n["addr"]))
 	}
 	return strings.Join([]string{
 		str(m["addr"]), str(m["limiter"]),
-		str(sub(m, "handler")["type"]), str(sub(m, "handler")["chain"]),
-		str(sub(m, "listener")["type"]),
-		strings.Join(targets, ","), str(sub(sub(m, "forwarder"), "selector")["strategy"]),
-		str(sub(m, "metadata")["interface"]),
+		str(handler["type"]), str(handler["chain"]), intStr(handler["retries"]),
+		str(listener["type"]), str(listenerMeta["mux.keepaliveTimeout"]),
+		strings.Join(targets, ","), str(sub(fwd, "selector")["strategy"]),
+		str(meta["interface"]), str(meta["dialTimeout"]),
 	}, "|")
 }
 
@@ -262,9 +301,12 @@ func chainFP(raw map[string]any) string {
 	m := generic(raw)
 	var parts []string
 	for _, hop := range list(m, "hops") {
-		parts = append(parts, "hop:"+str(sub(hop, "selector")["strategy"])+":"+str(hop["interface"]))
+		sel := sub(hop, "selector")
+		parts = append(parts, "hop:"+str(sel["strategy"])+":"+intStr(sel["failTimeout"])+":"+str(hop["interface"]))
 		for _, n := range list(hop, "nodes") {
-			parts = append(parts, str(n["addr"])+":"+str(sub(n, "dialer")["type"])+":"+str(sub(n, "connector")["type"]))
+			dialer := sub(n, "dialer")
+			dMeta := sub(dialer, "metadata")
+			parts = append(parts, str(n["addr"])+":"+str(dialer["type"])+":"+str(dMeta["handshakeTimeout"])+":"+str(dMeta["mux.keepaliveTimeout"])+":"+str(sub(n, "connector")["type"]))
 		}
 	}
 	return strings.Join(parts, "|")
@@ -297,20 +339,9 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-// applyDiff 把节点从 have 调整到 want，返回失败信息（成功为空）
-func applyDiff(nodeID int64, have, want *nodeState) []string {
-	var errs []string
-	changed := 0
-	note := func(action, name string, r *AgentResult) bool {
-		changed++
-		if r.ok() {
-			return true
-		}
-		errs = append(errs, fmt.Sprintf("%s %s: %s", action, name, r.Msg))
-		return false
-	}
+type diffNoteFn func(action, name string, r *AgentResult) bool
 
-	// 1. 限速器（服务会引用，先建）
+func syncLimiters(nodeID int64, have, want *nodeState, note diffNoteFn) {
 	for _, name := range sortedKeys(want.limiters) {
 		d := want.limiters[name]
 		if old, exists := have.limiters[name]; !exists {
@@ -323,12 +354,20 @@ func applyDiff(nodeID int64, have, want *nodeState) []string {
 			note("更新限速器", name, r)
 		}
 	}
-	// 2. 转发链（服务会引用，先建）
+}
+
+func syncChains(nodeID int64, have, want *nodeState, mode string, note diffNoteFn) {
 	for _, name := range sortedKeys(want.chains) {
 		d := want.chains[name]
 		if old, exists := have.chains[name]; !exists {
+			if mode == "update" {
+				continue
+			}
 			note("创建转发链", name, okIf(sendMsg(nodeID, d, "AddChains"), "exists"))
 		} else if chainFP(old) != chainFP(d) {
+			if mode == "add" {
+				continue
+			}
 			r := sendMsg(nodeID, map[string]any{"chain": name, "data": d}, "UpdateChains")
 			if strings.Contains(r.Msg, "not found") {
 				r = okIf(sendMsg(nodeID, d, "AddChains"), "exists")
@@ -336,8 +375,17 @@ func applyDiff(nodeID int64, have, want *nodeState) []string {
 			note("更新转发链", name, r)
 		}
 	}
-	// 3. 服务
+}
+
+func syncServices(nodeID int64, have, want *nodeState, kind string, note diffNoteFn) {
 	for _, name := range sortedKeys(want.services) {
+		isTLS := strings.HasSuffix(name, "_tls")
+		if kind == "tls" && !isTLS {
+			continue
+		}
+		if kind == "forward" && isTLS {
+			continue
+		}
 		d := want.services[name]
 		old, exists := have.services[name]
 		pushed := false
@@ -364,7 +412,9 @@ func applyDiff(nodeID int64, have, want *nodeState) []string {
 			note("恢复服务", name, sendMsg(nodeID, map[string]any{"services": []string{name}}, "ResumeService"))
 		}
 	}
-	// 4. 删除多余的配置：服务 -> 转发链 -> 限速器
+}
+
+func deleteExtras(nodeID int64, have, want *nodeState, note diffNoteFn) {
 	var extraSvc []string
 	for _, name := range sortedKeys(have.services) {
 		if _, ok := want.services[name]; !ok && panelServiceRe.MatchString(name) {
@@ -384,6 +434,26 @@ func applyDiff(nodeID int64, have, want *nodeState) []string {
 			note("删除限速器", name, okIf(sendMsg(nodeID, map[string]any{"limiter": name}, "DeleteLimiters"), "not found"))
 		}
 	}
+}
+
+// applyDiff 把节点从 have 调整到 want，返回失败信息（成功为空）
+func applyDiff(nodeID int64, have, want *nodeState) []string {
+	var errs []string
+	changed := 0
+	note := func(action, name string, r *AgentResult) bool {
+		changed++
+		if r.ok() {
+			return true
+		}
+		errs = append(errs, fmt.Sprintf("%s %s: %s", action, name, r.Msg))
+		return false
+	}
+
+	syncLimiters(nodeID, have, want, note)
+	syncChains(nodeID, have, want, "all", note)
+	syncServices(nodeID, have, want, "all", note)
+	deleteExtras(nodeID, have, want, note)
+
 	if changed > 0 {
 		log.Printf("节点 %d 配置同步：%d 项变更，%d 项失败", nodeID, changed, len(errs))
 	}
@@ -405,25 +475,53 @@ func reconcileNode(nodeID int64, actual *nodeState) {
 	}
 }
 
-// pushChanges 数据库变更前后的期望配置对比，把差异下发到在线节点；离线节点上线后会自动对账
+// pushChanges 数据库变更前后的期望配置对比，按三阶段安全下发到在线节点（离线节点上线后自动对账）：
+// 1. 先创建/更新限速器、新建转发链和 *_tls 隧道监听服务，确保新加入的下游节点端口先就绪；
+// 2. 再更新已有转发链与入口转发服务，避免入口先切路由再开端口导致的瞬时失败拉黑；
+// 3. 最后删除废弃配置。
 func pushChanges(before, after map[int64]*nodeState) []string {
 	var errs []string
 	ids := make([]int64, 0, len(after))
 	for id := range after {
-		ids = append(ids, id)
+		if nodeOnline(id) {
+			ids = append(ids, id)
+		}
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	stateOrEmpty := func(m map[int64]*nodeState, id int64) *nodeState {
+		if s := m[id]; s != nil {
+			return s
+		}
+		return newNodeState()
+	}
+	nodeNote := func(id int64) diffNoteFn {
+		return func(action, name string, r *AgentResult) bool {
+			if r.ok() {
+				return true
+			}
+			errs = append(errs, fmt.Sprintf("节点%d %s %s: %s", id, action, name, r.Msg))
+			return false
+		}
+	}
+
+	// Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls)
 	for _, id := range ids {
-		if !nodeOnline(id) {
-			continue
-		}
-		b := before[id]
-		if b == nil {
-			b = newNodeState()
-		}
-		for _, e := range applyDiff(id, b, after[id]) {
-			errs = append(errs, fmt.Sprintf("节点%d %s", id, e))
-		}
+		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
+		syncLimiters(id, have, want, note)
+		syncChains(id, have, want, "add", note)
+		syncServices(id, have, want, "tls", note)
+	}
+	// Phase 2: 更新已有转发链 + 入口转发服务
+	for _, id := range ids {
+		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
+		syncChains(id, have, want, "update", note)
+		syncServices(id, have, want, "forward", note)
+	}
+	// Phase 3: 删除废弃配置
+	for _, id := range ids {
+		have, want := stateOrEmpty(before, id), after[id]
+		deleteExtras(id, have, want, nodeNote(id))
 	}
 	return errs
 }

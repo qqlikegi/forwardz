@@ -36,25 +36,70 @@ func agentDeleteLimiter(nodeID, name int64) *AgentResult {
 	return okIf(sendMsg(nodeID, map[string]any{"limiter": strconv.FormatInt(name, 10)}, "DeleteLimiters"), "not found")
 }
 
+const (
+	chainFailTimeoutNs   = int64(30000000000) // 30 秒（纳秒）
+	forwardFailTimeout   = "30s"
+	serviceDialTimeout   = "5s"
+	handshakeTimeout     = "5s"
+	muxKeepaliveInterval = "5s"
+	muxKeepaliveTimeout  = "15s"
+)
+
+func isMuxProtocol(proto string) bool {
+	return proto == "mtls" || proto == "mwss" || proto == "mtcp"
+}
+
+func isHandshakeProtocol(proto string) bool {
+	return proto == "tls" || proto == "wss" || proto == "ws" || isMuxProtocol(proto)
+}
+
+// chainRetries 根据下一跳节点数量计算自动故障切换重试次数（单节点不重试，多节点最多重试 3 次）
+func chainRetries(nextCount int) int {
+	if nextCount <= 1 {
+		return 0
+	}
+	if nextCount-1 > 3 {
+		return 3
+	}
+	return nextCount - 1
+}
+
 // chainData 节点 nodeID 上的转发链配置，指向下一跳的节点列表
 func chainData(nodeID int64, next []*ChainTunnel, nodes map[int64]*Node) map[string]any {
 	hopNodes := []any{}
 	for _, ct := range next {
 		n := nodes[ct.NodeID]
+		proto := strOr(ct.Protocol, "")
+		dialer := map[string]any{"type": proto}
+		dialerMeta := map[string]any{}
+		if isHandshakeProtocol(proto) {
+			dialerMeta["handshakeTimeout"] = handshakeTimeout
+		}
+		if isMuxProtocol(proto) {
+			dialerMeta["mux.keepaliveInterval"] = muxKeepaliveInterval
+			dialerMeta["mux.keepaliveTimeout"] = muxKeepaliveTimeout
+		}
+		if len(dialerMeta) > 0 {
+			dialer["metadata"] = dialerMeta
+		}
 		hopNodes = append(hopNodes, map[string]any{
 			"name":      fmt.Sprintf("node_%d", ct.NodeID), // 同一跳内节点名唯一
 			"addr":      processServerAddress(fmt.Sprintf("%s:%d", n.ServerIP, ct.port())),
 			"connector": map[string]any{"type": "relay"},
-			"dialer":    map[string]any{"type": strOr(ct.Protocol, "")},
+			"dialer":    dialer,
 		})
 	}
 	first := next[0]
+	strategy := strOr(first.Strategy, "")
+	if strategy == "" {
+		strategy = "round"
+	}
 	hop := map[string]any{
 		"name": fmt.Sprintf("hop_%d", first.TunnelID),
 		"selector": map[string]any{
-			"strategy":    strOr(first.Strategy, ""),
+			"strategy":    strategy,
 			"maxFails":    1,
-			"failTimeout": int64(600000000000), // 600 秒（纳秒）
+			"failTimeout": chainFailTimeoutNs,
 		},
 		"nodes": hopNodes,
 	}
@@ -74,30 +119,48 @@ func agentDeleteChains(nodeID int64, name string) *AgentResult {
 }
 
 // chainServiceData 中间跳 / 出口节点上的隧道监听服务配置
-func chainServiceData(nodeID int64, ct *ChainTunnel, nodes map[int64]*Node) map[string]any {
+func chainServiceData(nodeID int64, ct *ChainTunnel, nodes map[int64]*Node, retries int) map[string]any {
 	n := nodes[ct.NodeID]
+	proto := strOr(ct.Protocol, "")
+	listener := map[string]any{"type": proto}
+	if isMuxProtocol(proto) {
+		listener["metadata"] = map[string]any{
+			"mux.keepaliveInterval": muxKeepaliveInterval,
+			"mux.keepaliveTimeout":  muxKeepaliveTimeout,
+		}
+	}
 	svc := map[string]any{
 		"name":     fmt.Sprintf("%d_tls", ct.TunnelID),
 		"addr":     fmt.Sprintf("%s:%d", n.TCPListenAddr, ct.port()),
-		"listener": map[string]any{"type": strOr(ct.Protocol, "")},
+		"listener": listener,
 	}
+	meta := map[string]any{}
 	if ct.ChainType == 3 && nodes[nodeID] != nil && nodes[nodeID].iface() != "" {
-		svc["metadata"] = map[string]any{"interface": nodes[nodeID].iface()}
+		meta["interface"] = nodes[nodeID].iface()
+	}
+	if ct.ChainType == 2 {
+		meta["dialTimeout"] = serviceDialTimeout
+	}
+	if len(meta) > 0 {
+		svc["metadata"] = meta
 	}
 	h := map[string]any{"type": "relay"}
 	if ct.ChainType == 2 {
 		h["chain"] = fmt.Sprintf("chains_%d", ct.TunnelID)
+		if retries > 0 {
+			h["retries"] = retries
+		}
 	}
 	svc["handler"] = h
 	return svc
 }
 
-func agentAddChainService(nodeID int64, ct *ChainTunnel, nodes map[int64]*Node) *AgentResult {
-	return okIf(sendMsg(nodeID, []any{chainServiceData(nodeID, ct, nodes)}, "AddService"), "exists")
+func agentAddChainService(nodeID int64, ct *ChainTunnel, nodes map[int64]*Node, retries int) *AgentResult {
+	return okIf(sendMsg(nodeID, []any{chainServiceData(nodeID, ct, nodes, retries)}, "AddService"), "exists")
 }
 
 // forwardServicesData 入口节点上的转发服务配置（tcp + udp 两个服务）
-func forwardServicesData(name string, limiter *int64, node *Node, f *Forward, port int64, tunnel *Tunnel) []map[string]any {
+func forwardServicesData(name string, limiter *int64, node *Node, f *Forward, port int64, tunnel *Tunnel, retries int) []map[string]any {
 	var services []map[string]any
 	for _, proto := range []string{"tcp", "udp"} {
 		listenAddr := node.TCPListenAddr
@@ -108,15 +171,20 @@ func forwardServicesData(name string, limiter *int64, node *Node, f *Forward, po
 			"name": name + "_" + proto,
 			"addr": fmt.Sprintf("%s:%d", listenAddr, port),
 		}
+		meta := map[string]any{"dialTimeout": serviceDialTimeout}
 		if tunnel.Type == 1 && node.iface() != "" {
-			svc["metadata"] = map[string]any{"interface": node.iface()}
+			meta["interface"] = node.iface()
 		}
+		svc["metadata"] = meta
 		if limiter != nil {
 			svc["limiter"] = strconv.FormatInt(*limiter, 10)
 		}
 		h := map[string]any{"type": proto}
 		if tunnel.Type == 2 {
 			h["chain"] = fmt.Sprintf("chains_%d", f.TunnelID)
+			if retries > 0 {
+				h["retries"] = retries
+			}
 		}
 		svc["handler"] = h
 		listener := map[string]any{"type": proto}
@@ -131,8 +199,8 @@ func forwardServicesData(name string, limiter *int64, node *Node, f *Forward, po
 }
 
 // agentAddOrUpdateService 入口节点上的转发服务（tcp + udp），method 为 AddService / UpdateService
-func agentAddOrUpdateService(name string, limiter *int64, node *Node, f *Forward, port int64, tunnel *Tunnel, method string) *AgentResult {
-	return okIf(sendMsg(node.ID, forwardServicesData(name, limiter, node, f, port, tunnel), method), "exists")
+func agentAddOrUpdateService(name string, limiter *int64, node *Node, f *Forward, port int64, tunnel *Tunnel, method string, retries int) *AgentResult {
+	return okIf(sendMsg(node.ID, forwardServicesData(name, limiter, node, f, port, tunnel, retries), method), "exists")
 }
 
 func forwarderData(remoteAddr, strategy string) map[string]any {
@@ -145,7 +213,7 @@ func forwarderData(remoteAddr, strategy string) map[string]any {
 	}
 	return map[string]any{
 		"nodes":    nodes,
-		"selector": map[string]any{"strategy": strategy, "maxFails": 1, "failTimeout": "600s"},
+		"selector": map[string]any{"strategy": strategy, "maxFails": 1, "failTimeout": forwardFailTimeout},
 	}
 }
 

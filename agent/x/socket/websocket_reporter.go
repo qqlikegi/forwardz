@@ -851,8 +851,8 @@ func (w *WebSocketReporter) handleUpdateChain(data interface{}) error {
 	}
 
 	// 尝试解析为更新请求格式
-	if err := json.Unmarshal(jsonData, &updateReq); err != nil {
-		// 如果失败，可能是直接的ChainConfig，从name字段获取chain名称
+	if err := json.Unmarshal(jsonData, &updateReq); err != nil || updateReq.Chain == "" {
+		// 如果失败或未携带外层 chain 字段，可能是直接的ChainConfig，从name字段获取chain名称
 		var chainConfig config.ChainConfig
 		if err := json.Unmarshal(jsonData, &chainConfig); err != nil {
 			return fmt.Errorf("解析链配置失败: %v", err)

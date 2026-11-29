@@ -6,6 +6,7 @@ import {
   agentPauseResume,
   agentUpdateLimiter,
   type AgentMessenger,
+  chainRetries,
   forwardServiceNames,
   resultOk,
   speedToMBps,
@@ -73,6 +74,13 @@ export interface ForwardRouteDeps {
   db: PanelDB;
   messenger: AgentMessenger;
   withLock<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+function tunnelEntryRetries(db: PanelDB, tunnel: TunnelRow): number {
+  if (tunnel.type !== 2) return 0;
+  const { hops, outNodes } = groupChains(db.listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.id));
+  const next = hops.length > 0 ? hops[0] : outNodes;
+  return chainRetries(next.length);
 }
 
 function ownForward(db: PanelDB, id: number, a: Actor): ForwardRow | null {
@@ -266,6 +274,7 @@ export async function handleForwardCreate(
     const f = deps.db.getForward(id)!;
     const svcName = serviceName(id, a.userId, perm.ut);
 
+    const entryRetries = tunnelEntryRetries(deps.db, tunnel);
     const okNodes: number[] = [];
     for (const ct of chains) {
       const node = nodes.get(ct.nodeId)!;
@@ -285,6 +294,7 @@ export async function handleForwardCreate(
         p,
         tunnel,
         "AddService",
+        entryRetries,
       );
       if (!resultOk(r)) {
         for (const n of okNodes) {
@@ -347,6 +357,7 @@ export async function applyForwardUpdate(
     f.id,
   );
 
+  const entryRetries = tunnelEntryRetries(deps.db, tunnel);
   for (const ct of chains) {
     const node = nodes.get(ct.nodeId)!;
     const p = ct.port ?? 0;
@@ -359,6 +370,7 @@ export async function applyForwardUpdate(
       p,
       tunnel,
       "UpdateService",
+      entryRetries,
     );
     if (r.msg.includes("not found")) {
       r = await agentAddOrUpdateService(
@@ -370,6 +382,7 @@ export async function applyForwardUpdate(
         p,
         tunnel,
         "AddService",
+        entryRetries,
       );
     }
     if (!resultOk(r)) return r.msg;

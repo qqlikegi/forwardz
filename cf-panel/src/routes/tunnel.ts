@@ -4,6 +4,7 @@ import {
   agentDeleteChains,
   agentDeleteService,
   type AgentMessenger,
+  chainRetries,
   resultOk,
 } from "../agent/commands";
 import { desiredStates, pushChanges } from "../agent/reconcile";
@@ -235,27 +236,30 @@ export async function handleTunnelCreate(
       return fail(msg);
     };
 
+    // 先在下游（出口 → 中间跳逆序）开好隧道监听端口，最后再向入口下发转发链，
+    // 避免入口提前连向尚未开启端口的下游节点触发失败标记
+    for (const out of outNodes) {
+      const r = await agentAddChainService(deps.messenger, out.nodeId, out, nodes);
+      if (!resultOk(r)) return rollback(r.msg);
+      serviceOK.push(out.nodeId);
+    }
+    for (let i = hops.length - 1; i >= 0; i--) {
+      const next = i + 1 < hops.length ? hops[i + 1] : outNodes;
+      const retries = chainRetries(next.length);
+      for (const ct of hops[i]) {
+        const r1 = await agentAddChains(deps.messenger, ct.nodeId, next, nodes);
+        if (!resultOk(r1)) return rollback(r1.msg);
+        chainOK.push(ct.nodeId);
+        const r2 = await agentAddChainService(deps.messenger, ct.nodeId, ct, nodes, retries);
+        if (!resultOk(r2)) return rollback(r2.msg);
+        serviceOK.push(ct.nodeId);
+      }
+    }
     for (const inn of inNodes) {
       const next = hops.length > 0 ? hops[0] : outNodes;
       const r = await agentAddChains(deps.messenger, inn.nodeId, next, nodes);
       if (!resultOk(r)) return rollback(r.msg);
       chainOK.push(inn.nodeId);
-    }
-    for (let i = 0; i < hops.length; i++) {
-      const next = i + 1 < hops.length ? hops[i + 1] : outNodes;
-      for (const ct of hops[i]) {
-        const r1 = await agentAddChains(deps.messenger, ct.nodeId, next, nodes);
-        if (!resultOk(r1)) return rollback(r1.msg);
-        chainOK.push(ct.nodeId);
-        const r2 = await agentAddChainService(deps.messenger, ct.nodeId, ct, nodes);
-        if (!resultOk(r2)) return rollback(r2.msg);
-        serviceOK.push(ct.nodeId);
-      }
-    }
-    for (const out of outNodes) {
-      const r = await agentAddChainService(deps.messenger, out.nodeId, out, nodes);
-      if (!resultOk(r)) return rollback(r.msg);
-      serviceOK.push(out.nodeId);
     }
     return ok();
   });

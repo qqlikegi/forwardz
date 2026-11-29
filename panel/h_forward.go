@@ -30,6 +30,18 @@ func serviceName(forwardID, userID int64, ut *UserTunnel) string {
 	return fmt.Sprintf("%d_%d_%d", forwardID, userID, utID)
 }
 
+func tunnelEntryRetries(tunnel *Tunnel) int {
+	if tunnel == nil || tunnel.Type != 2 {
+		return 0
+	}
+	_, hops, outs := groupChains(listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.ID))
+	next := outs
+	if len(hops) > 0 {
+		next = hops[0]
+	}
+	return chainRetries(len(next))
+}
+
 // ownForward 查询转发；普通用户只能操作自己的转发
 func ownForward(id int64, a actor) *Forward {
 	f := getForward(id)
@@ -255,11 +267,12 @@ func forwardCreate(c *Ctx) any {
 	f := getForward(id)
 	name := serviceName(id, a.userID, ut)
 
+	entryRetries := tunnelEntryRetries(tunnel)
 	var okNodes []int64
 	for _, ct := range chains {
 		node := nodes[ct.NodeID]
 		mustExec("INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)", id, node.ID, ct.port())
-		r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService")
+		r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
 		if !r.ok() {
 			// 回滚：删除已下发到节点的服务和数据库记录
 			for _, n := range okNodes {
@@ -377,11 +390,12 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64) string {
 	}
 	mustExec("UPDATE forward SET name = ?, remote_addr = ?, strategy = ?, updated_time = ? WHERE id = ?", f.Name, f.RemoteAddr, f.Strategy, nowMs(), f.ID)
 
+	entryRetries := tunnelEntryRetries(tunnel)
 	for _, ct := range chains {
 		node := nodes[ct.NodeID]
-		r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "UpdateService")
+		r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
 		if strings.Contains(r.Msg, "not found") {
-			r = agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService")
+			r = agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
 		}
 		if !r.ok() {
 			return r.Msg

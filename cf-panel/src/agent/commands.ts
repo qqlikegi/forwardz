@@ -63,6 +63,22 @@ export async function agentDeleteLimiter(
   return okIf(await m.sendMsg(nodeId, { limiter: String(name) }, "DeleteLimiters"), "not found");
 }
 
+export const CHAIN_FAIL_TIMEOUT_NS = 30_000_000_000; // 30s in nanoseconds
+export const FORWARD_FAIL_TIMEOUT = "30s";
+export const SERVICE_DIAL_TIMEOUT = "5s";
+export const HANDSHAKE_TIMEOUT = "5s";
+export const MUX_KEEPALIVE_INTERVAL = "5s";
+export const MUX_KEEPALIVE_TIMEOUT = "15s";
+
+const MUX_PROTOCOLS = new Set(["mtls", "mwss", "mtcp"]);
+const HANDSHAKE_PROTOCOLS = new Set(["tls", "wss", "ws", "mtls", "mwss", "mtcp"]);
+
+/** 根据下一跳节点数量计算自动故障切换重试次数（单节点不重试，多节点最多重试 3 次） */
+export function chainRetries(nextCount: number): number {
+  if (nextCount <= 1) return 0;
+  return Math.min(nextCount - 1, 3);
+}
+
 export function chainData(
   nodeId: number,
   next: ChainTunnelRow[],
@@ -70,20 +86,33 @@ export function chainData(
 ): Record<string, unknown> {
   const hopNodes = next.map((ct) => {
     const n = nodes.get(ct.nodeId)!;
+    const proto = ct.protocol ?? "";
+    const dialer: Record<string, unknown> = { type: proto };
+    const dialerMeta: Record<string, unknown> = {};
+    if (HANDSHAKE_PROTOCOLS.has(proto)) {
+      dialerMeta.handshakeTimeout = HANDSHAKE_TIMEOUT;
+    }
+    if (MUX_PROTOCOLS.has(proto)) {
+      dialerMeta["mux.keepaliveInterval"] = MUX_KEEPALIVE_INTERVAL;
+      dialerMeta["mux.keepaliveTimeout"] = MUX_KEEPALIVE_TIMEOUT;
+    }
+    if (Object.keys(dialerMeta).length > 0) {
+      dialer.metadata = dialerMeta;
+    }
     return {
       name: `node_${ct.nodeId}`,
       addr: processServerAddress(`${n.serverIp}:${ct.port ?? 0}`),
       connector: { type: "relay" },
-      dialer: { type: ct.protocol ?? "" },
+      dialer,
     };
   });
   const first = next[0];
   const hop: Record<string, unknown> = {
     name: `hop_${first.tunnelId}`,
     selector: {
-      strategy: first.strategy ?? "",
+      strategy: first.strategy || "round",
       maxFails: 1,
-      failTimeout: 600_000_000_000, // 600s in nanoseconds
+      failTimeout: CHAIN_FAIL_TIMEOUT_NS,
     },
     nodes: hopNodes,
   };
@@ -118,20 +147,39 @@ export function chainServiceData(
   nodeId: number,
   ct: ChainTunnelRow,
   nodes: Map<number, NodeRow>,
+  retries = 0,
 ): Record<string, unknown> {
   const n = nodes.get(ct.nodeId)!;
+  const proto = ct.protocol ?? "";
+  const listener: Record<string, unknown> = { type: proto };
+  if (MUX_PROTOCOLS.has(proto)) {
+    listener.metadata = {
+      "mux.keepaliveInterval": MUX_KEEPALIVE_INTERVAL,
+      "mux.keepaliveTimeout": MUX_KEEPALIVE_TIMEOUT,
+    };
+  }
   const svc: Record<string, unknown> = {
     name: `${ct.tunnelId}_tls`,
     addr: `${n.tcpListenAddr}:${ct.port ?? 0}`,
-    listener: { type: ct.protocol ?? "" },
+    listener,
   };
+  const meta: Record<string, unknown> = {};
   const selfIface = nodeIface(nodes.get(nodeId));
   if (ct.chainType === 3 && selfIface) {
-    svc.metadata = { interface: selfIface };
+    meta.interface = selfIface;
+  }
+  if (ct.chainType === 2) {
+    meta.dialTimeout = SERVICE_DIAL_TIMEOUT;
+  }
+  if (Object.keys(meta).length > 0) {
+    svc.metadata = meta;
   }
   const handler: Record<string, unknown> = { type: "relay" };
   if (ct.chainType === 2) {
     handler.chain = `chains_${ct.tunnelId}`;
+    if (retries > 0) {
+      handler.retries = retries;
+    }
   }
   svc.handler = handler;
   return svc;
@@ -142,9 +190,10 @@ export async function agentAddChainService(
   nodeId: number,
   ct: ChainTunnelRow,
   nodes: Map<number, NodeRow>,
+  retries = 0,
 ): Promise<AgentResult> {
   return okIf(
-    await m.sendMsg(nodeId, [chainServiceData(nodeId, ct, nodes)], "AddService"),
+    await m.sendMsg(nodeId, [chainServiceData(nodeId, ct, nodes, retries)], "AddService"),
     "exists",
   );
 }
@@ -159,7 +208,7 @@ export function forwarderData(remoteAddr: string, strategy: string): Record<stri
     selector: {
       strategy: strategy || "fifo",
       maxFails: 1,
-      failTimeout: "600s",
+      failTimeout: FORWARD_FAIL_TIMEOUT,
     },
   };
 }
@@ -171,6 +220,7 @@ export function forwardServicesData(
   f: ForwardRow,
   port: number,
   tunnel: TunnelRow,
+  retries = 0,
 ): Record<string, unknown>[] {
   const services: Record<string, unknown>[] = [];
   for (const proto of ["tcp", "udp"] as const) {
@@ -179,16 +229,21 @@ export function forwardServicesData(
       name: `${name}_${proto}`,
       addr: `${listenAddr}:${port}`,
     };
+    const meta: Record<string, unknown> = { dialTimeout: SERVICE_DIAL_TIMEOUT };
     const iface = nodeIface(node);
     if (tunnel.type === 1 && iface) {
-      svc.metadata = { interface: iface };
+      meta.interface = iface;
     }
+    svc.metadata = meta;
     if (limiter !== null) {
       svc.limiter = String(limiter);
     }
     const handler: Record<string, unknown> = { type: proto };
     if (tunnel.type === 2) {
       handler.chain = `chains_${f.tunnelId}`;
+      if (retries > 0) {
+        handler.retries = retries;
+      }
     }
     svc.handler = handler;
     const listener: Record<string, unknown> = { type: proto };
@@ -211,9 +266,14 @@ export async function agentAddOrUpdateService(
   port: number,
   tunnel: TunnelRow,
   method: "AddService" | "UpdateService",
+  retries = 0,
 ): Promise<AgentResult> {
   return okIf(
-    await m.sendMsg(node.id, forwardServicesData(name, limiter, node, f, port, tunnel), method),
+    await m.sendMsg(
+      node.id,
+      forwardServicesData(name, limiter, node, f, port, tunnel, retries),
+      method,
+    ),
     "exists",
   );
 }
