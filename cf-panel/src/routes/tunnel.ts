@@ -237,23 +237,19 @@ export async function handleTunnelCreate(
       return fail(msg);
     };
 
-    // 先在下游（出口 → 中间跳逆序）开好隧道监听端口，最后再向入口下发转发链，
-    // 避免入口提前连向尚未开启端口的下游节点触发失败标记；若节点已处于暂停（拟关机）状态则立刻暂停监听并从上游链摘除。
+    // 先在下游（出口 → 中间跳逆序）开好隧道监听端口，最后再向入口下发转发链；
+    // 若下游存在已暂停节点，上游链会自动排除该节点，但被暂停节点自身监听保持正常状态。
     const pausedMap = loadNodePauseMap(deps.db);
     const pauseNow = Date.now();
     const activeNext = (list: ChainTunnelRow[]): ChainTunnelRow[] => {
       const active = list.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, pauseNow));
       return active.length > 0 ? active : list;
     };
-    const tlsSvcName = `${tunnelId}_tls`;
 
     for (const out of outNodes) {
       const r = await agentAddChainService(deps.messenger, out.nodeId, out, nodes);
       if (!resultOk(r)) return rollback(r.msg);
       serviceOK.push(out.nodeId);
-      if (isNodePaused(pausedMap, out.nodeId, pauseNow)) {
-        await deps.messenger.sendMsg(out.nodeId, { services: [tlsSvcName] }, "PauseService");
-      }
     }
     for (let i = hops.length - 1; i >= 0; i--) {
       const rawNext = i + 1 < hops.length ? hops[i + 1] : outNodes;
@@ -266,9 +262,6 @@ export async function handleTunnelCreate(
         const r2 = await agentAddChainService(deps.messenger, ct.nodeId, ct, nodes, retries);
         if (!resultOk(r2)) return rollback(r2.msg);
         serviceOK.push(ct.nodeId);
-        if (isNodePaused(pausedMap, ct.nodeId, pauseNow)) {
-          await deps.messenger.sendMsg(ct.nodeId, { services: [tlsSvcName] }, "PauseService");
-        }
       }
     }
     for (const inn of inNodes) {

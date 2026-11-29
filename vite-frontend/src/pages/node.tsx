@@ -1413,7 +1413,7 @@ export default function NodePage() {
                     )}
 
                     <div className="text-xs text-default-500 leading-relaxed bg-default-50 dark:bg-default-100/50 rounded-lg p-3 border border-divider">
-                      暂停后，面板会先将该节点从隧道的轮询/主备/随机路由中无损摘除，再停止该节点上的监听服务并断开旧连接；恢复时自动拉起端口并重新接入转发。
+                      暂停仅在面板侧调度：会自动将该节点从隧道的轮询/主备/随机路由中摘除（若整段节点均已暂停，则同步暂停入口转发）；被暂停的节点本身保持正常状态不做改动，关机或离线也可操作，恢复时流量即刻重新接入。
                     </div>
                   </ModalBody>
                   <ModalFooter>

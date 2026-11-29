@@ -221,17 +221,12 @@ func tunnelCreate(c *Ctx) any {
 		}
 		return list
 	}
-	tlsSvcName := fmt.Sprintf("%d_tls", tunnelID)
-
-	// 1. 出口节点：监听 Service（已暂停节点立刻 PauseService）
+	// 1. 出口节点：监听 Service（保持正常运行状态，暂停仅在上游转发链摘除）
 	for _, out := range outNodes {
 		if r := agentAddChainService(out.NodeID, out, nodes, 0); !r.ok() {
 			return rollback(r)
 		}
 		serviceOK = append(serviceOK, out.NodeID)
-		if isNodePaused(pausedMap, out.NodeID, pauseNow) {
-			sendMsg(out.NodeID, map[string]any{"services": []string{tlsSvcName}}, "PauseService")
-		}
 	}
 	// 2. 中间跳（从靠近出口的一跳往前）：Chain 指向下一跳活跃节点 + 监听 Service
 	for i := len(hops) - 1; i >= 0; i-- {
@@ -250,9 +245,6 @@ func tunnelCreate(c *Ctx) any {
 				return rollback(r)
 			}
 			serviceOK = append(serviceOK, ct.NodeID)
-			if isNodePaused(pausedMap, ct.NodeID, pauseNow) {
-				sendMsg(ct.NodeID, map[string]any{"services": []string{tlsSvcName}}, "PauseService")
-			}
 		}
 	}
 	// 3. 入口节点：Chain 指向第一跳活跃节点，没有中间跳时直接指向出口活跃节点

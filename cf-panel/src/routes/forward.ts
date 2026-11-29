@@ -91,9 +91,9 @@ function isTunnelBlockedByPause(
   nowMs: number,
 ): boolean {
   if (tunnel.type !== 2) return false;
-  const { inNodes, hops, outNodes } = groupChains(db.listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.id));
-  const stages = [inNodes, ...hops, outNodes].filter((s) => s.length > 0);
-  return stages.some((s) => s.every((ct) => isNodePaused(pausedMap, ct.nodeId, nowMs)));
+  const { hops, outNodes } = groupChains(db.listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.id));
+  const downstreamStages = [...hops, outNodes].filter((s) => s.length > 0);
+  return downstreamStages.some((s) => s.every((ct) => isNodePaused(pausedMap, ct.nodeId, nowMs)));
 }
 
 function ownForward(db: PanelDB, id: number, a: Actor): ForwardRow | null {
@@ -319,7 +319,7 @@ export async function handleForwardCreate(
       }
       const pausedMap = loadNodePauseMap(deps.db);
       const pauseNow = Date.now();
-      if (isNodePaused(pausedMap, node.id, pauseNow) || isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)) {
+      if (isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)) {
         await agentPauseResume(deps.messenger, node.id, svcName, "PauseService");
       }
       okNodes.push(node.id);
@@ -417,11 +417,7 @@ export async function applyForwardUpdate(
     }
     const pausedMap = loadNodePauseMap(deps.db);
     const pauseNow = Date.now();
-    if (
-      wasPaused ||
-      isNodePaused(pausedMap, node.id, pauseNow) ||
-      isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)
-    ) {
+    if (wasPaused || isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)) {
       await agentPauseResume(deps.messenger, node.id, svcName, "PauseService");
     }
   }
@@ -580,7 +576,7 @@ export async function changeForwardStatus(
   for (const ct of deps.db.entryChains(tunnel.id)) {
     const node = deps.db.getNode(ct.nodeId);
     if (!node) return fail("部分节点不存在");
-    if (target === 1 && (isNodePaused(pausedMap, node.id, nowMs) || tunnelPaused)) {
+    if (target === 1 && tunnelPaused) {
       continue;
     }
     const r = await agentPauseResume(deps.messenger, node.id, svcName, method);

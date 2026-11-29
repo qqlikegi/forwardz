@@ -46,8 +46,8 @@ func isTunnelBlockedByPause(tunnel *Tunnel, pausedMap map[int64]int64, now int64
 	if tunnel == nil || tunnel.Type != 2 {
 		return false
 	}
-	in, hops, outs := groupChains(listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.ID))
-	stages := [][]*ChainTunnel{in}
+	_, hops, outs := groupChains(listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.ID))
+	var stages [][]*ChainTunnel
 	for _, h := range hops {
 		if len(h) > 0 {
 			stages = append(stages, h)
@@ -57,9 +57,6 @@ func isTunnelBlockedByPause(tunnel *Tunnel, pausedMap map[int64]int64, now int64
 		stages = append(stages, outs)
 	}
 	for _, st := range stages {
-		if len(st) == 0 {
-			continue
-		}
 		allPaused := true
 		for _, ct := range st {
 			if !isNodePaused(pausedMap, ct.NodeID, now) {
@@ -316,7 +313,7 @@ func forwardCreate(c *Ctx) any {
 		}
 		pausedMap := loadNodePauseMap()
 		pauseNow := nowMs()
-		if isNodePaused(pausedMap, node.ID, pauseNow) || isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
+		if isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
 			agentPauseResume(node.ID, name, "PauseService")
 		}
 		okNodes = append(okNodes, node.ID)
@@ -444,7 +441,7 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64) string {
 		}
 		pausedMap := loadNodePauseMap()
 		pauseNow := nowMs()
-		if wasPaused || isNodePaused(pausedMap, node.ID, pauseNow) || isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
+		if wasPaused || isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
 			agentPauseResume(node.ID, name, "PauseService")
 		}
 	}
@@ -559,7 +556,7 @@ func changeForwardStatus(c *Ctx, id int64, target int64, method string) any {
 		if node == nil {
 			return fail("部分节点不存在")
 		}
-		if target == 1 && (isNodePaused(pausedMap, node.ID, now) || tunnelPaused) {
+		if target == 1 && tunnelPaused {
 			continue
 		}
 		if r := agentPauseResume(node.ID, name, method); !r.ok() {

@@ -74,7 +74,7 @@ export function handleNodeList(db: PanelDB): R {
   return ok(list);
 }
 
-/** 暂停节点（拟关机）：立即摘除该节点在隧道中的转发流量并暂停节点上的监听服务；支持定时自动恢复或永久暂停 */
+/** 暂停节点：仅在面板侧调度（上游摘除该节点路由、整段均暂停时同步暂停入口转发），不对被暂停节点本身下发操作；离线/关机同样可用 */
 export async function handleNodePause(
   deps: NodeRouteDeps,
   body: Record<string, unknown>,
@@ -100,14 +100,15 @@ export async function handleNodePause(
   const res = await deps.withLock(async () => {
     const node = deps.db.getNode(id);
     if (!node) return fail("节点不存在");
-    const related = deps.db.relatedNodeIds(id);
-    const before = desiredStates(deps.db, related);
+    // 仅同步关联的其他节点（上游/入口），不对被暂停的节点本身做任何改动
+    const otherNodes = deps.db.relatedNodeIds(id).filter((nid) => nid !== id);
+    const before = desiredStates(deps.db, otherNodes);
     const pausedMap = loadNodePauseMap(deps.db);
     pausedMap[id] = until;
     saveNodePauseMap(deps.db, pausedMap);
-    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, related));
+    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
     if (errs.length > 0) {
-      return fail(`节点已标记暂停，但部分配置同步失败（节点重连后自动生效）：${errs.join("；")}`);
+      return fail(`节点已标记暂停，但部分关联节点路由同步失败（重连后自动生效）：${errs.join("；")}`);
     }
     return ok({ id, paused: true, pausedUntil: until });
   });
@@ -117,7 +118,7 @@ export async function handleNodePause(
   return res;
 }
 
-/** 恢复节点：清除暂停标记，先重新开启该节点隧道监听端口，再平滑切回上游转发链 */
+/** 恢复节点：清除暂停标记，立即将流量从上游/入口重新导向该节点（无需改动该节点本身） */
 export async function handleNodeResume(
   deps: NodeRouteDeps,
   body: Record<string, unknown>,
@@ -126,14 +127,14 @@ export async function handleNodeResume(
   const res = await deps.withLock(async () => {
     const node = deps.db.getNode(id);
     if (!node) return fail("节点不存在");
-    const related = deps.db.relatedNodeIds(id);
-    const before = desiredStates(deps.db, related);
+    const otherNodes = deps.db.relatedNodeIds(id).filter((nid) => nid !== id);
+    const before = desiredStates(deps.db, otherNodes);
     const pausedMap = loadNodePauseMap(deps.db);
     delete pausedMap[id];
     saveNodePauseMap(deps.db, pausedMap);
-    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, related));
+    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
     if (errs.length > 0) {
-      return fail(`节点已标记恢复，但部分配置同步失败（节点重连后自动生效）：${errs.join("；")}`);
+      return fail(`节点已标记恢复，但部分关联节点路由同步失败（重连后自动生效）：${errs.join("；")}`);
     }
     return ok({ id, paused: false, pausedUntil: null });
   });
@@ -158,15 +159,16 @@ export async function resumeDuePausedNodes(deps: NodeRouteDeps): Promise<number>
     const dueIds = duePausedNodeIds(pausedMap, curNow);
     if (dueIds.length === 0) return;
 
+    const dueSet = new Set(dueIds);
     const affected = new Set<number>();
     for (const id of dueIds) {
       for (const rid of deps.db.relatedNodeIds(id)) {
-        affected.add(rid);
+        if (!dueSet.has(rid)) affected.add(rid);
       }
     }
     const related = Array.from(affected);
-    // 计算恢复前的期望状态：显式将到期节点标为暂停态，确保上游节点同步 UpdateChains 回切路由、本节点同步 ResumeService
-    const before = desiredStates(deps.db, related, new Set(dueIds));
+    // 计算恢复前的期望状态：显式将到期节点标为暂停态，仅通知关联上游/入口节点回切路由
+    const before = desiredStates(deps.db, related, dueSet);
 
     for (const id of dueIds) {
       delete pausedMap[id];

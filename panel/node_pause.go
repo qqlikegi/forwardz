@@ -75,7 +75,7 @@ func duePausedNodeIDs(m map[int64]int64, now int64) []int64 {
 	return due
 }
 
-// nodePause 暂停节点（拟关机）：立即从隧道转发链摘除该节点并暂停该节点监听服务，支持定时自动恢复或永久暂停
+// nodePause 暂停节点：仅在面板侧调度（上游摘除该节点路由、整段全停时同步暂停入口转发），不对被暂停节点本身下发操作；离线/关机同样可用
 func nodePause(c *Ctx) any {
 	var d struct {
 		ID        Num  `json:"id"`
@@ -109,18 +109,23 @@ func nodePause(c *Ctx) any {
 	if getNode(id) == nil {
 		return fail("节点不存在")
 	}
-	related := relatedNodeIDs(id)
-	before := desiredStates(related)
+	var otherNodes []int64
+	for _, rid := range relatedNodeIDs(id) {
+		if rid != id {
+			otherNodes = append(otherNodes, rid)
+		}
+	}
+	before := desiredStates(otherNodes)
 	pausedMap := loadNodePauseMap()
 	pausedMap[id] = until
 	saveNodePauseMap(pausedMap)
-	if errs := pushChanges(before, desiredStates(related)); len(errs) > 0 {
-		return fail("节点已标记暂停，但部分配置同步失败（节点重连后自动生效）：" + strings.Join(errs, "；"))
+	if errs := pushChanges(before, desiredStates(otherNodes)); len(errs) > 0 {
+		return fail("节点已标记暂停，但部分关联节点路由同步失败（重连后自动生效）：" + strings.Join(errs, "；"))
 	}
 	return ok(map[string]any{"id": id, "paused": true, "pausedUntil": until})
 }
 
-// nodeResume 恢复节点：清除暂停标记，先重启监听端口再切回上游转发链
+// nodeResume 恢复节点：清除暂停标记，立即将流量从上游/入口重新导向该节点（无需改动该节点本身）
 func nodeResume(c *Ctx) any {
 	id := c.params().int("id")
 	forwardMu.Lock()
@@ -131,13 +136,18 @@ func nodeResume(c *Ctx) any {
 	if getNode(id) == nil {
 		return fail("节点不存在")
 	}
-	related := relatedNodeIDs(id)
-	before := desiredStates(related)
+	var otherNodes []int64
+	for _, rid := range relatedNodeIDs(id) {
+		if rid != id {
+			otherNodes = append(otherNodes, rid)
+		}
+	}
+	before := desiredStates(otherNodes)
 	pausedMap := loadNodePauseMap()
 	delete(pausedMap, id)
 	saveNodePauseMap(pausedMap)
-	if errs := pushChanges(before, desiredStates(related)); len(errs) > 0 {
-		return fail("节点已标记恢复，但部分配置同步失败（节点重连后自动生效）：" + strings.Join(errs, "；"))
+	if errs := pushChanges(before, desiredStates(otherNodes)); len(errs) > 0 {
+		return fail("节点已标记恢复，但部分关联节点路由同步失败（重连后自动生效）：" + strings.Join(errs, "；"))
 	}
 	return ok(map[string]any{"id": id, "paused": false, "pausedUntil": nil})
 }
@@ -165,8 +175,12 @@ func resumeDuePausedNodes() int {
 	forcePaused := map[int64]bool{}
 	for _, id := range dueIDs {
 		forcePaused[id] = true
+	}
+	for _, id := range dueIDs {
 		for _, rid := range relatedNodeIDs(id) {
-			affectedSet[rid] = true
+			if !forcePaused[rid] {
+				affectedSet[rid] = true
+			}
 		}
 	}
 	related := make([]int64, 0, len(affectedSet))

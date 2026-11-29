@@ -101,7 +101,8 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 
 	// 隧道转发：入口/中间跳的转发链，中间跳/出口的监听服务
 	entryRetriesByTunnel := map[int64]int{}
-	// 若隧道转发的任一阶段（入口 / 任一中间跳 / 出口）所有节点均已暂停，则整条隧道无可用路径，入口转发同步跟随暂停
+	// 若隧道转发的任一下游阶段（任一中间跳 / 出口）所有节点均已暂停，则无可用下游路径，由入口转发同步跟随暂停；
+	// 被暂停节点本身不做任何改动（保持正常监听状态），关机/离线也能完整生效，恢复时入口直接切回即可。
 	tunnelBlockedByPause := map[int64]bool{}
 	for tid, chains := range chainsByTunnel {
 		t := tunnels[tid]
@@ -112,17 +113,16 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 		if !allExist(outs) {
 			continue
 		}
-		stages := [][]*ChainTunnel{in}
+		var downstreamStages [][]*ChainTunnel
 		for _, h := range hops {
 			if len(h) > 0 {
-				stages = append(stages, h)
+				downstreamStages = append(downstreamStages, h)
 			}
 		}
-		stages = append(stages, outs)
-		for _, st := range stages {
-			if len(st) == 0 {
-				continue
-			}
+		if len(outs) > 0 {
+			downstreamStages = append(downstreamStages, outs)
+		}
+		for _, st := range downstreamStages {
 			allPaused := true
 			for _, ct := range st {
 				if !nodeIsPaused(ct.NodeID) {
@@ -166,7 +166,6 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 				svc := chainServiceData(ct.NodeID, ct, nodes, chainRetries(len(rawNext)))
 				svcName := svc["name"].(string)
 				s.services[svcName] = svc
-				s.paused[svcName] = nodeIsPaused(ct.NodeID)
 			}
 		}
 		for _, ct := range outs {
@@ -174,7 +173,6 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 				svc := chainServiceData(ct.NodeID, ct, nodes, 0)
 				svcName := svc["name"].(string)
 				s.services[svcName] = svc
-				s.paused[svcName] = nodeIsPaused(ct.NodeID)
 			}
 		}
 	}
@@ -230,12 +228,11 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 			if s == nil || node == nil || !hasPort {
 				continue
 			}
-			nodePaused := nodeIsPaused(ct.NodeID)
 			tunnelPaused := tunnelBlockedByPause[f.TunnelID]
 			for _, svc := range forwardServicesData(name, limiter, node, f, port, t, retries) {
 				n := svc["name"].(string)
 				s.services[n] = svc
-				s.paused[n] = f.Status == 0 || nodePaused || tunnelPaused
+				s.paused[n] = f.Status == 0 || tunnelPaused
 			}
 		}
 	}

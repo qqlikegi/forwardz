@@ -756,34 +756,9 @@ describe("ForwardZ CF Panel End-to-End", () => {
     await sleep(100);
     expect(agentA.received.slice(aLenBeforeStable)).toHaveLength(0);
 
-    // 9c. 验证节点拟关机暂停（先摘除入口路由再停出口监听）与恢复（先恢复出口监听再切回入口路由）
-    const prTimeline: string[] = [];
-    const onPauseAMsg = (ev: MessageEvent) => {
-      const raw = typeof ev.data === "string" ? ev.data : "";
-      if (raw === "pong") return;
-      try {
-        const parsed = JSON.parse(decryptIfNeeded(raw, secretA));
-        if (parsed.type === "UpdateChains") prTimeline.push("A:UpdateChains");
-      } catch {
-        // ignore
-      }
-    };
-    const onPauseBMsg = (ev: MessageEvent) => {
-      const raw = typeof ev.data === "string" ? ev.data : "";
-      if (raw === "pong") return;
-      try {
-        const parsed = JSON.parse(decryptIfNeeded(raw, secretB));
-        if (parsed.type === "PauseService" || parsed.type === "ResumeService") {
-          prTimeline.push(`B:${parsed.type}`);
-        }
-      } catch {
-        // ignore
-      }
-    };
-    agentA.ws.addEventListener("message", onPauseAMsg);
-    agentB.ws.addEventListener("message", onPauseBMsg);
-
+    // 9c. 验证面板侧暂停/恢复：不对被暂停节点本身下发任何指令（保持正常运行状态），仅由上游/入口节点摘除或切回流量
     const aLenBeforePause = agentA.received.length;
+    const bLenBeforePause = agentB.received.length;
     const futureResumeAt = Date.now() + 3600_000;
     const pauseRes = await apiPost<{ paused: boolean; pausedUntil: number }>(
       "/api/v1/node/pause",
@@ -804,16 +779,15 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(nodeBPaused.paused).toBe(true);
     expect(nodeBPaused.pausedUntil).toBe(futureResumeAt);
 
-    // 暂停顺序校验：必须先 UpdateChains 把出口 B 从入口 A 摘除（只剩出口 C），再 PauseService 停掉出口 B；
-    // 且不应触发入口 A 转发服务的 UpdateService（健康连接零闪断）
+    // 暂停行为校验：入口 A 收到 UpdateChains 摘除出口 B（只剩出口 C），且不触发入口转发 UpdateService；
+    // 被暂停的出口 B 本身不接收任何命令（保持原样热备）
     const aCmdsAfterPause = agentA.received.slice(aLenBeforePause);
     const aChainAfterPause = aCmdsAfterPause.find((m) => m.type === "UpdateChains");
     expect(aChainAfterPause).toBeDefined();
     expect(aChainAfterPause!.data.data.hops[0].nodes).toHaveLength(1);
     expect(aChainAfterPause!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
     expect(aCmdsAfterPause.some((m) => m.type === "UpdateService")).toBe(false);
-    expect(prTimeline.indexOf("A:UpdateChains")).toBeGreaterThanOrEqual(0);
-    expect(prTimeline.indexOf("B:PauseService")).toBeGreaterThan(prTimeline.indexOf("A:UpdateChains"));
+    expect(agentB.received.slice(bLenBeforePause)).toHaveLength(0);
 
     // 暂停期间执行隧道诊断：已暂停出口 B 直接返回 paused=true 已暂停标识且绝不发 TcpPing；健康出口 C 正常测速成功
     const aLenBeforeDiag = agentA.received.length;
@@ -828,7 +802,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(activeDiag.every((r) => r.success)).toBe(true);
     expect(activeDiag.every((r) => r.nodeId !== exitNodeId && r.targetIp !== "2.2.2.2")).toBe(true);
     expect(pausedDiag.length).toBeGreaterThanOrEqual(2);
-    expect(pausedDiag.every((r) => !r.success && r.message.includes("已暂停"))).toBe(true);
+    expect(pausedDiag.every((r) => !r.success && r.message === "节点已暂停")).toBe(true);
     expect(agentB.received.slice(bLenBeforeDiag).some((m) => m.type === "TcpPing")).toBe(false);
     expect(
       agentA.received
@@ -836,7 +810,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
         .some((m) => m.type === "TcpPing" && m.data?.ip === "2.2.2.2"),
     ).toBe(false);
 
-    // 暂停期间编辑隧道（例如切换协议 tcp -> tls）：Phase 1 更新出口 B 后，Phase 3 必须重新 PauseService，且入口 A 仍仅含出口 C
+    // 暂停期间编辑隧道（例如切换协议 tcp -> tls）：出口 B 正常更新服务但不发送 PauseService，入口 A 仍仅路由到出口 C
     const bLenBeforeEditPaused = agentB.received.length;
     const aLenBeforeEditPaused = agentA.received.length;
     const editWhilePaused = await apiPost(
@@ -859,18 +833,18 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(editWhilePaused.code).toBe(0);
     const bCmdsEditPaused = agentB.received.slice(bLenBeforeEditPaused).map((m) => m.type);
     expect(bCmdsEditPaused).toContain("UpdateService");
-    expect(bCmdsEditPaused.at(-1)).toBe("PauseService");
+    expect(bCmdsEditPaused).not.toContain("PauseService");
     const aChainEditPaused = agentA.received.slice(aLenBeforeEditPaused).find((m) => m.type === "UpdateChains");
     expect(aChainEditPaused).toBeDefined();
     expect(aChainEditPaused!.data.data.hops[0].nodes).toHaveLength(1);
     expect(aChainEditPaused!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
 
-    // 模拟旧版 Agent 重启/升级后复活监听：metadata.paused=true 但 status.state="ready"，/flow/config 对账应立即重新 PauseService
+    // 若旧版本逻辑曾把出口 B 停掉过（上报 metadata.paused=true 且 status.state="closed"），对账会自动拉起使其恢复正常热备态
     const bLastTlsSvc = agentB.received
       .slice(bLenBeforeEditPaused)
       .find((m) => m.type === "UpdateService")!.data[0];
-    const bLenBeforeResurrect = agentB.received.length;
-    const resurrectResp = await SELF.fetch(
+    const bLenBeforeWarmup = agentB.received.length;
+    const warmupResp = await SELF.fetch(
       `https://panel.test/flow/config?secret=${secretB}`,
       {
         method: "POST",
@@ -883,20 +857,20 @@ describe("ForwardZ CF Panel End-to-End", () => {
               {
                 ...bLastTlsSvc,
                 metadata: { ...(bLastTlsSvc.metadata ?? {}), paused: true },
-                status: { state: "ready" },
+                status: { state: "closed" },
               },
             ],
           }),
         ),
       },
     );
-    expect(await resurrectResp.text()).toBe("ok");
+    expect(await warmupResp.text()).toBe("ok");
     await sleep(100);
-    expect(agentB.received.slice(bLenBeforeResurrect).some((m) => m.type === "PauseService")).toBe(true);
+    expect(agentB.received.slice(bLenBeforeWarmup).some((m) => m.type === "ResumeService")).toBe(true);
 
-    // 恢复节点 B：必须先 ResumeService 拉起出口 B 端口，再 UpdateChains 把出口 B 切回入口 A 轮询
-    prTimeline.length = 0;
+    // 恢复节点 B：不向出口 B 发任何指令，入口 A 立刻 UpdateChains 将出口 B 切回轮询
     const aLenBeforeResume = agentA.received.length;
+    const bLenBeforeResume = agentB.received.length;
     const resumeRes = await apiPost<{ paused: boolean; pausedUntil: number | null }>(
       "/api/v1/node/resume",
       { id: exitNodeId },
@@ -909,8 +883,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
     const aChainAfterResume = agentA.received.slice(aLenBeforeResume).find((m) => m.type === "UpdateChains");
     expect(aChainAfterResume).toBeDefined();
     expect(aChainAfterResume!.data.data.hops[0].nodes).toHaveLength(2);
-    expect(prTimeline.indexOf("B:ResumeService")).toBeGreaterThanOrEqual(0);
-    expect(prTimeline.indexOf("A:UpdateChains")).toBeGreaterThan(prTimeline.indexOf("B:ResumeService"));
+    expect(agentB.received.slice(bLenBeforeResume)).toHaveLength(0);
 
     // 永久暂停也应正确返回 pausedUntil = 0
     const permPauseRes = await apiPost<{ paused: boolean; pausedUntil: number }>(
@@ -922,7 +895,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(permPauseRes.data.pausedUntil).toBe(0);
     expect((await apiPost("/api/v1/node/resume", { id: exitNodeId }, adminToken)).code).toBe(0);
 
-    // 9d. 验证整段出口全部暂停时，入口转发端口级联暂停（不收流），且恢复任一出口后入口转发自动恢复
+    // 9d. 验证整段出口全部暂停时，入口转发端口级联暂停（不收流），且出口节点本身不收到任何指令；恢复任一出口后入口转发自动恢复
     expect(
       (
         await apiPost(
@@ -946,14 +919,18 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(cascadeFwd).toBeDefined();
     expect(cascadeFwd.status).toBe(1);
 
-    // 只暂停出口 B（出口 C 仍健康）：入口 A 上的级联转发服务不应被暂停
+    // 只暂停出口 B（出口 C 仍健康）：入口 A 上的级联转发服务不应被暂停，出口 B 不收到命令
     const aLenBeforeOneExitPause = agentA.received.length;
+    const bLenBeforeOneExitPause = agentB.received.length;
     expect((await apiPost("/api/v1/node/pause", { id: exitNodeId, permanent: true }, adminToken)).code).toBe(0);
     expect(agentA.received.slice(aLenBeforeOneExitPause).some((m) => m.type === "PauseService")).toBe(false);
+    expect(agentB.received.slice(bLenBeforeOneExitPause)).toHaveLength(0);
 
-    // 再暂停出口 C（全部出口均暂停）：入口 A 必须收到 PauseService 暂停该转发的 tcp/udp 入口服务
+    // 再暂停出口 C（全部出口均暂停）：入口 A 必须收到 PauseService 暂停该转发的 tcp/udp 入口服务，出口 C 不收到命令
     const aLenBeforeAllExitPause = agentA.received.length;
+    const cLenBeforeAllExitPause = agentC.received.length;
     expect((await apiPost("/api/v1/node/pause", { id: nodeC.id, permanent: true }, adminToken)).code).toBe(0);
+    expect(agentC.received.slice(cLenBeforeAllExitPause)).toHaveLength(0);
     const aPauseAllCmds = agentA.received
       .slice(aLenBeforeAllExitPause)
       .filter((m) => m.type === "PauseService")
@@ -975,9 +952,11 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(agentB.received.slice(bLenBeforeAllPausedDiag).some((m) => m.type === "TcpPing")).toBe(false);
     expect(agentC.received.slice(cLenBeforeAllPausedDiag).some((m) => m.type === "TcpPing")).toBe(false);
 
-    // 恢复出口 C：入口 A 的级联转发服务应自动收到 ResumeService 恢复监听
+    // 恢复出口 C：入口 A 的级联转发服务应自动收到 ResumeService 恢复监听，出口 C 不收到命令
     const aLenBeforeCascadeResume = agentA.received.length;
+    const cLenBeforeCascadeResume = agentC.received.length;
     expect((await apiPost("/api/v1/node/resume", { id: nodeC.id }, adminToken)).code).toBe(0);
+    expect(agentC.received.slice(cLenBeforeCascadeResume)).toHaveLength(0);
     const aResumeCmds = agentA.received
       .slice(aLenBeforeCascadeResume)
       .filter((m) => m.type === "ResumeService")
@@ -985,15 +964,26 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(aResumeCmds.some((s) => s.startsWith(`${cascadeFwd.id}_`) && s.endsWith("_tcp"))).toBe(true);
     expect(aResumeCmds.some((s) => s.startsWith(`${cascadeFwd.id}_`) && s.endsWith("_udp"))).toBe(true);
 
-    // 恢复出口 B 还原环境
+    // 恢复出口 B 后模拟出口 B 关机/离线：离线状态下暂停与恢复均应直接成功并即时更新入口 A 路由
     expect((await apiPost("/api/v1/node/resume", { id: exitNodeId }, adminToken)).code).toBe(0);
+    agentB.close();
+    await sleep(50);
 
-    agentA.ws.removeEventListener("message", onPauseAMsg);
-    agentB.ws.removeEventListener("message", onPauseBMsg);
+    const aLenBeforeOfflinePause = agentA.received.length;
+    expect((await apiPost("/api/v1/node/pause", { id: exitNodeId, permanent: true }, adminToken)).code).toBe(0);
+    const aChainOfflinePause = agentA.received.slice(aLenBeforeOfflinePause).find((m) => m.type === "UpdateChains");
+    expect(aChainOfflinePause).toBeDefined();
+    expect(aChainOfflinePause!.data.data.hops[0].nodes).toHaveLength(1);
+    expect(aChainOfflinePause!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
+
+    const aLenBeforeOfflineResume = agentA.received.length;
+    expect((await apiPost("/api/v1/node/resume", { id: exitNodeId }, adminToken)).code).toBe(0);
+    const aChainOfflineResume = agentA.received.slice(aLenBeforeOfflineResume).find((m) => m.type === "UpdateChains");
+    expect(aChainOfflineResume).toBeDefined();
+    expect(aChainOfflineResume!.data.data.hops[0].nodes).toHaveLength(2);
 
     agentC.close();
     agentA.close();
-    agentB.close();
     await sleep(50);
 
     // 10. 验证受保护的分块 SQLite 迁移接口
