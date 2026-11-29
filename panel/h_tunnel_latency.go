@@ -510,32 +510,38 @@ func probeTunnelLatencySample(tunnel *Tunnel, fastMode bool, cache *batchPingCac
 	}
 	key := fmt.Sprintf("t:%d", tunnel.ID)
 
-	if tunnel.Type == 2 {
-		pausedMap := loadNodePauseMap()
-		now := nowMs()
-		pickActive := func(list []*ChainTunnel) []*ChainTunnel {
-			var active []*ChainTunnel
-			for _, ct := range list {
-				if !isNodePaused(pausedMap, ct.NodeID, now) {
-					active = append(active, ct)
-				}
+	pausedMap := loadNodePauseMap()
+	now := nowMs()
+	filterActive := func(list []*ChainTunnel) []*ChainTunnel {
+		var active []*ChainTunnel
+		for _, ct := range list {
+			if !isNodePaused(pausedMap, ct.NodeID, now) {
+				active = append(active, ct)
 			}
-			if len(active) > 0 {
-				return active
-			}
-			return list
 		}
-		stages := [][]*ChainTunnel{pickActive(inNodes)}
+		return active
+	}
+
+	if tunnel.Type == 2 {
+		rawStages := [][]*ChainTunnel{inNodes}
 		for _, h := range hops {
 			if len(h) > 0 {
-				stages = append(stages, pickActive(h))
+				rawStages = append(rawStages, h)
 			}
 		}
 		if len(outNodes) > 0 {
-			stages = append(stages, pickActive(outNodes))
+			rawStages = append(rawStages, outNodes)
 		}
-		if len(stages) < 2 {
+		if len(rawStages) < 2 {
 			return nil
+		}
+		stages := make([][]*ChainTunnel, 0, len(rawStages))
+		for _, s := range rawStages {
+			active := filterActive(s)
+			if len(active) == 0 {
+				return &latencySampleInput{Key: key, Ms: -1, Loss: 100, OK: false}
+			}
+			stages = append(stages, active)
 		}
 
 		type pingPair struct {
@@ -600,6 +606,11 @@ func probeTunnelLatencySample(tunnel *Tunnel, fastMode bool, cache *batchPingCac
 		return &latencySampleInput{Key: key, Ms: totalMs, Loss: (1 - survival) * 100, OK: true}
 	}
 
+	activeInNodes := filterActive(inNodes)
+	if len(activeInNodes) == 0 {
+		return &latencySampleInput{Key: key, Ms: -1, Loss: 100, OK: false}
+	}
+
 	fwds := listForwards("WHERE tunnel_id = ? ORDER BY status DESC, id ASC LIMIT 5", tunnel.ID)
 	targetHost, targetPort, found := "", int64(0), false
 	for _, f := range fwds {
@@ -612,9 +623,9 @@ func probeTunnelLatencySample(tunnel *Tunnel, fastMode bool, cache *batchPingCac
 		targetHost, targetPort = "223.5.5.5", 443
 	}
 
-	results := make([]quickPingRes, len(inNodes))
+	results := make([]quickPingRes, len(activeInNodes))
 	var wg sync.WaitGroup
-	for idx, ct := range inNodes {
+	for idx, ct := range activeInNodes {
 		wg.Add(1)
 		go func(i int, nodeID int64) {
 			defer wg.Done()
@@ -726,13 +737,48 @@ func probeForwardLatencySample(f *Forward, fastMode bool, cache *batchPingCache)
 	if len(chains) == 0 {
 		return nil
 	}
-	inNodes, _, outNodes := groupChains(chains)
-	probeNodes := inNodes
+	inNodes, hops, outNodes := groupChains(chains)
+	pausedMap := loadNodePauseMap()
+	now := nowMs()
+	key := fmt.Sprintf("f:%d", f.ID)
+	if tunnel.Type == 2 {
+		stages := [][]*ChainTunnel{inNodes}
+		for _, h := range hops {
+			if len(h) > 0 {
+				stages = append(stages, h)
+			}
+		}
+		if len(outNodes) > 0 {
+			stages = append(stages, outNodes)
+		}
+		for _, s := range stages {
+			hasActive := false
+			for _, ct := range s {
+				if !isNodePaused(pausedMap, ct.NodeID, now) {
+					hasActive = true
+					break
+				}
+			}
+			if !hasActive {
+				return &latencySampleInput{Key: key, Ms: -1, Loss: 100, OK: false}
+			}
+		}
+	}
+	rawProbeNodes := inNodes
 	if tunnel.Type == 2 && len(outNodes) > 0 {
-		probeNodes = outNodes
+		rawProbeNodes = outNodes
+	}
+	if len(rawProbeNodes) == 0 {
+		return nil
+	}
+	var probeNodes []*ChainTunnel
+	for _, ct := range rawProbeNodes {
+		if !isNodePaused(pausedMap, ct.NodeID, now) {
+			probeNodes = append(probeNodes, ct)
+		}
 	}
 	if len(probeNodes) == 0 {
-		return nil
+		return &latencySampleInput{Key: key, Ms: -1, Loss: 100, OK: false}
 	}
 	targets := parseRemoteTargets(f.RemoteAddr, 3)
 	if len(targets) == 0 {
@@ -762,7 +808,6 @@ func probeForwardLatencySample(f *Forward, fastMode bool, cache *batchPingCache)
 	}
 	wg.Wait()
 
-	key := fmt.Sprintf("f:%d", f.ID)
 	okSum, okCnt, lossSum := 0.0, 0, 0.0
 	for _, r := range results {
 		lossSum += r.loss

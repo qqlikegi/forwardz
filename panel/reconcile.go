@@ -116,8 +116,10 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 			}
 			return outs
 		}
-		firstNext := activeNext(nextOf(-1))
-		entryRetriesByTunnel[tid] = chainRetries(len(firstNext))
+		firstRawNext := nextOf(-1)
+		firstNext := activeNext(firstRawNext)
+		// retries 按配置总节点数计算，避免暂停/恢复单个下游节点时引发入口端口不必要的 UpdateService 重启
+		entryRetriesByTunnel[tid] = chainRetries(len(firstRawNext))
 		for _, ct := range in {
 			if s := get(ct.NodeID); s != nil && nodes[ct.NodeID] != nil && allExist(firstNext) {
 				d := chainData(ct.NodeID, firstNext, nodes)
@@ -130,12 +132,13 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 				if s == nil || nodes[ct.NodeID] == nil {
 					continue
 				}
-				next := activeNext(nextOf(i))
+				rawNext := nextOf(i)
+				next := activeNext(rawNext)
 				if allExist(next) {
 					d := chainData(ct.NodeID, next, nodes)
 					s.chains[d["name"].(string)] = d
 				}
-				svc := chainServiceData(ct.NodeID, ct, nodes, chainRetries(len(next)))
+				svc := chainServiceData(ct.NodeID, ct, nodes, chainRetries(len(rawNext)))
 				svcName := svc["name"].(string)
 				s.services[svcName] = svc
 				s.paused[svcName] = nodeIsPaused(ct.NodeID)
@@ -233,7 +236,14 @@ func stateFromReport(raw []byte) (*nodeState, error) {
 	for _, m := range cfg.Services {
 		n := str(m["name"])
 		s.services[n] = m
-		if md, ok := m["metadata"].(map[string]any); ok && md["paused"] == true {
+		runtimeState := ""
+		if st, ok := m["status"].(map[string]any); ok {
+			runtimeState = strings.ToLower(str(st["state"]))
+		}
+		// 若 metadata.paused=true 但运行时 status.state 仍为 ready/running（旧版 Agent 重启升级复活监听），
+		// 必须按未暂停处理，让对账立即重新下发 PauseService 关掉端口。
+		actuallyRunning := runtimeState == "ready" || runtimeState == "running"
+		if md, ok := m["metadata"].(map[string]any); ok && md["paused"] == true && !actuallyRunning {
 			s.paused[n] = true
 		}
 	}
@@ -404,7 +414,7 @@ func syncChains(nodeID int64, have, want *nodeState, mode string, note diffNoteF
 	}
 }
 
-func syncServices(nodeID int64, have, want *nodeState, kind, pauseMode string, note diffNoteFn) {
+func syncServices(nodeID int64, have, want *nodeState, kind, pauseMode string, note diffNoteFn, restarted map[string]bool) {
 	for _, name := range sortedKeys(want.services) {
 		isTLS := strings.HasSuffix(name, "_tls")
 		if kind == "tls" && !isTLS {
@@ -432,9 +442,12 @@ func syncServices(nodeID int64, have, want *nodeState, kind, pauseMode string, n
 				}
 				pushed = true
 			}
+			if pushed && restarted != nil {
+				restarted[name] = true
+			}
 		}
 		// 新建/更新后的服务处于运行状态；其余按上报的暂停状态比较
-		running := pushed || !have.paused[name]
+		running := pushed || (restarted != nil && restarted[name]) || !have.paused[name]
 		if want.paused[name] && running && pauseMode != "resume-only" {
 			note("暂停服务", name, sendMsg(nodeID, map[string]any{"services": []string{name}}, "PauseService"))
 		} else if !want.paused[name] && !running && pauseMode != "pause-only" {
@@ -480,7 +493,7 @@ func applyDiff(nodeID int64, have, want *nodeState) []string {
 
 	syncLimiters(nodeID, have, want, note)
 	syncChains(nodeID, have, want, "all", note)
-	syncServices(nodeID, have, want, "all", "all", note)
+	syncServices(nodeID, have, want, "all", "all", note, nil)
 	deleteExtras(nodeID, have, want, note)
 
 	if changed > 0 {
@@ -534,23 +547,27 @@ func pushChanges(before, after map[int64]*nodeState) []string {
 		}
 	}
 
+	restartedTLS := map[int64]map[string]bool{}
+
 	// Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls) 启动/恢复（先就绪再切入路由）
 	for _, id := range ids {
 		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
+		restarted := map[string]bool{}
+		restartedTLS[id] = restarted
 		syncLimiters(id, have, want, note)
 		syncChains(id, have, want, "add", note)
-		syncServices(id, have, want, "tls", "resume-only", note)
+		syncServices(id, have, want, "tls", "resume-only", note, restarted)
 	}
 	// Phase 2: 更新已有转发链（切换路由：恢复时切入、暂停时摘除） + 入口转发服务
 	for _, id := range ids {
 		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
 		syncChains(id, have, want, "update", note)
-		syncServices(id, have, want, "forward", "all", note)
+		syncServices(id, have, want, "forward", "all", note, nil)
 	}
-	// Phase 3: 暂停已被摘除的 *_tls 隧道监听服务（先摘流后停端口） + 删除废弃配置
+	// Phase 3: 暂停已被摘除的 *_tls 隧道监听服务（先摘流后停端口，含 Phase 1 更新后需重新暂停的服务） + 删除废弃配置
 	for _, id := range ids {
 		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
-		syncServices(id, have, want, "tls", "pause-only", note)
+		syncServices(id, have, want, "tls", "pause-only", note, restartedTLS[id])
 		deleteExtras(id, have, want, note)
 	}
 	return errs

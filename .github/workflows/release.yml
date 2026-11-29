@@ -41,7 +41,7 @@ jobs:
       - name: Test (agent/x)
         if: matrix.arch == 'amd64'
         working-directory: agent
-        run: go test -v -race github.com/qqlikegi/forwardz/agent/x/hop github.com/qqlikegi/forwardz/agent/x/selector github.com/qqlikegi/forwardz/agent/x/chain
+        run: go test -v -race github.com/qqlikegi/forwardz/agent/x/hop github.com/qqlikegi/forwardz/agent/x/selector github.com/qqlikegi/forwardz/agent/x/chain github.com/qqlikegi/forwardz/agent/x/service
       - name: Build
         working-directory: agent
         env:

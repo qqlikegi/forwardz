@@ -54,6 +54,8 @@ interface Node {
   id: number;
   name: string;
   status: number; // 1: 在线, 0: 离线
+  paused?: boolean; // 是否已暂停（拟关机）
+  pausedUntil?: number | null;
 }
 
 interface TunnelForm {
@@ -186,13 +188,13 @@ export default function TunnelPage() {
     if (!form.inNodeId || form.inNodeId.length === 0) {
       newErrors.inNodeId = '请至少选择一个入口节点';
     } else {
-      // 验证所有选择的节点都在线
-      const offlineNodes = form.inNodeId.filter(item => {
+      // 验证所有新选择的节点都在线且未暂停
+      const unavailableNodes = form.inNodeId.filter(item => {
         const node = nodes.find(n => n.id === item.nodeId);
-        return node && node.status !== 1 && !(isEdit && originalNodeIds.includes(item.nodeId));
+        return node && (node.status !== 1 || !!node.paused) && !(isEdit && originalNodeIds.includes(item.nodeId));
       });
-      if (offlineNodes.length > 0) {
-        newErrors.inNodeId = isEdit ? '新加入的入口节点必须在线' : '所有入口节点必须在线';
+      if (unavailableNodes.length > 0) {
+        newErrors.inNodeId = isEdit ? '新加入的入口节点必须在线且未暂停' : '所有入口节点必须在线且未暂停';
       }
     }
     
@@ -205,13 +207,13 @@ export default function TunnelPage() {
       if (!form.outNodeId || form.outNodeId.length === 0) {
         newErrors.outNodeId = '请至少选择一个出口节点';
       } else {
-        // 验证所有选择的节点都在线
-        const offlineNodes = form.outNodeId.filter(item => {
+        // 验证所有新选择的节点都在线且未暂停
+        const unavailableNodes = form.outNodeId.filter(item => {
           const node = nodes.find(n => n.id === item.nodeId);
-          return node && node.status !== 1 && !(isEdit && originalNodeIds.includes(item.nodeId));
+          return node && (node.status !== 1 || !!node.paused) && !(isEdit && originalNodeIds.includes(item.nodeId));
         });
-        if (offlineNodes.length > 0) {
-          newErrors.outNodeId = isEdit ? '新加入的出口节点必须在线' : '所有出口节点必须在线';
+        if (unavailableNodes.length > 0) {
+          newErrors.outNodeId = isEdit ? '新加入的出口节点必须在线且未暂停' : '所有出口节点必须在线且未暂停';
         }
         
         // 检查是否有重复节点
@@ -387,9 +389,9 @@ export default function TunnelPage() {
     });
   };
 
-  // 离线节点不可选；编辑时隧道里原有的离线节点仍可保留或移除（方便把坏掉的节点换成新节点）
+  // 离线或已暂停（拟关机）节点不可新选；编辑时隧道里原有的节点仍可保留或移除
   const offlineDisabledKeys = nodes
-    .filter(node => node.status !== 1 && !(isEdit && originalNodeIds.includes(node.id)))
+    .filter(node => (node.status !== 1 || !!node.paused) && !(isEdit && originalNodeIds.includes(node.id)))
     .map(node => node.id.toString());
 
   // 获取所有转发链中已选择的节点ID列表
@@ -624,6 +626,14 @@ export default function TunnelPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
             {tunnels.map((tunnel) => {
               const typeDisplay = getTypeDisplay(tunnel.type);
+              const tunnelNodeIds = Array.from(new Set([
+                ...(tunnel.inNodeId || []).map(n => n.nodeId),
+                ...(tunnel.chainNodes || []).flat().map(n => n.nodeId),
+                ...(tunnel.outNodeId || []).map(n => n.nodeId),
+              ]));
+              const pausedNodeCount = isAdmin
+                ? tunnelNodeIds.filter(id => nodes.find(n => n.id === id)?.paused).length
+                : 0;
               
               return (
                 <Card key={tunnel.id} className="fz-card">
@@ -631,7 +641,7 @@ export default function TunnelPage() {
                     <div className="flex justify-between items-start w-full">
                       <div className="flex-1 min-w-0">
                         <h3 className="font-semibold text-foreground truncate text-sm">{tunnel.name}</h3>
-                        <div className="flex items-center gap-1.5 mt-1">
+                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                           <Chip 
                             color={typeDisplay.color as any} 
                             variant="flat" 
@@ -640,7 +650,16 @@ export default function TunnelPage() {
                           >
                             {typeDisplay.text}
                           </Chip>
-                         
+                          {pausedNodeCount > 0 && (
+                            <Chip
+                              color="warning"
+                              variant="flat"
+                              size="sm"
+                              className="text-xs"
+                            >
+                              {pausedNodeCount} 节点已暂停
+                            </Chip>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -929,6 +948,11 @@ export default function TunnelPage() {
                             <div className="flex items-center justify-between">
                               <span>{node.name}</span>
                               <div className="flex items-center gap-2">
+                                {node.paused && (
+                                  <Chip color="warning" variant="flat" size="sm">
+                                    已暂停
+                                  </Chip>
+                                )}
                                 <Chip 
                                   color={node.status === 1 ? 'success' : 'default'} 
                                   variant="flat" 
@@ -1056,6 +1080,11 @@ export default function TunnelPage() {
                                             <div className="flex items-center justify-between">
                                               <span className="text-sm">{node.name}</span>
                                               <div className="flex items-center gap-2">
+                                                {node.paused && (
+                                                  <Chip color="warning" variant="flat" size="sm">
+                                                    已暂停
+                                                  </Chip>
+                                                )}
                                                 <Chip 
                                                   color={node.status === 1 ? 'success' : 'default'} 
                                                   variant="flat" 
@@ -1143,18 +1172,23 @@ export default function TunnelPage() {
                                       {groupNodes
                                         .filter(ct => ct.nodeId !== -1)
                                         .map((ct, idx) => {
-                                          const nName = nodes.find(n => n.id === ct.nodeId)?.name || `节点${ct.nodeId}`;
+                                          const nodeObj = nodes.find(n => n.id === ct.nodeId);
+                                          const nName = nodeObj?.name || `节点${ct.nodeId}`;
+                                          const isPaused = !!nodeObj?.paused;
                                           return (
                                             <span
                                               key={ct.nodeId}
                                               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
-                                                idx === 0
-                                                  ? 'bg-success-50 dark:bg-success-500/15 border-success-300 text-success-700 dark:text-success-300 font-medium'
-                                                  : 'bg-default-100 border-default-200 text-default-700'
+                                                isPaused
+                                                  ? 'bg-warning-50 dark:bg-warning-500/15 border-warning-300 text-warning-700 dark:text-warning-300 opacity-80'
+                                                  : idx === 0
+                                                    ? 'bg-success-50 dark:bg-success-500/15 border-success-300 text-success-700 dark:text-success-300 font-medium'
+                                                    : 'bg-default-100 border-default-200 text-default-700'
                                               }`}
                                             >
                                               <span>{idx === 0 ? '主' : `备${idx}`}</span>
                                               <span>{nName}</span>
+                                              {isPaused && <span className="text-[10px]">(已暂停)</span>}
                                               {idx > 0 && (
                                                 <button
                                                   type="button"
@@ -1238,6 +1272,11 @@ export default function TunnelPage() {
                                   <div className="flex items-center justify-between">
                                     <span>{node.name}</span>
                                     <div className="flex items-center gap-2">
+                                      {node.paused && (
+                                        <Chip color="warning" variant="flat" size="sm">
+                                          已暂停
+                                        </Chip>
+                                      )}
                                       <Chip 
                                         color={node.status === 1 ? 'success' : 'default'} 
                                         variant="flat" 
@@ -1355,18 +1394,23 @@ export default function TunnelPage() {
                             <div className="flex flex-wrap items-center gap-1.5 text-xs">
                               <span className="text-default-500">主备顺序：</span>
                               {realOuts.map((ct, idx) => {
-                                const nName = nodes.find(n => n.id === ct.nodeId)?.name || `节点${ct.nodeId}`;
+                                const nodeObj = nodes.find(n => n.id === ct.nodeId);
+                                const nName = nodeObj?.name || `节点${ct.nodeId}`;
+                                const isPaused = !!nodeObj?.paused;
                                 return (
                                   <span
                                     key={ct.nodeId}
                                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
-                                      idx === 0
-                                        ? 'bg-success-50 dark:bg-success-500/15 border-success-300 text-success-700 dark:text-success-300 font-medium'
-                                        : 'bg-default-100 border-default-200 text-default-700'
+                                      isPaused
+                                        ? 'bg-warning-50 dark:bg-warning-500/15 border-warning-300 text-warning-700 dark:text-warning-300 opacity-80'
+                                        : idx === 0
+                                          ? 'bg-success-50 dark:bg-success-500/15 border-success-300 text-success-700 dark:text-success-300 font-medium'
+                                          : 'bg-default-100 border-default-200 text-default-700'
                                     }`}
                                   >
                                     <span>{idx === 0 ? '主' : `备${idx}`}</span>
                                     <span>{nName}</span>
+                                    {isPaused && <span className="text-[10px]">(已暂停)</span>}
                                     {idx > 0 && (
                                       <button
                                         type="button"

@@ -553,10 +553,15 @@ export async function changeForwardStatus(
   }
   if (!ut) ut = deps.db.getUserTunnel(f.userId, tunnel.id);
 
+  const pausedMap = loadNodePauseMap(deps.db);
+  const nowMs = Date.now();
   const svcName = serviceName(f.id, f.userId, ut);
   for (const ct of deps.db.entryChains(tunnel.id)) {
     const node = deps.db.getNode(ct.nodeId);
     if (!node) return fail("部分节点不存在");
+    if (target === 1 && isNodePaused(pausedMap, node.id, nowMs)) {
+      continue;
+    }
     const r = await agentPauseResume(deps.messenger, node.id, svcName, method);
     if (!resultOk(r)) return fail(r.msg);
   }
@@ -653,9 +658,21 @@ export async function probeForwardLatencySample(
   if (!tunnel || tunnel.status !== 1) return null;
   const chains = db.listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.id);
   if (chains.length === 0) return null;
-  const { inNodes, outNodes } = groupChains(chains);
-  const probeNodes = tunnel.type === 2 && outNodes.length > 0 ? outNodes : inNodes;
-  if (probeNodes.length === 0) return null;
+  const { inNodes, hops, outNodes } = groupChains(chains);
+  const pausedMap = loadNodePauseMap(db);
+  const nowMs = Date.now();
+  if (tunnel.type === 2) {
+    const allStages = [inNodes, ...hops, outNodes].filter((s) => s.length > 0);
+    if (allStages.some((s) => s.every((ct) => isNodePaused(pausedMap, ct.nodeId, nowMs)))) {
+      return { key: `f:${f.id}`, ms: -1, loss: 100, ok: false };
+    }
+  }
+  const rawProbeNodes = tunnel.type === 2 && outNodes.length > 0 ? outNodes : inNodes;
+  if (rawProbeNodes.length === 0) return null;
+  const probeNodes = rawProbeNodes.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
+  if (probeNodes.length === 0) {
+    return { key: `f:${f.id}`, ms: -1, loss: 100, ok: false };
+  }
 
   const targets = parseRemoteTargets(f.remoteAddr, 3);
   if (targets.length === 0) return null;

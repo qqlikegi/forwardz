@@ -238,15 +238,27 @@ export async function handleTunnelCreate(
     };
 
     // 先在下游（出口 → 中间跳逆序）开好隧道监听端口，最后再向入口下发转发链，
-    // 避免入口提前连向尚未开启端口的下游节点触发失败标记
+    // 避免入口提前连向尚未开启端口的下游节点触发失败标记；若节点已处于暂停（拟关机）状态则立刻暂停监听并从上游链摘除。
+    const pausedMap = loadNodePauseMap(deps.db);
+    const pauseNow = Date.now();
+    const activeNext = (list: ChainTunnelRow[]): ChainTunnelRow[] => {
+      const active = list.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, pauseNow));
+      return active.length > 0 ? active : list;
+    };
+    const tlsSvcName = `${tunnelId}_tls`;
+
     for (const out of outNodes) {
       const r = await agentAddChainService(deps.messenger, out.nodeId, out, nodes);
       if (!resultOk(r)) return rollback(r.msg);
       serviceOK.push(out.nodeId);
+      if (isNodePaused(pausedMap, out.nodeId, pauseNow)) {
+        await deps.messenger.sendMsg(out.nodeId, { services: [tlsSvcName] }, "PauseService");
+      }
     }
     for (let i = hops.length - 1; i >= 0; i--) {
-      const next = i + 1 < hops.length ? hops[i + 1] : outNodes;
-      const retries = chainRetries(next.length);
+      const rawNext = i + 1 < hops.length ? hops[i + 1] : outNodes;
+      const next = activeNext(rawNext);
+      const retries = chainRetries(rawNext.length);
       for (const ct of hops[i]) {
         const r1 = await agentAddChains(deps.messenger, ct.nodeId, next, nodes);
         if (!resultOk(r1)) return rollback(r1.msg);
@@ -254,10 +266,13 @@ export async function handleTunnelCreate(
         const r2 = await agentAddChainService(deps.messenger, ct.nodeId, ct, nodes, retries);
         if (!resultOk(r2)) return rollback(r2.msg);
         serviceOK.push(ct.nodeId);
+        if (isNodePaused(pausedMap, ct.nodeId, pauseNow)) {
+          await deps.messenger.sendMsg(ct.nodeId, { services: [tlsSvcName] }, "PauseService");
+        }
       }
     }
     for (const inn of inNodes) {
-      const next = hops.length > 0 ? hops[0] : outNodes;
+      const next = activeNext(hops.length > 0 ? hops[0] : outNodes);
       const r = await agentAddChains(deps.messenger, inn.nodeId, next, nodes);
       if (!resultOk(r)) return rollback(r.msg);
       chainOK.push(inn.nodeId);
@@ -648,15 +663,54 @@ export async function diagnoseChain(
   endpoints: (n: NodeRow, from: number) => Promise<DiagResult[]>,
 ): Promise<DiagResult[]> {
   const { inNodes, hops, outNodes } = groupChains(chains);
+  const pausedMap = loadNodePauseMap(db);
+  const nowMs = Date.now();
+  const isPaused = (nid: number) => isNodePaused(pausedMap, nid, nowMs);
+  const pausedDiag = (
+    node: NodeRow,
+    fromType: number,
+    fromInx: number | null,
+    toType: number | null,
+    toInx: number | null,
+    desc: string,
+    port = 0,
+  ): DiagResult => ({
+    nodeId: node.id,
+    nodeName: node.name,
+    targetIp: node.serverIp,
+    targetPort: port,
+    description: desc,
+    success: false,
+    message: "节点已暂停（拟关机），已跳过探测",
+    averageTime: -1,
+    packetLoss: 100,
+    timestamp: nowMs,
+    fromChainType: fromType,
+    fromInx,
+    toChainType: toType,
+    toInx,
+  });
+
   if (tunnel.type === 1) {
+    const activeIn = inNodes.filter((ct) => !isPaused(ct.nodeId));
+    if (activeIn.length === 0) {
+      return inNodes
+        .map((ct) => db.getNode(ct.nodeId))
+        .filter((n): n is NodeRow => !!n)
+        .map((n) => pausedDiag(n, 1, null, null, null, `入口(${n.name})`));
+    }
     const groups = await Promise.all(
-      inNodes.map(async (ct) => {
+      activeIn.map(async (ct) => {
         const n = db.getNode(ct.nodeId);
         return n ? endpoints(n, 1) : [];
       }),
     );
     return groups.flat();
   }
+
+  const activeIn = inNodes.filter((ct) => !isPaused(ct.nodeId));
+  const activeHops = hops.map((h) => h.filter((ct) => !isPaused(ct.nodeId)));
+  const activeOut = outNodes.filter((ct) => !isPaused(ct.nodeId));
 
   const tasks: Promise<DiagResult[]>[] = [];
   const link = (
@@ -684,33 +738,92 @@ export async function diagnoseChain(
     );
   };
 
-  for (const ct of inNodes) {
-    const from = db.getNode(ct.nodeId);
-    if (!from) continue;
-    if (hops.length > 0) {
-      for (const to of hops[0]) link(from, 1, null, to, 2, `入口(${from.name})->第1跳`);
-    } else {
-      for (const to of outNodes) link(from, 1, null, to, 3, `入口(${from.name})->出口`);
+  if (activeIn.length === 0) {
+    for (const ct of inNodes) {
+      const n = db.getNode(ct.nodeId);
+      if (n) tasks.push(Promise.resolve([pausedDiag(n, 1, null, hops.length > 0 ? 2 : 3, null, `入口(${n.name})`)]));
     }
-  }
-  for (let i = 0; i < hops.length; i++) {
-    for (const cur of hops[i]) {
-      const from = db.getNode(cur.nodeId);
+  } else {
+    const firstTargets = activeHops.length > 0 ? activeHops[0] : activeOut;
+    const firstRaw = hops.length > 0 ? hops[0] : outNodes;
+    const firstToType = hops.length > 0 ? 2 : 3;
+    const firstLabel = hops.length > 0 ? "第1跳" : "出口";
+    for (const ct of activeIn) {
+      const from = db.getNode(ct.nodeId);
       if (!from) continue;
-      if (i + 1 < hops.length) {
-        for (const to of hops[i + 1]) {
-          link(from, 2, cur.inx, to, 2, `第${i + 1}跳(${from.name})->第${i + 2}跳`);
+      if (firstTargets.length > 0) {
+        for (const to of firstTargets) {
+          link(from, 1, null, to, firstToType, `入口(${from.name})->${firstLabel}`);
         }
       } else {
-        for (const to of outNodes) {
-          link(from, 2, cur.inx, to, 3, `第${i + 1}跳(${from.name})->出口`);
+        for (const to of firstRaw) {
+          const toNode = db.getNode(to.nodeId);
+          if (toNode) {
+            tasks.push(
+              Promise.resolve([
+                pausedDiag(
+                  toNode,
+                  1,
+                  null,
+                  firstToType,
+                  firstToType === 2 ? to.inx : null,
+                  `入口(${from.name})->${firstLabel}(${toNode.name})`,
+                  to.port ?? 0,
+                ),
+              ]),
+            );
+          }
         }
       }
     }
   }
-  for (const ct of outNodes) {
-    const n = db.getNode(ct.nodeId);
-    if (n) tasks.push(endpoints(n, 3));
+
+  for (let i = 0; i < hops.length; i++) {
+    const curActive = activeHops[i];
+    const nextActive = i + 1 < hops.length ? activeHops[i + 1] : activeOut;
+    const nextRaw = i + 1 < hops.length ? hops[i + 1] : outNodes;
+    const nextType = i + 1 < hops.length ? 2 : 3;
+    const nextLabel = i + 1 < hops.length ? `第${i + 2}跳` : "出口";
+    for (const cur of curActive) {
+      const from = db.getNode(cur.nodeId);
+      if (!from) continue;
+      if (nextActive.length > 0) {
+        for (const to of nextActive) {
+          link(from, 2, cur.inx, to, nextType, `第${i + 1}跳(${from.name})->${nextLabel}`);
+        }
+      } else {
+        for (const to of nextRaw) {
+          const toNode = db.getNode(to.nodeId);
+          if (toNode) {
+            tasks.push(
+              Promise.resolve([
+                pausedDiag(
+                  toNode,
+                  2,
+                  cur.inx,
+                  nextType,
+                  nextType === 2 ? to.inx : null,
+                  `第${i + 1}跳(${from.name})->${nextLabel}(${toNode.name})`,
+                  to.port ?? 0,
+                ),
+              ]),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (activeOut.length === 0) {
+    for (const ct of outNodes) {
+      const n = db.getNode(ct.nodeId);
+      if (n) tasks.push(Promise.resolve([pausedDiag(n, 3, null, null, null, `出口(${n.name})`)]));
+    }
+  } else {
+    for (const ct of activeOut) {
+      const n = db.getNode(ct.nodeId);
+      if (n) tasks.push(endpoints(n, 3));
+    }
   }
   return (await Promise.all(tasks)).flat();
 }
@@ -868,17 +981,20 @@ export async function probeTunnelLatencySample(
   const { inNodes, hops, outNodes } = groupChains(chains);
   if (inNodes.length === 0) return null;
 
+  const pausedMap = loadNodePauseMap(db);
+  const nowMs = Date.now();
+
   if (tunnel.type === 2) {
-    const pausedMap = loadNodePauseMap(db);
-    const nowMs = Date.now();
-    const pickActive = (list: ChainTunnelRow[]): ChainTunnelRow[] => {
-      const active = list.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
-      return active.length > 0 ? active : list;
-    };
-    const stages: ChainTunnelRow[][] = [inNodes, ...hops, outNodes]
-      .filter((s) => s.length > 0)
-      .map(pickActive);
-    if (stages.length < 2) return null;
+    const rawStages: ChainTunnelRow[][] = [inNodes, ...hops, outNodes].filter((s) => s.length > 0);
+    if (rawStages.length < 2) return null;
+    const stages: ChainTunnelRow[][] = [];
+    for (const s of rawStages) {
+      const active = s.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
+      if (active.length === 0) {
+        return { key: `t:${tunnel.id}`, ms: -1, loss: 100, ok: false };
+      }
+      stages.push(active);
+    }
 
     const stagePairs: Array<Array<{ fromNodeId: number; targetIp: string; targetPort: number }>> = [];
     for (let i = 0; i < stages.length - 1; i++) {
@@ -919,6 +1035,10 @@ export async function probeTunnelLatencySample(
   }
 
   // 端口转发（type=1）：优先探测该隧道下首个启用转发的真实目标地址，无转发时使用 223.5.5.5:443 基线
+  const activeInNodes = inNodes.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
+  if (activeInNodes.length === 0) {
+    return { key: `t:${tunnel.id}`, ms: -1, loss: 100, ok: false };
+  }
   const fwds = db.listForwards("WHERE tunnel_id = ? ORDER BY status DESC, id ASC LIMIT 5", tunnel.id);
   let target: { host: string; port: number } | null = null;
   for (const f of fwds) {
@@ -929,7 +1049,7 @@ export async function probeTunnelLatencySample(
     target = { host: "223.5.5.5", port: 443 };
   }
   const results = await Promise.all(
-    inNodes.map((ct) => cachedPing(messenger, ct.nodeId, target!.host, target!.port, fastMode, pingCache)),
+    activeInNodes.map((ct) => cachedPing(messenger, ct.nodeId, target!.host, target!.port, fastMode, pingCache)),
   );
   const okList = results.filter((r) => r.ok);
   if (okList.length === 0) {

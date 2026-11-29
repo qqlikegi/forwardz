@@ -804,13 +804,85 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(nodeBPaused.paused).toBe(true);
     expect(nodeBPaused.pausedUntil).toBe(futureResumeAt);
 
-    // 暂停顺序校验：必须先 UpdateChains 把出口 B 从入口 A 摘除（只剩出口 C），再 PauseService 停掉出口 B
-    const aChainAfterPause = agentA.received.slice(aLenBeforePause).find((m) => m.type === "UpdateChains");
+    // 暂停顺序校验：必须先 UpdateChains 把出口 B 从入口 A 摘除（只剩出口 C），再 PauseService 停掉出口 B；
+    // 且不应触发入口 A 转发服务的 UpdateService（健康连接零闪断）
+    const aCmdsAfterPause = agentA.received.slice(aLenBeforePause);
+    const aChainAfterPause = aCmdsAfterPause.find((m) => m.type === "UpdateChains");
     expect(aChainAfterPause).toBeDefined();
     expect(aChainAfterPause!.data.data.hops[0].nodes).toHaveLength(1);
     expect(aChainAfterPause!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
+    expect(aCmdsAfterPause.some((m) => m.type === "UpdateService")).toBe(false);
     expect(prTimeline.indexOf("A:UpdateChains")).toBeGreaterThanOrEqual(0);
     expect(prTimeline.indexOf("B:PauseService")).toBeGreaterThan(prTimeline.indexOf("A:UpdateChains"));
+
+    // 暂停期间执行隧道诊断：应自动跳过已暂停的出口 B（不向出口 B 测速，也不从出口 B 发外网测速）
+    const diagWhilePaused = await apiPost<{
+      results: Array<{ nodeId: number; targetIp: string; success: boolean }>;
+    }>("/api/v1/tunnel/diagnose", { tunnelId }, adminToken);
+    expect(diagWhilePaused.code).toBe(0);
+    expect(diagWhilePaused.data.results.length).toBeGreaterThanOrEqual(2);
+    expect(diagWhilePaused.data.results.every((r) => r.success)).toBe(true);
+    expect(
+      diagWhilePaused.data.results.every((r) => r.nodeId !== exitNodeId && r.targetIp !== "2.2.2.2"),
+    ).toBe(true);
+
+    // 暂停期间编辑隧道（例如切换协议 tcp -> tls）：Phase 1 更新出口 B 后，Phase 3 必须重新 PauseService，且入口 A 仍仅含出口 C
+    const bLenBeforeEditPaused = agentB.received.length;
+    const aLenBeforeEditPaused = agentA.received.length;
+    const editWhilePaused = await apiPost(
+      "/api/v1/tunnel/update",
+      {
+        id: tunnelId,
+        name: "测试隧道1",
+        type: 2,
+        flow: 2,
+        trafficRatio: 1,
+        inNodeId: [{ nodeId: entryNodeId, chainType: 1 }],
+        chainNodes: [],
+        outNodeId: [
+          { nodeId: exitNodeId, chainType: 3, protocol: "tls", strategy: "round" },
+          { nodeId: nodeC.id, chainType: 3, protocol: "tls", strategy: "round" },
+        ],
+      },
+      adminToken,
+    );
+    expect(editWhilePaused.code).toBe(0);
+    const bCmdsEditPaused = agentB.received.slice(bLenBeforeEditPaused).map((m) => m.type);
+    expect(bCmdsEditPaused).toContain("UpdateService");
+    expect(bCmdsEditPaused.at(-1)).toBe("PauseService");
+    const aChainEditPaused = agentA.received.slice(aLenBeforeEditPaused).find((m) => m.type === "UpdateChains");
+    expect(aChainEditPaused).toBeDefined();
+    expect(aChainEditPaused!.data.data.hops[0].nodes).toHaveLength(1);
+    expect(aChainEditPaused!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
+
+    // 模拟旧版 Agent 重启/升级后复活监听：metadata.paused=true 但 status.state="ready"，/flow/config 对账应立即重新 PauseService
+    const bLastTlsSvc = agentB.received
+      .slice(bLenBeforeEditPaused)
+      .find((m) => m.type === "UpdateService")!.data[0];
+    const bLenBeforeResurrect = agentB.received.length;
+    const resurrectResp = await SELF.fetch(
+      `https://panel.test/flow/config?secret=${secretB}`,
+      {
+        method: "POST",
+        body: encryptForNode(
+          secretB,
+          JSON.stringify({
+            limiters: [],
+            chains: [],
+            services: [
+              {
+                ...bLastTlsSvc,
+                metadata: { ...(bLastTlsSvc.metadata ?? {}), paused: true },
+                status: { state: "ready" },
+              },
+            ],
+          }),
+        ),
+      },
+    );
+    expect(await resurrectResp.text()).toBe("ok");
+    await sleep(100);
+    expect(agentB.received.slice(bLenBeforeResurrect).some((m) => m.type === "PauseService")).toBe(true);
 
     // 恢复节点 B：必须先 ResumeService 拉起出口 B 端口，再 UpdateChains 把出口 B 切回入口 A 轮询
     prTimeline.length = 0;

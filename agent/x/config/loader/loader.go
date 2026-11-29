@@ -20,6 +20,7 @@ import (
 	sd_parser "github.com/qqlikegi/forwardz/agent/x/config/parsing/sd"
 	service_parser "github.com/qqlikegi/forwardz/agent/x/config/parsing/service"
 	"github.com/qqlikegi/forwardz/agent/x/registry"
+	xservice "github.com/qqlikegi/forwardz/agent/x/service"
 )
 
 var (
@@ -217,6 +218,18 @@ func register(cfg *config.Config) error {
 		registry.ServiceRegistry().Unregister(name)
 	}
 	for _, svcCfg := range cfg.Services {
+		if svcCfg == nil {
+			continue
+		}
+		// 保持已暂停服务处于关闭占位状态，避免节点重启/热更新后暂停端口被重新监听
+		if svcCfg.Metadata != nil {
+			if pausedVal, exists := svcCfg.Metadata["paused"]; exists && pausedVal == true {
+				if err := registry.ServiceRegistry().Register(svcCfg.Name, xservice.NewPausedService(svcCfg.Name)); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		svc, err := service_parser.ParseService(svcCfg)
 		if err != nil {
 			return err

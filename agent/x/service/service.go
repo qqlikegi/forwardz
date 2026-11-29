@@ -130,11 +130,13 @@ func LoggerOption(logger logger.Logger) Option {
 }
 
 type defaultService struct {
-	name     string
-	listener listener.Listener
-	handler  handler.Handler
-	status   *Status
-	options  options
+	name        string
+	listener    listener.Listener
+	handler     handler.Handler
+	status      *Status
+	options     options
+	connMu      sync.Mutex
+	activeConns map[net.Conn]struct{}
 }
 
 func NewService(name string, ln listener.Listener, h handler.Handler, opts ...Option) service.Service {
@@ -152,12 +154,36 @@ func NewService(name string, ln listener.Listener, h handler.Handler, opts ...Op
 			events:     make([]Event, 0, MaxEventSize),
 			stats:      options.stats,
 		},
+		activeConns: make(map[net.Conn]struct{}),
 	}
 	s.setState(StateRunning)
 
 	s.execCmds("pre-up", s.options.preUp)
 
 	return s
+}
+
+// pausedService 是已暂停服务的占位实现：重启加载 forwardz.json 时绝不绑定或监听端口，
+// 同时保持注册表项与 StateClosed 状态，确保 ResumeService / UpdateService / ConfigReport 正常工作。
+type pausedService struct {
+	name   string
+	status *Status
+}
+
+func NewPausedService(name string) service.Service {
+	st := &Status{
+		createTime: time.Now(),
+		events:     make([]Event, 0, MaxEventSize),
+	}
+	st.setState(StateClosed)
+	return &pausedService{name: name, status: st}
+}
+
+func (s *pausedService) Addr() net.Addr { return nil }
+func (s *pausedService) Serve() error   { return nil }
+func (s *pausedService) Close() error   { return nil }
+func (s *pausedService) Status() *Status {
+	return s.status
 }
 
 func (s *defaultService) Addr() net.Addr {
@@ -262,9 +288,12 @@ func (s *defaultService) Serve() error {
 		}
 
 		wg.Add(1)
+		rawConn := conn
+		s.trackConn(rawConn)
 
 		go func() {
 			defer wg.Done()
+			defer s.untrackConn(rawConn)
 
 			if v := xmetrics.GetCounter(xmetrics.MetricServiceRequestsCounter,
 				metrics.Labels{"service": s.name, "client": clientIP}); v != nil {
@@ -305,6 +334,40 @@ func (s *defaultService) Serve() error {
 
 func (s *defaultService) Status() *Status {
 	return s.status
+}
+
+func (s *defaultService) trackConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	s.connMu.Lock()
+	if s.activeConns == nil {
+		s.activeConns = make(map[net.Conn]struct{})
+	}
+	s.activeConns[c] = struct{}{}
+	s.connMu.Unlock()
+}
+
+func (s *defaultService) untrackConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	s.connMu.Lock()
+	delete(s.activeConns, c)
+	s.connMu.Unlock()
+}
+
+// CloseConnections 强制断开当前服务上所有活跃连接（不依赖外部 tcpkill，暂停节点时立即生效）。
+func (s *defaultService) CloseConnections() {
+	s.connMu.Lock()
+	conns := make([]net.Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
+	}
+	s.connMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
 func (s *defaultService) Close() error {

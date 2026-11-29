@@ -514,11 +514,16 @@ func changeForwardStatus(c *Ctx, id int64, target int64, method string) any {
 	if ut == nil {
 		ut = getUserTunnel(f.UserID, tunnel.ID)
 	}
+	pausedMap := loadNodePauseMap()
+	now := nowMs()
 	name := serviceName(f.ID, f.UserID, ut)
 	for _, ct := range entryChains(tunnel.ID) {
 		node := getNode(ct.NodeID)
 		if node == nil {
 			return fail("部分节点不存在")
+		}
+		if target == 1 && isNodePaused(pausedMap, node.ID, now) {
+			continue
 		}
 		if r := agentPauseResume(node.ID, name, method); !r.ok() {
 			return fail(r.Msg)

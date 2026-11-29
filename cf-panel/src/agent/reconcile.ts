@@ -91,8 +91,10 @@ export function desiredStates(
     const nextOf = (i: number): ChainTunnelRow[] =>
       i + 1 < hops.length ? hops[i + 1] : outNodes;
 
-    const firstNext = activeNext(nextOf(-1));
-    entryRetriesByTunnel.set(tid, chainRetries(firstNext.length));
+    const firstRawNext = nextOf(-1);
+    const firstNext = activeNext(firstRawNext);
+    // retries 按配置总节点数计算，避免暂停/恢复单个下游节点时引发入口端口不必要的 UpdateService 重启
+    entryRetriesByTunnel.set(tid, chainRetries(firstRawNext.length));
 
     for (const ct of inNodes) {
       const s = states.get(ct.nodeId);
@@ -105,12 +107,13 @@ export function desiredStates(
       for (const ct of hops[i]) {
         const s = states.get(ct.nodeId);
         if (!s || !nodes.has(ct.nodeId)) continue;
-        const next = activeNext(nextOf(i));
+        const rawNext = nextOf(i);
+        const next = activeNext(rawNext);
         if (allExist(next)) {
           const d = chainData(ct.nodeId, next, nodes);
           s.chains.set(String(d.name), d);
         }
-        const svc = chainServiceData(ct.nodeId, ct, nodes, chainRetries(next.length));
+        const svc = chainServiceData(ct.nodeId, ct, nodes, chainRetries(rawNext.length));
         const svcName = String(svc.name);
         s.services.set(svcName, svc);
         s.paused.set(svcName, nodeIsPaused(ct.nodeId));
@@ -198,7 +201,15 @@ export function stateFromReport(rawText: string): NodeState {
     const n = strVal(m.name);
     s.services.set(n, m);
     const md = m.metadata;
-    if (md && typeof md === "object" && (md as Record<string, unknown>).paused === true) {
+    const st = m.status;
+    const runtimeState =
+      st && typeof st === "object"
+        ? strVal((st as Record<string, unknown>).state).toLowerCase()
+        : "";
+    // 若 metadata.paused=true 但运行时 status.state 仍为 ready/running（如旧版 Agent 重启升级后复活监听），
+    // 必须按未暂停处理，让对账立即重新下发 PauseService 关掉端口。
+    const actuallyRunning = runtimeState === "ready" || runtimeState === "running";
+    if (md && typeof md === "object" && (md as Record<string, unknown>).paused === true && !actuallyRunning) {
       s.paused.set(n, true);
     }
   }
@@ -340,6 +351,7 @@ async function syncServices(
   kind: "tls" | "forward" | "all",
   note: DiffNote,
   pauseMode: "all" | "resume-only" | "pause-only" = "all",
+  restarted?: Set<string>,
 ): Promise<void> {
   for (const name of sortedKeys(want.services)) {
     const isTls = name.endsWith("_tls");
@@ -364,8 +376,11 @@ async function syncServices(
         if (!note("更新服务", name, r)) continue;
         pushed = true;
       }
+      if (pushed && restarted) {
+        restarted.add(name);
+      }
     }
-    const running = pushed || !have.paused.get(name);
+    const running = pushed || (restarted?.has(name) ?? false) || !have.paused.get(name);
     const wantPaused = !!want.paused.get(name);
     if (wantPaused && running && pauseMode !== "resume-only") {
       note("暂停服务", name, await messenger.sendMsg(nodeId, { services: [name] }, "PauseService"));
@@ -470,14 +485,18 @@ export async function pushChanges(
     return false;
   };
 
+  const restartedTls = new Map<number, Set<string>>();
+
   // Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls) 启动/恢复（先就绪再切入路由）
   for (const id of onlineIds) {
     const have = before.get(id) ?? newNodeState();
     const want = after.get(id)!;
     const note = nodeNote(id);
+    const restarted = new Set<string>();
+    restartedTls.set(id, restarted);
     await syncLimiters(messenger, id, have, want, note);
     await syncChains(messenger, id, have, want, "add", note);
-    await syncServices(messenger, id, have, want, "tls", note, "resume-only");
+    await syncServices(messenger, id, have, want, "tls", note, "resume-only", restarted);
   }
 
   // Phase 2: 更新已有转发链（切换路由：恢复时切入、暂停时摘除） + 入口转发服务
@@ -489,12 +508,12 @@ export async function pushChanges(
     await syncServices(messenger, id, have, want, "forward", note, "all");
   }
 
-  // Phase 3: 暂停已被摘除的 *_tls 隧道监听服务（先摘流后停端口） + 删除废弃配置
+  // Phase 3: 暂停已被摘除的 *_tls 隧道监听服务（先摘流后停端口，含 Phase 1 更新后需重新暂停的服务） + 删除废弃配置
   for (const id of onlineIds) {
     const have = before.get(id) ?? newNodeState();
     const want = after.get(id)!;
     const note = nodeNote(id);
-    await syncServices(messenger, id, have, want, "tls", note, "pause-only");
+    await syncServices(messenger, id, have, want, "tls", note, "pause-only", restartedTls.get(id));
     await deleteExtras(messenger, id, have, want, note);
   }
 

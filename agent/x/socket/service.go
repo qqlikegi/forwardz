@@ -299,10 +299,13 @@ func pauseServices(req pauseServicesRequest) error {
 			return errors.New(fmt.Sprintf("service %s configuration not found", stp.name))
 		}
 
-		// 暂停服务
+		// 暂停服务并立即断开所有已建立的活动连接（纯 Go 关连接，不依赖外部 tcpkill）
 		stp.service.Close()
+		if cc, ok := stp.service.(interface{ CloseConnections() }); ok {
+			cc.CloseConnections()
+		}
 
-		// 强制断开端口的所有连接
+		// 强制断开端口的所有连接（兜底）
 		if serviceConfig.Addr != "" {
 			_ = kill.ForceClosePortConnections(serviceConfig.Addr)
 		}
