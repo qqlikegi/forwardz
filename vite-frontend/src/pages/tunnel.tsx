@@ -582,17 +582,17 @@ export default function TunnelPage() {
   };
 
 
-  // 获取连接质量（对齐延迟 <=150 绿 / 150-250 黄 / >250 红，丢包 <2% 绿 / 2-10% 黄 / >10% 红）
+  // 获取连接质量（对齐延迟 <80 绿 / 80-150 黄 / >150 红，丢包 <2% 绿 / 2-10% 黄 / >10% 红）
   const getQualityDisplay = (averageTime?: number, packetLoss?: number) => {
     if (averageTime === undefined || packetLoss === undefined) return null;
 
-    if (averageTime > 250 || packetLoss > 10) return { text: '😵 很差', color: 'danger' };
-    if (averageTime > 150 || packetLoss >= 2) {
-      if (averageTime <= 200 && packetLoss <= 5) return { text: '😐 一般', color: 'warning' };
+    if (averageTime > 150 || packetLoss > 10) return { text: '😵 很差', color: 'danger' };
+    if (averageTime >= 80 || packetLoss >= 2) {
+      if (averageTime <= 115 && packetLoss <= 5) return { text: '😐 一般', color: 'warning' };
       return { text: '😟 较差', color: 'warning' };
     }
-    if (averageTime <= 50 && packetLoss === 0) return { text: '🚀 优秀', color: 'success' };
-    if (averageTime <= 100 && packetLoss < 1) return { text: '✨ 很好', color: 'success' };
+    if (averageTime < 30 && packetLoss === 0) return { text: '🚀 优秀', color: 'success' };
+    if (averageTime < 55 && packetLoss < 1) return { text: '✨ 很好', color: 'success' };
     return { text: '👍 良好', color: 'success' };
   };
 

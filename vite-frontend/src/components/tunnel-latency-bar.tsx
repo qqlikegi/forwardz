@@ -27,11 +27,11 @@ interface TunnelLatencyBarProps {
   compact?: boolean;
 }
 
-/** 延迟配色分级：<=150ms 绿，150-250ms 黄，>250ms 红 */
+/** 延迟配色分级：<80ms 绿，80-150ms 黄，>150ms 红 */
 export function latencyColorClass(v: number | null | undefined): string {
   if (v === null || v === undefined || v < 0) return "text-default-500";
-  if (v > 250) return "text-danger";
-  if (v > 150) return "text-warning";
+  if (v > 150) return "text-danger";
+  if (v >= 80) return "text-warning";
   return "text-success";
 }
 
@@ -41,6 +41,13 @@ export function lossColorClass(v: number | null | undefined): string {
   if (v > 10) return "text-danger";
   if (v >= 2) return "text-warning";
   return "text-success";
+}
+
+function latencyStrokeColor(v: number | null | undefined): string {
+  if (v === null || v === undefined || v < 0) return "var(--fz-muted)";
+  if (v > 150) return "var(--fz-red)";
+  if (v >= 80) return "var(--fz-orange)";
+  return "var(--fz-green)";
 }
 
 const fmtMs = (v: number | null) => {
@@ -61,6 +68,8 @@ const fmtClock = (ts: number) => {
   return `${hh}:${mm}`;
 };
 
+const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+
 const medianOf = (arr: number[]): number => {
   const n = arr.length;
   if (n === 0) return 0;
@@ -69,7 +78,7 @@ const medianOf = (arr: number[]): number => {
   return n % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 };
 
-/** 局部 5 点 Hampel 软限幅 + 零相位三抽头平滑（不引入相位延迟，不抹平持续趋势） */
+/** 局部 5 点 Hampel 软限幅 + 轻度零相位三抽头平滑（保留真实高延迟波段，仅抑制孤立单点毛刺） */
 function smoothSegmentValues(values: number[]): number[] {
   const n = values.length;
   if (n <= 2) return [...values];
@@ -92,11 +101,11 @@ function smoothSegmentValues(values: number[]): number[] {
     });
   }
 
-  // 零相位三抽头平滑 [0.22, 0.56, 0.22]
+  // 轻度零相位三抽头平滑 [0.18, 0.64, 0.18]，避免过度压低真实高延迟峰值
   return step1.map((v, i) => {
-    if (i === 0) return 0.78 * v + 0.22 * step1[1];
-    if (i === n - 1) return 0.22 * step1[n - 2] + 0.78 * v;
-    return 0.22 * step1[i - 1] + 0.56 * v + 0.22 * step1[i + 1];
+    if (i === 0) return 0.82 * v + 0.18 * step1[1];
+    if (i === n - 1) return 0.18 * step1[n - 2] + 0.82 * v;
+    return 0.18 * step1[i - 1] + 0.64 * v + 0.18 * step1[i + 1];
   });
 }
 
@@ -155,6 +164,93 @@ function buildMonotoneSplinePath(pts: Array<{ x: number; y: number }>): string {
   return d;
 }
 
+/** 根据 Y 轴映射区间生成严格对齐 80ms / 150ms 阈值的垂直分段渐变（userSpaceOnUse，平直线段亦完美渲染） */
+function buildLatencyGradients(yMin: number, yMax: number, padTop: number, usableH: number, H: number) {
+  const rawY = (ms: number) => {
+    if (yMax <= yMin) return padTop + usableH * 0.5;
+    return padTop + usableH * (1 - (ms - yMin) / (yMax - yMin));
+  };
+  const t150 = clamp01(rawY(150) / H);
+  const t80 = clamp01(rawY(80) / H);
+  const pct = (t: number) => `${(clamp01(t) * 100).toFixed(2)}%`;
+
+  const strokeStops: Array<{ offset: string; color: string }> = [];
+  const areaStops: Array<{ offset: string; color: string; opacity: number }> = [];
+
+  if (t80 <= 0.001) {
+    // 整条曲线均 < 80ms：纯绿
+    strokeStops.push({ offset: "0%", color: "var(--fz-green)" }, { offset: "100%", color: "var(--fz-green)" });
+    areaStops.push(
+      { offset: "0%", color: "var(--fz-green)", opacity: 0.25 },
+      { offset: "65%", color: "var(--fz-green)", opacity: 0.07 },
+      { offset: "100%", color: "var(--fz-green)", opacity: 0 },
+    );
+  } else if (t150 >= 0.999) {
+    // 整条曲线均 > 150ms：纯红
+    strokeStops.push({ offset: "0%", color: "var(--fz-red)" }, { offset: "100%", color: "var(--fz-red)" });
+    areaStops.push(
+      { offset: "0%", color: "var(--fz-red)", opacity: 0.28 },
+      { offset: "65%", color: "var(--fz-red)", opacity: 0.08 },
+      { offset: "100%", color: "var(--fz-red)", opacity: 0 },
+    );
+  } else if (t150 <= 0.001 && t80 >= 0.999) {
+    // 整条曲线均在 80-150ms：纯黄
+    strokeStops.push({ offset: "0%", color: "var(--fz-orange)" }, { offset: "100%", color: "var(--fz-orange)" });
+    areaStops.push(
+      { offset: "0%", color: "var(--fz-orange)", opacity: 0.25 },
+      { offset: "65%", color: "var(--fz-orange)", opacity: 0.07 },
+      { offset: "100%", color: "var(--fz-orange)", opacity: 0 },
+    );
+  } else {
+    // 跨阈值按实际高度分段：>150 红、80-150 黄、<80 绿
+    const hasRed = t150 > 0.001;
+    const hasGreen = t80 < 0.999;
+    const baseBlend = 0.018;
+    const halfGap = hasRed && hasGreen ? Math.min(baseBlend, (t80 - t150) * 0.45) : baseBlend;
+
+    if (hasRed) {
+      strokeStops.push(
+        { offset: "0%", color: "var(--fz-red)" },
+        { offset: pct(Math.max(0, t150 - halfGap)), color: "var(--fz-red)" },
+        { offset: pct(Math.min(t80, t150 + halfGap)), color: "var(--fz-orange)" },
+      );
+    } else {
+      strokeStops.push({ offset: "0%", color: "var(--fz-orange)" });
+    }
+    if (hasGreen) {
+      strokeStops.push(
+        { offset: pct(Math.max(t150, t80 - halfGap)), color: "var(--fz-orange)" },
+        { offset: pct(Math.min(1, t80 + halfGap)), color: "var(--fz-green)" },
+        { offset: "100%", color: "var(--fz-green)" },
+      );
+    } else {
+      strokeStops.push({ offset: "100%", color: "var(--fz-orange)" });
+    }
+
+    const areaOp = (t: number, base: number) => Number(Math.max(0.02, base * (1 - t * 0.82)).toFixed(3));
+    if (hasRed) {
+      areaStops.push(
+        { offset: "0%", color: "var(--fz-red)", opacity: 0.30 },
+        { offset: pct(t150), color: "var(--fz-red)", opacity: areaOp(t150, 0.28) },
+        { offset: pct(Math.min(t80, t150 + halfGap)), color: "var(--fz-orange)", opacity: areaOp(t150, 0.23) },
+      );
+    } else {
+      areaStops.push({ offset: "0%", color: "var(--fz-orange)", opacity: 0.28 });
+    }
+    if (hasGreen) {
+      areaStops.push(
+        { offset: pct(t80), color: "var(--fz-orange)", opacity: areaOp(t80, 0.20) },
+        { offset: pct(Math.min(1, t80 + halfGap)), color: "var(--fz-green)", opacity: areaOp(t80, 0.16) },
+        { offset: "100%", color: "var(--fz-green)", opacity: 0 },
+      );
+    } else {
+      areaStops.push({ offset: "100%", color: "var(--fz-orange)", opacity: 0 });
+    }
+  }
+
+  return { strokeStops, areaStops };
+}
+
 interface DisplayBin {
   t: number;
   rawMs: number;
@@ -165,7 +261,7 @@ interface DisplayBin {
 
 const MAX_VISUAL_BINS = 64;
 
-/** 隧道 / 转发卡片底部 24h 健康与延迟展示栏：最快 / 平均 / 最慢 / 丢包率 + 平滑交互波形 */
+/** 隧道 / 转发卡片底部 24h 健康与延迟展示栏：最快 / 平均 / 最慢 / 丢包率 + 分色平滑交互波形 */
 export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
   summary,
   probing = false,
@@ -180,7 +276,7 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
   const hasData = points.length > 0;
   const latestPt = hasData ? points[points.length - 1] : null;
 
-  // 健康等级决定波形与状态灯颜色（严格对齐：延迟 <=150 绿 / 150-250 黄 / >250 红；丢包 <2% 绿 / 2-10% 黄 / >10% 红）
+  // 状态灯反映整体健康等级（严格对齐：延迟 <80 绿 / 80-150 黄 / >150 红；丢包 <2% 绿 / 2-10% 黄 / >10% 红）
   const health = useMemo(() => {
     if (!hasData || !summary) {
       return { color: "var(--fz-muted)", dotClass: "bg-default-400", label: "待采集" };
@@ -191,22 +287,23 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
       points.length >= 2
         ? !points[points.length - 1].ok && !points[points.length - 2].ok
         : Boolean(latestPt && !latestPt.ok);
-    if (avg === null || recentOutage || loss > 10 || avg > 250) {
+    if (avg === null || recentOutage || loss > 10 || avg > 150) {
       return { color: "var(--fz-red)", dotClass: "bg-danger-500", label: "波动/异常" };
     }
-    if (loss >= 2 || avg > 150) {
+    if (loss >= 2 || avg >= 80) {
       return { color: "var(--fz-orange)", dotClass: "bg-warning-500", label: "偏高" };
     }
     return { color: "var(--fz-green)", dotClass: "bg-success-500", label: "健康" };
   }, [hasData, summary, latestPt, points]);
 
-  // 降采样 + Hampel 滤波 + 零相位平滑 + 单调三次样条几何计算（viewBox: 240 x 42）
+  // 降采样 + Hampel 滤波 + 零相位平滑 + 单调三次样条 + 按延迟阈值垂直分色渐变（viewBox: 240 x 42）
   const chart = useMemo(() => {
     const W = 240;
     const H = 42;
-    const padTop = 6;
+    const padTop = 5;
     const padBottom = 5;
     const usableH = H - padTop - padBottom;
+    const defaultGrads = buildLatencyGradients(0, 100, padTop, usableH, H);
 
     if (points.length === 0) {
       return {
@@ -215,9 +312,11 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
         bins: [] as DisplayBin[],
         segments: [] as string[],
         areaPaths: [] as string[],
-        coords: [] as Array<{ x: number; y: number; ok: boolean; hasPlot: boolean }>,
+        coords: [] as Array<{ x: number; y: number; ok: boolean; hasPlot: boolean; plotMs: number | null }>,
         avgY: null as number | null,
-        lastValidCoord: null as { x: number; y: number } | null,
+        lastValidCoord: null as { x: number; y: number; color: string } | null,
+        strokeStops: defaultGrads.strokeStops,
+        areaStops: defaultGrads.areaStops,
       };
     }
 
@@ -272,7 +371,7 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
       }
     }
 
-    // 3. 按连续有效段执行 Hampel 限幅与零相位平滑
+    // 3. 按连续有效段执行 Hampel 限幅与轻度零相位平滑
     const smoothedPlot: Array<number | null> = new Array(bins.length).fill(null);
     let segStart = -1;
     const flushSmooth = (segEnd: number) => {
@@ -310,21 +409,33 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
           y: H - 2,
           ok: false,
           hasPlot: false,
+          plotMs: null,
         })),
         avgY: null as number | null,
-        lastValidCoord: null as { x: number; y: number } | null,
+        lastValidCoord: null as { x: number; y: number; color: string } | null,
+        strokeStops: defaultGrads.strokeStops,
+        areaStops: defaultGrads.areaStops,
       };
     }
 
-    // 4. 居中鲁棒 Y 轴范围（超稳定线路温和居中展示，不放大微小 0.5ms 噪声）
+    // 4. 自适应 Y 轴范围：超稳线路居中不放大噪声；高低落差大时顶部仅留适度呼吸空间
     const lo = Math.min(...validVals);
     const hi = Math.max(...validVals);
     const med = medianOf(validVals);
     const minSpan = Math.max(8, med * 0.22);
-    const span = Math.max(hi - lo, minSpan);
-    const mid = (lo + hi) / 2;
-    const yMin = Math.max(0, mid - span * 0.68);
-    const yMax = yMin + span * 1.36;
+    let yMin: number;
+    let yMax: number;
+    if (hi - lo < minSpan) {
+      const mid = (lo + hi) / 2;
+      yMin = Math.max(0, mid - minSpan * 0.65);
+      yMax = yMin + minSpan * 1.3;
+    } else {
+      const pad = (hi - lo) * 0.14;
+      yMin = Math.max(0, lo - pad * 0.7);
+      yMax = hi + pad;
+    }
+
+    const { strokeStops, areaStops } = buildLatencyGradients(yMin, yMax, padTop, usableH, H);
 
     const mapY = (ms: number) => {
       if (yMax <= yMin) return padTop + usableH * 0.5;
@@ -341,6 +452,7 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
         y: hasPlot ? mapY(pv as number) : H - 2,
         ok: b.rawOk,
         hasPlot,
+        plotMs: pv,
       };
     });
 
@@ -362,17 +474,21 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
     }
     flushPath();
 
-    let lastValidCoord: { x: number; y: number } | null = null;
+    let lastValidCoord: { x: number; y: number; color: string } | null = null;
     for (let i = coords.length - 1; i >= 0; i--) {
       if (coords[i].hasPlot) {
-        lastValidCoord = { x: coords[i].x, y: coords[i].y };
+        lastValidCoord = {
+          x: coords[i].x,
+          y: coords[i].y,
+          color: latencyStrokeColor(bins[i].rawOk ? bins[i].rawMs : coords[i].plotMs),
+        };
         break;
       }
     }
 
     const avgY =
       summary?.avgLatency !== null && summary?.avgLatency !== undefined ? mapY(summary.avgLatency) : null;
-    return { W, H, bins, segments, areaPaths, coords, avgY, lastValidCoord };
+    return { W, H, bins, segments, areaPaths, coords, avgY, lastValidCoord, strokeStops, areaStops };
   }, [points, summary?.avgLatency, summary?.packetLoss]);
 
   const activeBin = hoverIdx !== null && chart.bins[hoverIdx] ? chart.bins[hoverIdx] : null;
@@ -397,15 +513,26 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
           <span className={`inline-block w-1.5 h-1.5 rounded-full flex-shrink-0 ${health.dotClass}`} />
           <span className="text-[11px] font-medium text-default-600 whitespace-nowrap">{title}</span>
           <span className="text-[11px] text-default-500 tabular-nums truncate">
-            {activeBin
-              ? `${fmtClock(activeBin.t)} · ${activeBin.rawOk ? fmtMs(activeBin.rawMs) : "超时"} · 丢包 ${fmtLoss(activeBin.rawLoss)}`
-              : hasData
-                ? latestPt?.ok
-                  ? `最新 ${fmtMs(latestPt.ms)}`
-                  : "最近探测超时"
-                : compact
-                  ? "自动采集"
-                  : "自动定时采集"}
+            {activeBin ? (
+              <>
+                {fmtClock(activeBin.t)} ·{" "}
+                <span className={activeBin.rawOk ? latencyColorClass(activeBin.rawMs) : "text-danger"}>
+                  {activeBin.rawOk ? fmtMs(activeBin.rawMs) : "超时"}
+                </span>{" "}
+                · 丢包{" "}
+                <span className={lossColorClass(activeBin.rawLoss)}>{fmtLoss(activeBin.rawLoss)}</span>
+              </>
+            ) : hasData ? (
+              latestPt?.ok ? (
+                `最新 ${fmtMs(latestPt.ms)}`
+              ) : (
+                "最近探测超时"
+              )
+            ) : compact ? (
+              "自动采集"
+            ) : (
+              "自动定时采集"
+            )}
           </span>
         </div>
 
@@ -462,7 +589,7 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
         </div>
       </div>
 
-      {/* 24 小时平滑延迟波形图 */}
+      {/* 24 小时按延迟阈值分色平滑波形图 */}
       <div
         className={`relative ${compact ? "h-9" : "h-10"} w-full select-none touch-pan-y`}
         onPointerDown={(e) => e.stopPropagation()}
@@ -484,10 +611,29 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
             className="w-full h-full overflow-visible"
           >
             <defs>
-              <linearGradient id={`fzLatGrad-${gradId}`} x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor={health.color} stopOpacity={0.24} />
-                <stop offset="65%" stopColor={health.color} stopOpacity={0.07} />
-                <stop offset="100%" stopColor={health.color} stopOpacity={0.0} />
+              <linearGradient
+                id={`fzStrokeGrad-${gradId}`}
+                gradientUnits="userSpaceOnUse"
+                x1={0}
+                y1={0}
+                x2={0}
+                y2={chart.H}
+              >
+                {chart.strokeStops.map((s, i) => (
+                  <stop key={i} offset={s.offset} stopColor={s.color} />
+                ))}
+              </linearGradient>
+              <linearGradient
+                id={`fzAreaGrad-${gradId}`}
+                gradientUnits="userSpaceOnUse"
+                x1={0}
+                y1={0}
+                x2={0}
+                y2={chart.H}
+              >
+                {chart.areaStops.map((s, i) => (
+                  <stop key={i} offset={s.offset} stopColor={s.color} stopOpacity={s.opacity} />
+                ))}
               </linearGradient>
             </defs>
 
@@ -506,18 +652,18 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
               />
             )}
 
-            {/* 柔和面积渐变 */}
+            {/* 阈值分色面积渐变 */}
             {chart.areaPaths.map((d, i) => (
-              <path key={`a-${i}`} d={d} fill={`url(#fzLatGrad-${gradId})`} />
+              <path key={`a-${i}`} d={d} fill={`url(#fzAreaGrad-${gradId})`} />
             ))}
 
-            {/* 平滑单调三次样条波形 */}
+            {/* 阈值分色平滑单调三次样条波形 */}
             {chart.segments.map((d, i) => (
               <path
                 key={`l-${i}`}
                 d={d}
                 fill="none"
-                stroke={health.color}
+                stroke={`url(#fzStrokeGrad-${gradId})`}
                 strokeWidth={1.75}
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -532,7 +678,7 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
                 y1={chart.coords[0].y}
                 x2={chart.W}
                 y2={chart.coords[0].y}
-                stroke={health.color}
+                stroke={latencyStrokeColor(chart.bins[0].rawMs)}
                 strokeOpacity={0.35}
                 strokeWidth={1.2}
                 strokeDasharray="2 3"
@@ -573,14 +719,14 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
           </svg>
         )}
 
-        {/* 单有效点 / 最新端点 / 悬停点采用百分比定位的纯圆节点，避免 SVG 非等比拉伸变椭圆 */}
+        {/* 单有效点 / 最新端点 / 悬停点采用百分比定位纯圆节点，颜色同步该点实际延迟等级 */}
         {hasData && hoverIdx === null && chart.bins.length === 1 && chart.coords[0]?.hasPlot && (
           <span
             className="pointer-events-none absolute w-2 h-2 rounded-full -translate-x-1/2 -translate-y-1/2 ring-2 ring-[var(--fz-surface)]"
             style={{
               left: `${(chart.coords[0].x / chart.W) * 100}%`,
               top: `${(chart.coords[0].y / chart.H) * 100}%`,
-              backgroundColor: health.color,
+              backgroundColor: latencyStrokeColor(chart.bins[0].rawMs),
             }}
           />
         )}
@@ -590,17 +736,17 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
             style={{
               left: `${(chart.lastValidCoord.x / chart.W) * 100}%`,
               top: `${(chart.lastValidCoord.y / chart.H) * 100}%`,
-              backgroundColor: health.color,
+              backgroundColor: chart.lastValidCoord.color,
             }}
           />
         )}
-        {hasData && hoverIdx !== null && chart.coords[hoverIdx] && (
+        {hasData && hoverIdx !== null && chart.coords[hoverIdx] && activeBin && (
           <span
             className="pointer-events-none absolute w-2 h-2 rounded-full -translate-x-1/2 -translate-y-1/2 ring-2 ring-[var(--fz-surface)]"
             style={{
               left: `${(chart.coords[hoverIdx].x / chart.W) * 100}%`,
               top: `${(chart.coords[hoverIdx].y / chart.H) * 100}%`,
-              backgroundColor: chart.coords[hoverIdx].ok ? health.color : "var(--fz-red)",
+              backgroundColor: activeBin.rawOk ? latencyStrokeColor(activeBin.rawMs) : "var(--fz-red)",
             }}
           />
         )}
