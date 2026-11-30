@@ -137,8 +137,38 @@ func TestTunnelLatencySummary(t *testing.T) {
 	if *s.MinLatency != 24.4 || *s.AvgLatency != 45.0 || *s.MaxLatency != 65.6 {
 		t.Fatalf("延迟统计异常: min=%v avg=%v max=%v", *s.MinLatency, *s.AvgLatency, *s.MaxLatency)
 	}
-	if *s.PacketLoss != 36.7 {
-		t.Fatalf("丢包率统计异常: got %v want 36.7", *s.PacketLoss)
+	// 24h 内累计等效丢包 1.1 次（<= 10 且原始丢包 36.7% < 50%），按容错规则视为正常 0%
+	if *s.PacketLoss != 0 {
+		t.Fatalf("丢包容错异常: got %v want 0", *s.PacketLoss)
+	}
+
+	// 验证 Hampel/IQR 统计滤波：剔除偶发毛刺、保留持续高峰波动
+	normalWithSpike := make([]weightedLatencySample, 0, 21)
+	for i := 0; i < 20; i++ {
+		ms := 38.0 + float64(i%5)
+		normalWithSpike = append(normalWithSpike, weightedLatencySample{ms: ms, weight: 5, sum: ms * 5})
+	}
+	normalWithSpike = append(normalWithSpike, weightedLatencySample{ms: 332, weight: 5, sum: 332 * 5})
+	fMin, fAvg, fMax := filterLatencyStats(normalWithSpike, 38, 1500, 54)
+	if fMin < 38 || fMax > 45 || fAvg < 39 || fAvg > 41 {
+		t.Fatalf("延迟滤波未剔除毛刺: min=%v avg=%v max=%v", fMin, fAvg, fMax)
+	}
+
+	// 验证 24h 10 次丢包容错边界
+	if p := computeToleratedPacketLoss(100, 90, 1000, 24); p == nil || *p != 0 {
+		t.Fatalf("10 次丢包容错失败: got %v want 0", p)
+	}
+	if p := computeToleratedPacketLoss(100, 89, 1100, 24); p == nil || *p != 11 {
+		t.Fatalf("11 次丢包统计失败: got %v want 11", p)
+	}
+	if p := computeToleratedPacketLoss(1440, 1428, 1200, 24); p == nil || *p != 0.8 {
+		t.Fatalf("12/1440 丢包统计失败: got %v want 0.8", p)
+	}
+	if p := computeToleratedPacketLoss(5, 0, 500, 24); p == nil || *p != 100 {
+		t.Fatalf("全断连丢包统计失败: got %v want 100", p)
+	}
+	if p := computeToleratedPacketLoss(10, 4, 600, 24); p == nil || *p != 60 {
+		t.Fatalf("高丢包不应隐藏: got %v want 60", p)
 	}
 
 	// 验证普通用户只能看到自己被分配隧道的 24h 延迟历史
