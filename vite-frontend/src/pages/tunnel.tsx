@@ -23,7 +23,12 @@ import {
   getTunnelLatencyHistory,
   probeTunnelLatencyNow
 } from "@/api";
-import { TunnelLatencyBar, TunnelLatencySummary } from "@/components/tunnel-latency-bar";
+import {
+  TunnelLatencyBar,
+  TunnelLatencySummary,
+  latencyColorClass,
+  lossColorClass,
+} from "@/components/tunnel-latency-bar";
 import { JwtUtil } from "@/utils/jwt";
 
 interface ChainTunnel {
@@ -577,16 +582,18 @@ export default function TunnelPage() {
   };
 
 
-  // 获取连接质量
+  // 获取连接质量（对齐延迟 <=150 绿 / 150-250 黄 / >250 红，丢包 <2% 绿 / 2-10% 黄 / >10% 红）
   const getQualityDisplay = (averageTime?: number, packetLoss?: number) => {
     if (averageTime === undefined || packetLoss === undefined) return null;
-    
-    if (averageTime < 30 && packetLoss === 0) return { text: '🚀 优秀', color: 'success' };
-    if (averageTime < 50 && packetLoss === 0) return { text: '✨ 很好', color: 'success' };
-    if (averageTime < 100 && packetLoss < 1) return { text: '👍 良好', color: 'primary' };
-    if (averageTime < 150 && packetLoss < 2) return { text: '😐 一般', color: 'warning' };
-    if (averageTime < 200 && packetLoss < 5) return { text: '😟 较差', color: 'warning' };
-    return { text: '😵 很差', color: 'danger' };
+
+    if (averageTime > 250 || packetLoss > 10) return { text: '😵 很差', color: 'danger' };
+    if (averageTime > 150 || packetLoss >= 2) {
+      if (averageTime <= 200 && packetLoss <= 5) return { text: '😐 一般', color: 'warning' };
+      return { text: '😟 较差', color: 'warning' };
+    }
+    if (averageTime <= 50 && packetLoss === 0) return { text: '🚀 优秀', color: 'success' };
+    if (averageTime <= 100 && packetLoss < 1) return { text: '✨ 很好', color: 'success' };
+    return { text: '👍 良好', color: 'success' };
   };
 
   if (loading) {
@@ -1711,7 +1718,7 @@ export default function TunnelPage() {
                                   </td>
                                   <td className="px-3 py-2.5 text-center align-middle">
                                     {result.success ? (
-                                      <span className="font-semibold text-primary">
+                                      <span className={`font-semibold ${latencyColorClass(result.averageTime)}`}>
                                         {result.averageTime?.toFixed(0)}
                                       </span>
                                     ) : (
@@ -1720,9 +1727,7 @@ export default function TunnelPage() {
                                   </td>
                                   <td className="px-3 py-2.5 text-center align-middle">
                                     {result.success ? (
-                                      <span className={`font-semibold ${
-                                        (result.packetLoss || 0) > 0 ? 'text-warning' : 'text-success'
-                                      }`}>
+                                      <span className={`font-semibold ${lossColorClass(result.packetLoss)}`}>
                                         {result.packetLoss?.toFixed(1)}%
                                       </span>
                                     ) : (
@@ -1863,15 +1868,13 @@ export default function TunnelPage() {
                               {result.success ? (
                                 <div className="grid grid-cols-3 gap-2 mt-2 pt-2 border-t border-divider">
                                   <div className="flex flex-col items-center justify-center text-center">
-                                    <div className="text-lg font-bold leading-none text-primary">
+                                    <div className={`text-lg font-bold leading-none ${latencyColorClass(result.averageTime)}`}>
                                       {result.averageTime?.toFixed(0)}
                                     </div>
                                     <div className="text-xs leading-none text-default-500 mt-1">延迟(ms)</div>
                                   </div>
                                   <div className="flex flex-col items-center justify-center text-center">
-                                    <div className={`text-lg font-bold leading-none ${
-                                      (result.packetLoss || 0) > 0 ? 'text-warning' : 'text-success'
-                                    }`}>
+                                    <div className={`text-lg font-bold leading-none ${lossColorClass(result.packetLoss)}`}>
                                       {result.packetLoss?.toFixed(1)}%
                                     </div>
                                     <div className="text-xs leading-none text-default-500 mt-1">丢包率</div>

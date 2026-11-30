@@ -10,6 +10,7 @@ import {
 } from "../src/crypto";
 import { processServerAddress, speedToMBps } from "../src/utils/validation";
 import { parseReleaseAtom } from "../src/routes/node";
+import { computeToleratedPacketLoss, filterLatencyStats } from "../src/routes/latency";
 
 async function apiPost<T = any>(
   path: string,
@@ -1057,5 +1058,51 @@ describe("ForwardZ CF Panel End-to-End", () => {
     );
     expect(fin.code).toBe(0);
     expect(fin.data.counts.node).toBe(1);
+  });
+
+  it("延迟滤波算法与 24h 10 次丢包容错边界", () => {
+    // 1. 样本数 < 5 时保留原始精确值
+    const small = filterLatencyStats(
+      [
+        { ms: 40, weight: 1, sum: 40 },
+        { ms: 120, weight: 1, sum: 120 },
+      ],
+      40,
+      120,
+      80,
+    );
+    expect(small).toEqual({ min: 40, avg: 80, max: 120 });
+
+    // 2. 20 个正常 40ms 桶混入 1 个 1500ms 极端毛刺：应剔除毛刺，最慢与平均保持平滑准确
+    const normalWithSpike = [
+      ...Array.from({ length: 20 }, (_, i) => {
+        const ms = 38 + (i % 5);
+        return { ms, weight: 5, sum: ms * 5 };
+      }),
+      { ms: 332, weight: 5, sum: 332 * 5 }, // 单包 1500ms 拉高后的桶均值
+    ];
+    const filtered = filterLatencyStats(normalWithSpike, 38, 1500, 54);
+    expect(filtered.min).toBeGreaterThanOrEqual(38);
+    expect(filtered.max).toBeLessThanOrEqual(45);
+    expect(filtered.avg).toBeCloseTo(40, 0);
+
+    // 3. 持续晚高峰波动（8h 140ms + 16h 60ms）属于真实趋势，不应被误剔除
+    const eveningCongestion = [
+      ...Array.from({ length: 16 }, () => ({ ms: 60, weight: 5, sum: 300 })),
+      ...Array.from({ length: 8 }, () => ({ ms: 140, weight: 5, sum: 700 })),
+    ];
+    const kept = filterLatencyStats(eveningCongestion, 60, 140, 86.7);
+    expect(kept.min).toBe(60);
+    expect(kept.max).toBe(140);
+    expect(kept.avg).toBeCloseTo(86.7, 1);
+
+    // 4. 24h 丢包容错：<= 10 次丢包且主体连通视为 0%；> 10 次如实显示；全断/高丢包不隐藏
+    expect(computeToleratedPacketLoss(100, 90, 1000, 24)).toBe(0); // 10 次丢包 → 正常 0%
+    expect(computeToleratedPacketLoss(1440, 1430, 1000, 24)).toBe(0); // 10/1440 → 正常 0%
+    expect(computeToleratedPacketLoss(100, 89, 1100, 24)).toBe(11); // 11 次丢包 → 11%
+    expect(computeToleratedPacketLoss(1440, 1428, 1200, 24)).toBe(0.8); // 12/1440 → 0.8%
+    expect(computeToleratedPacketLoss(5, 0, 500, 24)).toBe(100); // 全超时断连 → 100%
+    expect(computeToleratedPacketLoss(10, 4, 600, 24)).toBe(60); // 丢包率 >= 50% 不隐藏 → 60%
+    expect(computeToleratedPacketLoss(0, 0, 0, 24)).toBeNull();
   });
 });

@@ -16,6 +16,8 @@ export const MAX_LATENCY_PROBE_INTERVAL_SEC = 3600;
 export const LATENCY_PROBE_INTERVAL_SEC_KEY = "latency_probe_interval_sec";
 export const LATENCY_PROBE_INTERVAL_LEGACY_KEY = "latency_probe_interval_min";
 export const LATENCY_PROBE_LAST_KEY = "latency_probe_last_ms";
+/** 24 小时窗口内累计等效丢包不超过此阈值且链路主体正常时，视为正常（0% 丢包） */
+export const MAX_TOLERATED_DROPS_24H = 10;
 
 export interface LatencyPoint {
   t: number;
@@ -251,8 +253,99 @@ export function purgeLatencyKey(db: PanelDB, key: string): void {
   }
 }
 
+function quantileSorted(sorted: number[], p: number): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  if (n === 1) return sorted[0];
+  const pos = p * (n - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(n - 1, Math.ceil(pos));
+  if (lo === hi) return sorted[lo];
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+
+interface WeightedSample {
+  ms: number;
+  weight: number;
+  sum: number;
+}
+
 /**
- * 从 5 分钟分桶表中构造精确的 24h 统计（最快 / 平均 / 最慢 / 丢包率）和波形点列表。
+ * 鲁棒延迟统计滤波（Hampel MAD + Tukey IQR 联合围栏）：
+ * - 样本段数 < 5 时保留原始精确值（兼顾新建隧道与少量样本场景）；
+ * - 样本段数 >= 5 时剔除偶发极端毛刺（如单次 1000ms+ 抖动），避免拉爆最慢/平均统计，同时完整保留持续性晚高峰波动。
+ */
+export function filterLatencyStats(
+  samples: WeightedSample[],
+  rawMin: number,
+  rawMax: number,
+  rawAvg: number,
+): { min: number; avg: number; max: number } {
+  if (samples.length < 5) {
+    return {
+      min: round1(rawMin),
+      avg: round1(rawAvg),
+      max: round1(rawMax),
+    };
+  }
+
+  const sorted = samples.map((s) => s.ms).sort((a, b) => a - b);
+  const q1 = quantileSorted(sorted, 0.25);
+  const median = quantileSorted(sorted, 0.5);
+  const q3 = quantileSorted(sorted, 0.75);
+  const iqr = q3 - q1;
+
+  const absDevs = sorted.map((v) => Math.abs(v - median)).sort((a, b) => a - b);
+  const mad = quantileSorted(absDevs, 0.5);
+  const sigma = 1.4826 * mad;
+
+  const upperFence = Math.max(median + 3.5 * sigma, q3 + 2.0 * iqr, median * 1.45 + 15);
+  const lowerFence = Math.max(0, Math.min(median - 3.5 * sigma, q1 - 2.0 * iqr, median * 0.55 - 5));
+
+  const inliers = samples.filter((s) => s.ms >= lowerFence && s.ms <= upperFence);
+  const effective = inliers.length > 0 ? inliers : samples;
+
+  let minV = effective[0].ms;
+  let maxV = effective[0].ms;
+  let sumW = 0;
+  let sumV = 0;
+  for (const s of effective) {
+    if (s.ms < minV) minV = s.ms;
+    if (s.ms > maxV) maxV = s.ms;
+    sumW += s.weight;
+    sumV += s.sum;
+  }
+  const avgV = sumW > 0 ? sumV / sumW : rawAvg;
+  return {
+    min: round1(minV),
+    avg: round1(avgV),
+    max: round1(maxV),
+  };
+}
+
+/**
+ * 统计窗口内丢包容错：
+ * - 24h 窗口内累计等效丢包（sumLoss / 100）不超过 10 次，且存在有效连通样本且原始丢包率 < 50% 时，计为正常（0%）；
+ * - 彻底断连（totalOk === 0）或高丢包（rawLoss >= 50%）不做隐藏，如实告警。
+ */
+export function computeToleratedPacketLoss(
+  totalN: number,
+  totalOk: number,
+  sumLoss: number,
+  hours = 24,
+): number | null {
+  if (totalN <= 0) return null;
+  const rawLoss = clampLoss(sumLoss / totalN);
+  const maxDrops = hours >= 24 ? MAX_TOLERATED_DROPS_24H : Math.max(1, Math.round((MAX_TOLERATED_DROPS_24H * hours) / 24));
+  const equivalentDrops = sumLoss / 100;
+  if (totalOk > 0 && equivalentDrops <= maxDrops + 1e-4 && rawLoss < 50) {
+    return 0;
+  }
+  return round1(rawLoss);
+}
+
+/**
+ * 从 5 分钟分桶表中构造带滤波与容错的 24h 统计（最快 / 平均 / 最慢 / 丢包率）和波形点列表。
  * - 若条目历史不足 4 个 5 分钟桶（刚开启高频探测），自动展开原始 10s/20s/30s 子采样点，让波形立刻动起来；
  * - 若历史 ≥ 4 个桶，输出平滑的 5 分钟聚合点（24h 最多 288 点，与 SVG 像素 1:1 匹配）。
  */
@@ -286,6 +379,7 @@ export function buildBucketLatencyHistory(
     latestOk: boolean;
     latestMs: number;
     bucketPts: LatencyPoint[];
+    bucketWeightedOk: WeightedSample[];
     rawPts: LatencyPoint[];
   }
 
@@ -317,6 +411,7 @@ export function buildBucketLatencyHistory(
           latestOk: false,
           latestMs: -1,
           bucketPts: [],
+          bucketWeightedOk: [],
           rawPts: [],
         };
         accMap.set(id, acc);
@@ -337,9 +432,13 @@ export function buildBucketLatencyHistory(
       }
 
       const bOk = e.ok > 0;
+      const bAvgMs = bOk ? e.sum / e.ok : -1;
+      if (bOk) {
+        acc.bucketWeightedOk.push({ ms: bAvgMs, weight: e.ok, sum: e.sum });
+      }
       acc.bucketPts.push({
         t: e.lt || bMs,
-        ms: bOk ? round1(e.sum / e.ok) : -1,
+        ms: bOk ? round1(bAvgMs) : -1,
         loss: round1(clampLoss(e.ls / e.n)),
         ok: bOk,
       });
@@ -364,13 +463,27 @@ export function buildBucketLatencyHistory(
   for (const [id, acc] of accMap.entries()) {
     const useRaw = acc.bucketPts.length < 4 && acc.rawPts.length > acc.bucketPts.length;
     const points = useRaw ? acc.rawPts.slice(-60) : acc.bucketPts;
+
+    let minLatency: number | null = null;
+    let avgLatency: number | null = null;
+    let maxLatency: number | null = null;
+    if (acc.totalOk > 0 && acc.minMs >= 0 && acc.maxMs >= 0) {
+      const series: WeightedSample[] = useRaw
+        ? acc.rawPts.filter((p) => p.ok && p.ms >= 0).map((p) => ({ ms: p.ms, weight: 1, sum: p.ms }))
+        : acc.bucketWeightedOk;
+      const filtered = filterLatencyStats(series, acc.minMs, acc.maxMs, acc.sumMs / acc.totalOk);
+      minLatency = filtered.min;
+      avgLatency = filtered.avg;
+      maxLatency = filtered.max;
+    }
+
     const summary: LatencySummary = {
       ...(prefix === "t" ? { tunnelId: id } : { forwardId: id }),
-      minLatency: acc.totalOk > 0 && acc.minMs >= 0 ? round1(acc.minMs) : null,
-      avgLatency: acc.totalOk > 0 ? round1(acc.sumMs / acc.totalOk) : null,
-      maxLatency: acc.totalOk > 0 && acc.maxMs >= 0 ? round1(acc.maxMs) : null,
+      minLatency,
+      avgLatency,
+      maxLatency,
       latestLatency: acc.latestOk && acc.latestMs >= 0 ? acc.latestMs : null,
-      packetLoss: acc.totalN > 0 ? round1(clampLoss(acc.sumLoss / acc.totalN)) : null,
+      packetLoss: computeToleratedPacketLoss(acc.totalN, acc.totalOk, acc.sumLoss, clampedHours),
       sampleCount: acc.totalN,
       points,
     };

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ const (
 	latencyProbeIntervalSecKey          = "latency_probe_interval_sec"
 	latencyProbeIntervalLegacyKey       = "latency_probe_interval_min"
 	latencyProbeLastKey                 = "latency_probe_last_ms"
+	maxToleratedDrops24h                = 10.0 // 24h 内累计等效丢包 <= 10 次且主体连通视为正常（0%）
 )
 
 type tunnelLatencyPoint struct {
@@ -898,19 +900,135 @@ func runScheduledLatencyProbe(force bool) {
 	}
 }
 
+type weightedLatencySample struct {
+	ms     float64
+	weight int
+	sum    float64
+}
+
+func quantileSorted(sorted []float64, p float64) float64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if n == 1 {
+		return sorted[0]
+	}
+	pos := p * float64(n-1)
+	lo := int(math.Floor(pos))
+	hi := int(math.Ceil(pos))
+	if hi >= n {
+		hi = n - 1
+	}
+	if lo == hi {
+		return sorted[lo]
+	}
+	return sorted[lo] + (sorted[hi]-sorted[lo])*(pos-float64(lo))
+}
+
+// filterLatencyStats 使用 Hampel MAD + Tukey IQR 联合围栏剔除偶发极端延迟毛刺（与 CF 面板算法 100% 一致）
+func filterLatencyStats(samples []weightedLatencySample, rawMin, rawMax, rawAvg float64) (float64, float64, float64) {
+	if len(samples) < 5 {
+		return round1(rawMin), round1(rawAvg), round1(rawMax)
+	}
+	sorted := make([]float64, len(samples))
+	for i, s := range samples {
+		sorted[i] = s.ms
+	}
+	sort.Float64s(sorted)
+
+	q1 := quantileSorted(sorted, 0.25)
+	median := quantileSorted(sorted, 0.5)
+	q3 := quantileSorted(sorted, 0.75)
+	iqr := q3 - q1
+
+	absDevs := make([]float64, len(sorted))
+	for i, v := range sorted {
+		absDevs[i] = math.Abs(v - median)
+	}
+	sort.Float64s(absDevs)
+	mad := quantileSorted(absDevs, 0.5)
+	sigma := 1.4826 * mad
+
+	upperFence := math.Max(math.Max(median+3.5*sigma, q3+2.0*iqr), median*1.45+15)
+	lowerFence := math.Max(0, math.Min(math.Min(median-3.5*sigma, q1-2.0*iqr), median*0.55-5))
+
+	inliers := make([]weightedLatencySample, 0, len(samples))
+	for _, s := range samples {
+		if s.ms >= lowerFence && s.ms <= upperFence {
+			inliers = append(inliers, s)
+		}
+	}
+	effective := inliers
+	if len(effective) == 0 {
+		effective = samples
+	}
+
+	minV := effective[0].ms
+	maxV := effective[0].ms
+	sumW := 0
+	sumV := 0.0
+	for _, s := range effective {
+		if s.ms < minV {
+			minV = s.ms
+		}
+		if s.ms > maxV {
+			maxV = s.ms
+		}
+		sumW += s.weight
+		sumV += s.sum
+	}
+	avgV := rawAvg
+	if sumW > 0 {
+		avgV = sumV / float64(sumW)
+	}
+	return round1(minV), round1(avgV), round1(maxV)
+}
+
+// computeToleratedPacketLoss 24h 窗口内累计等效丢包 <= 10 次且主体连通时视为 0%（与 CF 面板一致）
+func computeToleratedPacketLoss(totalN, totalOK int, sumLoss float64, hours int) *float64 {
+	if totalN <= 0 {
+		return nil
+	}
+	if hours < 1 {
+		hours = 24
+	}
+	if hours > 48 {
+		hours = 48
+	}
+	rawLoss := clampLoss(sumLoss / float64(totalN))
+	maxDrops := maxToleratedDrops24h
+	if hours < 24 {
+		scaled := math.Round(maxToleratedDrops24h * float64(hours) / 24.0)
+		if scaled < 1 {
+			scaled = 1
+		}
+		maxDrops = scaled
+	}
+	equivalentDrops := sumLoss / 100.0
+	var pl float64
+	if totalOK > 0 && equivalentDrops <= maxDrops+1e-4 && rawLoss < 50 {
+		pl = 0
+	} else {
+		pl = round1(rawLoss)
+	}
+	return &pl
+}
+
 type bucketAcc struct {
-	id        int64
-	totalN    int
-	totalOK   int
-	sumMs     float64
-	sumLoss   float64
-	minMs     float64
-	maxMs     float64
-	latestT   int64
-	latestOK  bool
-	latestMs  float64
-	bucketPts []tunnelLatencyPoint
-	rawPts    []tunnelLatencyPoint
+	id               int64
+	totalN           int
+	totalOK          int
+	sumMs            float64
+	sumLoss          float64
+	minMs            float64
+	maxMs            float64
+	latestT          int64
+	latestOK         bool
+	latestMs         float64
+	bucketPts        []tunnelLatencyPoint
+	bucketWeightedOK []weightedLatencySample
+	rawPts           []tunnelLatencyPoint
 }
 
 func collectBucketAcc(prefix string, hours int, allowed map[int64]bool, onlyID int64) map[int64]*bucketAcc {
@@ -984,7 +1102,13 @@ func collectBucketAcc(prefix string, hours int, allowed map[int64]bool, onlyID i
 			}
 			bPt := tunnelLatencyPoint{T: ptT, OK: bOK, Loss: round1(clampLoss(e.Ls / float64(e.N)))}
 			if bOK {
-				bPt.Ms = round1(e.Sum / float64(e.OK))
+				bAvg := e.Sum / float64(e.OK)
+				bPt.Ms = round1(bAvg)
+				acc.bucketWeightedOK = append(acc.bucketWeightedOK, weightedLatencySample{
+					ms:     bAvg,
+					weight: e.OK,
+					sum:    e.Sum,
+				})
 			} else {
 				bPt.Ms = -1
 			}
@@ -1011,6 +1135,25 @@ func collectBucketAcc(prefix string, hours int, allowed map[int64]bool, onlyID i
 	return accMap
 }
 
+func computeAccFilteredStats(acc *bucketAcc, useRaw bool) (*float64, *float64, *float64) {
+	if acc.totalOK <= 0 || acc.minMs < 0 || acc.maxMs < 0 {
+		return nil, nil, nil
+	}
+	var series []weightedLatencySample
+	if useRaw {
+		series = make([]weightedLatencySample, 0, len(acc.rawPts))
+		for _, p := range acc.rawPts {
+			if p.OK && p.Ms >= 0 {
+				series = append(series, weightedLatencySample{ms: p.Ms, weight: 1, sum: p.Ms})
+			}
+		}
+	} else {
+		series = acc.bucketWeightedOK
+	}
+	mn, av, mx := filterLatencyStats(series, acc.minMs, acc.maxMs, acc.sumMs/float64(acc.totalOK))
+	return &mn, &av, &mx
+}
+
 func buildLatencyHistoryMap(hours int, claims *Claims, tunnelID int64) map[string]*tunnelLatencySummary {
 	var allowed map[int64]bool
 	if tunnelID <= 0 && claims != nil && claims.RoleID != 0 {
@@ -1028,33 +1171,27 @@ func buildLatencyHistoryMap(hours int, claims *Claims, tunnelID int64) map[strin
 	accMap := collectBucketAcc("t", hours, allowed, tunnelID)
 	out := map[string]*tunnelLatencySummary{}
 	for id, acc := range accMap {
+		useRaw := len(acc.bucketPts) < 4 && len(acc.rawPts) > len(acc.bucketPts)
 		pts := acc.bucketPts
-		if len(acc.bucketPts) < 4 && len(acc.rawPts) > len(acc.bucketPts) {
+		if useRaw {
 			pts = acc.rawPts
 			if len(pts) > 60 {
 				pts = pts[len(pts)-60:]
 			}
 		}
+		minLat, avgLat, maxLat := computeAccFilteredStats(acc, useRaw)
 		sum := &tunnelLatencySummary{
 			TunnelID:    id,
+			MinLatency:  minLat,
+			AvgLatency:  avgLat,
+			MaxLatency:  maxLat,
+			PacketLoss:  computeToleratedPacketLoss(acc.totalN, acc.totalOK, acc.sumLoss, hours),
 			SampleCount: acc.totalN,
 			Points:      pts,
-		}
-		if acc.totalOK > 0 {
-			mn := round1(acc.minMs)
-			mx := round1(acc.maxMs)
-			av := round1(acc.sumMs / float64(acc.totalOK))
-			sum.MinLatency = &mn
-			sum.MaxLatency = &mx
-			sum.AvgLatency = &av
 		}
 		if acc.latestOK && acc.latestMs >= 0 {
 			lv := acc.latestMs
 			sum.LatestLatency = &lv
-		}
-		if acc.totalN > 0 {
-			pl := round1(clampLoss(acc.sumLoss / float64(acc.totalN)))
-			sum.PacketLoss = &pl
 		}
 		out[strconv.FormatInt(id, 10)] = sum
 	}
@@ -1078,33 +1215,27 @@ func buildForwardLatencyHistoryMap(hours int, claims *Claims, forwardID int64) m
 	accMap := collectBucketAcc("f", hours, allowed, forwardID)
 	out := map[string]*forwardLatencySummary{}
 	for id, acc := range accMap {
+		useRaw := len(acc.bucketPts) < 4 && len(acc.rawPts) > len(acc.bucketPts)
 		pts := acc.bucketPts
-		if len(acc.bucketPts) < 4 && len(acc.rawPts) > len(acc.bucketPts) {
+		if useRaw {
 			pts = acc.rawPts
 			if len(pts) > 60 {
 				pts = pts[len(pts)-60:]
 			}
 		}
+		minLat, avgLat, maxLat := computeAccFilteredStats(acc, useRaw)
 		sum := &forwardLatencySummary{
 			ForwardID:   id,
+			MinLatency:  minLat,
+			AvgLatency:  avgLat,
+			MaxLatency:  maxLat,
+			PacketLoss:  computeToleratedPacketLoss(acc.totalN, acc.totalOK, acc.sumLoss, hours),
 			SampleCount: acc.totalN,
 			Points:      pts,
-		}
-		if acc.totalOK > 0 {
-			mn := round1(acc.minMs)
-			mx := round1(acc.maxMs)
-			av := round1(acc.sumMs / float64(acc.totalOK))
-			sum.MinLatency = &mn
-			sum.MaxLatency = &mx
-			sum.AvgLatency = &av
 		}
 		if acc.latestOK && acc.latestMs >= 0 {
 			lv := acc.latestMs
 			sum.LatestLatency = &lv
-		}
-		if acc.totalN > 0 {
-			pl := round1(clampLoss(acc.sumLoss / float64(acc.totalN)))
-			sum.PacketLoss = &pl
 		}
 		out[strconv.FormatInt(id, 10)] = sum
 	}
