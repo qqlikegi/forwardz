@@ -33,7 +33,7 @@ export default {
   darkMode: "class",
   plugins: [heroui({
     layout: {
-      radius: { small: "0.625rem", medium: "0.875rem", large: "1.625rem" },
+      radius: { small: "0.375rem", medium: "0.5rem", large: "0.75rem" },
       borderWidth: { small: "1px", medium: "1px", large: "2px" },
     },
     themes: {
