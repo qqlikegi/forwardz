@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { Button } from "@heroui/button";
-import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from "@heroui/dropdown";
 import { Modal, ModalContent, ModalHeader, ModalBody, ModalFooter, useDisclosure } from "@heroui/modal";
 import { Input } from "@heroui/input";
 import { toast } from 'react-hot-toast';
@@ -170,7 +169,7 @@ export default function AdminLayout({
   const { isOpen, onOpen, onOpenChange } = useDisclosure();
 
   const [isMobile, setIsMobile] = useState(false);
-  const userMenuBtnRef = useRef<HTMLButtonElement>(null);
+  const userMenuRef = useRef<HTMLDivElement>(null);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
   const [mobileMenuVisible, setMobileMenuVisible] = useState(false);
   const [collapsed, setCollapsed] = useState(() => {
@@ -222,6 +221,26 @@ export default function AdminLayout({
       window.removeEventListener('resize', checkMobile);
     };
   }, []);
+
+  useEffect(() => {
+    if (!userMenuOpen) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+        setUserMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setUserMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [userMenuOpen]);
 
   // 退出登录
   const handleLogout = () => {
@@ -440,84 +459,76 @@ export default function AdminLayout({
               <ThemeSwitcher variant="segment" className="hidden md:inline-flex" />
               <ThemeSwitcher variant="dropdown" className="md:hidden" />
 
-              {/* 用户菜单：弹出框与按钮像素级同宽对齐 */}
-              <Dropdown
-                offset={5}
-                placement="bottom-end"
-                classNames={{
-                  base: "p-0",
-                  content: "fz-user-menu",
-                }}
-                onOpenChange={(open) => {
-                  setUserMenuOpen(open);
-                  if (!open || !userMenuBtnRef.current) return;
-                  const w = userMenuBtnRef.current.getBoundingClientRect().width;
-                  document.documentElement.style.setProperty('--fz-user-menu-w', `${w.toFixed(1)}px`);
-                }}
-              >
-                <DropdownTrigger>
-                  <button
-                    ref={userMenuBtnRef}
-                    data-open={userMenuOpen}
-                    className="fz-user-trigger h-9 min-w-[118px] pl-1.5 pr-2.5 flex items-center justify-between gap-2 text-xs font-medium text-foreground transition-all cursor-pointer"
-                  >
-                    <span className="flex items-center gap-2 min-w-0">
-                      <span className="fz-avatar-solid w-6 h-6 text-[11px] font-bold uppercase">
-                        {(username || 'A').slice(0, 1)}
-                      </span>
-                      <span className="max-w-[116px] truncate">{username}</span>
-                    </span>
-                    <svg
-                      className={`w-3.5 h-3.5 text-default-500 flex-shrink-0 transition-transform duration-200 ${userMenuOpen ? 'rotate-180' : ''}`}
-                      fill="none"
-                      stroke="currentColor"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      viewBox="0 0 24 24"
-                    >
-                      <path d="m6 9 6 6 6-6" />
-                    </svg>
-                  </button>
-                </DropdownTrigger>
-                <DropdownMenu
-                  aria-label="用户菜单"
-                  className="w-full p-0"
-                  itemClasses={{
-                    base: "h-8 px-2 gap-2 text-[12.5px] font-medium data-[hover=true]:bg-[var(--fz-fill)]",
-                  }}
+              {/* 用户菜单：与触发按钮同一锚点容器，上下左右边缘像素级完全对齐 */}
+              <div ref={userMenuRef} className="relative">
+                <button
+                  type="button"
+                  data-open={userMenuOpen}
+                  aria-haspopup="menu"
+                  aria-expanded={userMenuOpen}
+                  onClick={() => setUserMenuOpen((prev) => !prev)}
+                  className="fz-user-trigger h-9 min-w-[120px] pl-1.5 pr-2.5 flex items-center justify-between gap-2 text-xs font-medium text-foreground transition-all cursor-pointer"
                 >
-                  <DropdownItem
-                    key="change-password"
-                    showDivider
-                    startContent={
+                  <span className="flex items-center gap-2 min-w-0">
+                    <span className="fz-avatar-solid w-6 h-6 text-[11px] font-bold uppercase">
+                      {(username || 'A').slice(0, 1)}
+                    </span>
+                    <span className="max-w-[116px] truncate">{username}</span>
+                  </span>
+                  <svg
+                    className={`w-3.5 h-3.5 text-default-500 flex-shrink-0 transition-transform duration-200 ${userMenuOpen ? 'rotate-180' : ''}`}
+                    fill="none"
+                    stroke="currentColor"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={2}
+                    viewBox="0 0 24 24"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+                {userMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="用户菜单"
+                    className="fz-user-menu-panel absolute left-0 right-0 top-[calc(100%+5px)] z-50 p-1"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        onOpen();
+                      }}
+                      className="fz-user-menu-item w-full h-8 px-2 flex items-center gap-2 text-[12.5px] font-medium text-foreground whitespace-nowrap transition-colors cursor-pointer"
+                    >
                       <svg className="w-3.5 h-3.5 flex-shrink-0 opacity-80" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} viewBox="0 0 24 24">
                         <circle cx="7.5" cy="15.5" r="5.5" />
                         <path d="m21 2-9.6 9.6" />
                         <path d="m15.5 7.5 3 3L22 7l-3-3" />
                       </svg>
-                    }
-                    onPress={onOpen}
-                  >
-                    修改密码
-                  </DropdownItem>
-                  <DropdownItem
-                    key="logout"
-                    className="text-danger data-[hover=true]:bg-danger/10 data-[hover=true]:text-danger"
-                    color="danger"
-                    startContent={
+                      <span>修改密码</span>
+                    </button>
+                    <div className="my-1 h-px bg-[var(--fz-hairline)]" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        handleLogout();
+                      }}
+                      className="fz-user-menu-item fz-user-menu-item-danger w-full h-8 px-2 flex items-center gap-2 text-[12.5px] font-medium text-danger whitespace-nowrap transition-colors cursor-pointer"
+                    >
                       <svg className="w-3.5 h-3.5 flex-shrink-0 opacity-85" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.8} viewBox="0 0 24 24">
                         <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
                         <path d="m16 17 5-5-5-5" />
                         <path d="M21 12H9" />
                       </svg>
-                    }
-                    onPress={handleLogout}
-                  >
-                    退出登录
-                  </DropdownItem>
-                </DropdownMenu>
-              </Dropdown>
+                      <span>退出登录</span>
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </header>

@@ -610,18 +610,23 @@ div[role="dialog"].bg-content1,
   border-radius: var(--fz-pop-radius) !important;
 }
 
-/* 右上角用户菜单：高优先级覆写，像素级与触发按钮同宽对齐 */
-[data-slot="content"].fz-user-menu,
-[data-slot="content"].bg-content1.fz-user-menu {
-  width: var(--fz-user-menu-w, 118px) !important;
-  min-width: 0 !important;
-  max-width: var(--fz-user-menu-w, 118px) !important;
-  padding: 4px !important;
-  border-radius: var(--fz-r-btn) !important;
-  border: 1px solid var(--fz-hairline-strong) !important;
+/* 右上角用户菜单：同一相对容器 left-0 right-0 锁定，上下两个框像素级对齐 */
+.fz-user-menu-panel {
+  background: var(--fz-float-bg);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: var(--fz-float-shadow);
+  border: 1px solid var(--fz-hairline-strong);
+  border-radius: var(--fz-r-btn);
 }
-[data-slot="content"].fz-user-menu [role="menuitem"] {
-  border-radius: calc(var(--fz-r-btn) - 3px) !important;
+.fz-user-menu-item {
+  border-radius: calc(var(--fz-r-btn) - 3px);
+}
+.fz-user-menu-item:hover {
+  background: var(--fz-fill);
+}
+.fz-user-menu-item-danger:hover {
+  background: color-mix(in srgb, hsl(var(--heroui-danger)) 12%, transparent);
 }
 
 /* 按钮：跟随主题的精密圆角（告别过度膨大的胶囊形） */
