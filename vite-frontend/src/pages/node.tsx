@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
-import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from "@heroui/dropdown";
 import { Input } from "@heroui/input";
 import { Textarea } from "@heroui/input";
 import { Modal, ModalContent, ModalHeader, ModalBody, ModalFooter } from "@heroui/modal";
@@ -1091,16 +1090,17 @@ export default function NodePage() {
                     </div>
                   </div>
 
-                  {/* 操作按钮（主次分明：编辑 + 暂停/恢复 + 更多菜单收拢安装与高危删除） */}
-                  <div className="mt-auto pt-1 flex items-center gap-1.5">
+                  {/* 操作按钮：2×2 双行直接操作，宽松易点 */}
+                  <div className="mt-auto pt-1 grid grid-cols-2 gap-1.5">
                     <Button
                       size="sm"
                       variant="flat"
                       color="default"
-                      onPress={() => handleEdit(node)}
-                      className="flex-1 min-h-8 min-w-0 px-2"
+                      onPress={() => handleCopyInstallCommand(node)}
+                      isLoading={node.copyLoading}
+                      className="min-h-8 min-w-0 px-2"
                     >
-                      编辑
+                      安装
                     </Button>
                     {node.paused ? (
                       <Button
@@ -1109,7 +1109,7 @@ export default function NodePage() {
                         color="primary"
                         onPress={() => handleResumeNode(node)}
                         isLoading={node.pauseLoading}
-                        className="flex-1 min-h-8 min-w-0 px-2"
+                        className="min-h-8 min-w-0 px-2"
                       >
                         恢复
                       </Button>
@@ -1120,41 +1120,29 @@ export default function NodePage() {
                         color="warning"
                         onPress={() => handleOpenPauseModal(node)}
                         isLoading={node.pauseLoading}
-                        className="flex-1 min-h-8 min-w-0 px-2"
+                        className="min-h-8 min-w-0 px-2"
                       >
                         暂停
                       </Button>
                     )}
-                    <Dropdown placement="bottom-end">
-                      <DropdownTrigger>
-                        <Button
-                          isIconOnly
-                          size="sm"
-                          variant="flat"
-                          color="default"
-                          aria-label={`节点 ${node.name} 更多操作`}
-                          className="min-w-8 w-8 min-h-8 flex-shrink-0"
-                        >
-                          <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-                            <path d="M6 10a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm5.5 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm4 1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
-                          </svg>
-                        </Button>
-                      </DropdownTrigger>
-                      <DropdownMenu
-                        aria-label="节点操作菜单"
-                        onAction={(key) => {
-                          if (key === 'install') handleCopyInstallCommand(node);
-                          else if (key === 'delete') handleDelete(node);
-                        }}
-                      >
-                        <DropdownItem key="install">
-                          复制安装命令
-                        </DropdownItem>
-                        <DropdownItem key="delete" color="danger" className="text-danger">
-                          删除节点
-                        </DropdownItem>
-                      </DropdownMenu>
-                    </Dropdown>
+                    <Button
+                      size="sm"
+                      variant="flat"
+                      color="default"
+                      onPress={() => handleEdit(node)}
+                      className="min-h-8 min-w-0 px-2"
+                    >
+                      编辑
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="flat"
+                      color="danger"
+                      onPress={() => handleDelete(node)}
+                      className="min-h-8 min-w-0 px-2"
+                    >
+                      删除
+                    </Button>
                   </div>
                 </CardBody>
               </Card>

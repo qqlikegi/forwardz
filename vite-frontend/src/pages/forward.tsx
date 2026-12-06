@@ -1,7 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
-import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from "@heroui/dropdown";
 import { Input } from "@heroui/input";
 import { Textarea } from "@heroui/input";
 import { Select, SelectItem } from "@heroui/select";
@@ -1402,7 +1401,7 @@ export default function ForwardPage() {
               variant="flat"
               color="default"
               onPress={() => handleEdit(forward)}
-              className="flex-1 min-h-8 min-w-0"
+              className="flex-1 min-h-8 min-w-0 px-2"
             >
               编辑
             </Button>
@@ -1411,41 +1410,19 @@ export default function ForwardPage() {
               variant="flat"
               color="primary"
               onPress={() => handleDiagnose(forward)}
-              className="flex-1 min-h-8 min-w-0"
+              className="flex-1 min-h-8 min-w-0 px-2"
             >
               诊断
             </Button>
-            <Dropdown placement="bottom-end">
-              <DropdownTrigger>
-                <Button
-                  isIconOnly
-                  size="sm"
-                  variant="flat"
-                  color="default"
-                  onPointerDown={(e) => e.stopPropagation()}
-                  aria-label={`转发 ${forward.name} 更多操作`}
-                  className="min-w-8 w-8 min-h-8 flex-shrink-0"
-                >
-                  <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-                    <path d="M6 10a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm5.5 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm4 1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
-                  </svg>
-                </Button>
-              </DropdownTrigger>
-              <DropdownMenu
-                aria-label="转发操作菜单"
-                onAction={(key) => {
-                  if (key === 'copy-in') showAddressModal(forward.inIp, forward.inPort, '入口端口');
-                  else if (key === 'copy-out') showAddressModal(forward.remoteAddr, null, '目标地址');
-                  else if (key === 'delete') handleDelete(forward);
-                }}
-              >
-                <DropdownItem key="copy-in">查看/复制入口</DropdownItem>
-                <DropdownItem key="copy-out">查看/复制目标</DropdownItem>
-                <DropdownItem key="delete" color="danger" className="text-danger">
-                  删除转发
-                </DropdownItem>
-              </DropdownMenu>
-            </Dropdown>
+            <Button
+              size="sm"
+              variant="flat"
+              color="danger"
+              onPress={() => handleDelete(forward)}
+              className="flex-1 min-h-8 min-w-0 px-2"
+            >
+              删除
+            </Button>
           </div>
 
           <TunnelLatencyBar

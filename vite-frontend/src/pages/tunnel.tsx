@@ -1,7 +1,6 @@
 import { useState, useEffect, useMemo } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
-import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from "@heroui/dropdown";
 import { Input, Textarea } from "@heroui/input";
 import { NumberInput, isValidNumber } from "@/components/number-input";
 import { Select, SelectItem } from "@heroui/select";
@@ -882,7 +881,7 @@ export default function TunnelPage() {
                       </div>
                     </div>
                     
-                    {/* 操作按钮（编辑 + 诊断 + 更多菜单收拢删除） */}
+                    {/* 操作按钮：编辑 + 诊断 + 删除单行平铺 */}
                     {isAdmin && (
                       <div className="flex items-center gap-1.5 mt-3">
                         <Button
@@ -890,7 +889,7 @@ export default function TunnelPage() {
                           variant="flat"
                           color="default"
                           onPress={() => handleEdit(tunnel)}
-                          className="flex-1 min-h-8 min-w-0"
+                          className="flex-1 min-h-8 min-w-0 px-2"
                         >
                           编辑
                         </Button>
@@ -899,36 +898,19 @@ export default function TunnelPage() {
                           variant="flat"
                           color="primary"
                           onPress={() => handleDiagnose(tunnel)}
-                          className="flex-1 min-h-8 min-w-0"
+                          className="flex-1 min-h-8 min-w-0 px-2"
                         >
                           诊断
                         </Button>
-                        <Dropdown placement="bottom-end">
-                          <DropdownTrigger>
-                            <Button
-                              isIconOnly
-                              size="sm"
-                              variant="flat"
-                              color="default"
-                              aria-label={`隧道 ${tunnel.name} 更多操作`}
-                              className="min-w-8 w-8 min-h-8 flex-shrink-0"
-                            >
-                              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-                                <path d="M6 10a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm5.5 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm4 1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
-                              </svg>
-                            </Button>
-                          </DropdownTrigger>
-                          <DropdownMenu
-                            aria-label="隧道操作菜单"
-                            onAction={(key) => {
-                              if (key === 'delete') handleDelete(tunnel);
-                            }}
-                          >
-                            <DropdownItem key="delete" color="danger" className="text-danger">
-                              删除隧道
-                            </DropdownItem>
-                          </DropdownMenu>
-                        </Dropdown>
+                        <Button
+                          size="sm"
+                          variant="flat"
+                          color="danger"
+                          onPress={() => handleDelete(tunnel)}
+                          className="flex-1 min-h-8 min-w-0 px-2"
+                        >
+                          删除
+                        </Button>
                       </div>
                     )}
 
