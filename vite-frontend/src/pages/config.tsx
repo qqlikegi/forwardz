@@ -92,6 +92,7 @@ export default function ConfigPage() {
   const [saving, setSaving] = useState(false);
   const [hasChanges, setHasChanges] = useState(false);
   const [originalConfigs, setOriginalConfigs] = useState<Record<string, string>>(initialConfigs);
+  const [activeSection, setActiveSection] = useState<string>('cfg-basic');
 
   // 权限检查
   useEffect(() => {
@@ -296,34 +297,74 @@ export default function ConfigPage() {
     );
   }
 
+  const navSections = [
+    { id: 'cfg-basic', label: '基本设置', title: '面板地址与站点名称' },
+    { id: 'cfg-flow', label: '流量策略', title: '节点流量上报策略' },
+    { id: 'cfg-latency', label: '延迟探测', title: '延迟自动探测间隔' },
+    { id: 'cfg-agent', label: '节点更新', title: '节点端远程更新与配置同步' },
+    { id: 'cfg-fingerprint', label: '面板指纹', title: '节点安装指纹校验' },
+    { id: 'cfg-backup', label: '云端备份', title: '云存储定时与手动备份' },
+  ];
+
+  useEffect(() => {
+    if (loading || typeof IntersectionObserver === 'undefined') return;
+    const ids = ['cfg-basic', 'cfg-flow', 'cfg-latency', 'cfg-agent', 'cfg-fingerprint', 'cfg-backup'];
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((e) => e.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible.length > 0) {
+          setActiveSection(visible[0].target.id);
+        }
+      },
+      { root: null, rootMargin: '-72px 0px -60% 0px', threshold: 0.05 },
+    );
+    ids.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) observer.observe(el);
+    });
+    return () => observer.disconnect();
+  }, [loading]);
+
   const jumpTo = (id: string) => {
+    setActiveSection(id);
     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const navSections = [
-    { id: 'cfg-basic', label: '基本设置' },
-    { id: 'cfg-flow', label: '流量策略' },
-    { id: 'cfg-latency', label: '延迟探测' },
-    { id: 'cfg-agent', label: '节点升级与同步' },
-    { id: 'cfg-fingerprint', label: '面板指纹' },
-    { id: 'cfg-backup', label: '云备份' },
-  ];
-
   return (
     <div className="px-3 lg:px-6 py-3 lg:py-4 max-w-4xl mx-auto w-full space-y-5">
-      {/* 快速定位分段栏 */}
-      <nav aria-label="配置分区导航" className="flex items-center gap-1.5 flex-wrap">
-        {navSections.map((sec) => (
-          <button
-            key={sec.id}
-            type="button"
-            onClick={() => jumpTo(sec.id)}
-            className="fz-cell px-3 min-h-[30px] text-xs font-medium text-default-600 hover:text-foreground hover:bg-[var(--fz-fill)] transition-colors cursor-pointer"
-          >
-            {sec.label}
-          </button>
-        ))}
-      </nav>
+      {/* 快速定位分区栏（与下方配置卡片等宽对齐，带外框与均分栅格） */}
+      <Card className="fz-card">
+        <CardBody className="p-2">
+          <nav aria-label="配置分区导航" className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 w-full">
+            {navSections.map((sec) => {
+              const active = activeSection === sec.id;
+              return (
+                <button
+                  key={sec.id}
+                  type="button"
+                  title={sec.title}
+                  aria-current={active ? 'true' : undefined}
+                  onClick={() => jumpTo(sec.id)}
+                  className="h-9 px-2 text-xs sm:text-[13px] transition-all cursor-pointer truncate flex items-center justify-center hover:text-foreground"
+                  style={{
+                    borderRadius: 'var(--fz-r-cell)',
+                    background: active ? 'var(--fz-accent-soft)' : 'var(--fz-fill-2)',
+                    color: active ? 'var(--fz-accent-text)' : 'var(--fz-secondary)',
+                    fontWeight: active ? 600 : 500,
+                    boxShadow: active
+                      ? 'inset 0 0 0 1px var(--fz-accent)'
+                      : 'inset 0 0 0 1px var(--fz-hairline)',
+                  }}
+                >
+                  {sec.label}
+                </button>
+              );
+            })}
+          </nav>
+        </CardBody>
+      </Card>
 
       <div id="cfg-basic" className="scroll-mt-16">
       <Card className="fz-card">
