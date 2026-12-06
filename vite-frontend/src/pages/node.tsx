@@ -1090,12 +1090,12 @@ export default function NodePage() {
                     </div>
                   </div>
 
-                  {/* 操作按钮：2×2 双行直接操作，宽松易点 */}
+                  {/* 操作按钮：2×2 双行直接操作，统一浅底语义文字配色（安装绿 · 暂停黄/恢复紫 · 编辑蓝 · 删除红） */}
                   <div className="mt-auto pt-1 grid grid-cols-2 gap-1.5">
                     <Button
                       size="sm"
                       variant="flat"
-                      color="default"
+                      color="success"
                       onPress={() => handleCopyInstallCommand(node)}
                       isLoading={node.copyLoading}
                       className="min-h-8 min-w-0 px-2"
@@ -1106,7 +1106,7 @@ export default function NodePage() {
                       <Button
                         size="sm"
                         variant="flat"
-                        color="primary"
+                        color="secondary"
                         onPress={() => handleResumeNode(node)}
                         isLoading={node.pauseLoading}
                         className="min-h-8 min-w-0 px-2"
@@ -1128,7 +1128,7 @@ export default function NodePage() {
                     <Button
                       size="sm"
                       variant="flat"
-                      color="default"
+                      color="primary"
                       onPress={() => handleEdit(node)}
                       className="min-h-8 min-w-0 px-2"
                     >

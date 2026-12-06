@@ -641,6 +641,8 @@ button.tap-highlight-transparent.bg-danger\/20 {
 }
 button.tap-highlight-transparent.bg-primary\/20 { color: var(--fz-accent-text); }
 button.tap-highlight-transparent.bg-default\/40 { color: var(--fz-text); }
+button.tap-highlight-transparent.bg-success\/20 { color: var(--fz-green); }
+button.tap-highlight-transparent.bg-warning\/20 { color: var(--fz-orange); }
 button.tap-highlight-transparent.bg-danger\/20 { color: var(--fz-red); }
 button.tap-highlight-transparent.bg-primary\/20:hover,
 button.tap-highlight-transparent.bg-default\/40:hover,
