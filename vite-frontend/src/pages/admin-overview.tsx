@@ -410,6 +410,7 @@ export default function AdminOverview() {
                       <button
                         key={t.key}
                         data-active={active}
+                        aria-pressed={active}
                         type="button"
                         className="inline-flex items-center gap-1 cursor-pointer"
                         onClick={() => handleSortTab(t.key)}
@@ -514,7 +515,7 @@ export default function AdminOverview() {
                                 }
                               >
                                 <p
-                                  className="text-[10.5px] leading-tight"
+                                  className="text-[11px] leading-tight"
                                   style={
                                     isSelected
                                       ? { color: "var(--fz-accent-text)", fontWeight: 600 }
@@ -565,7 +566,7 @@ export default function AdminOverview() {
                                 }}
                               />
                             </div>
-                            <span className="text-[10.5px] text-default-500 tabular-nums whitespace-nowrap">
+                            <span className="text-[11px] text-default-500 tabular-nums whitespace-nowrap">
                               {isUnlimited ? `${activeTabLabel}占比 ${sharePct}%` : `已用 ${Math.round(usedPct)}%`}
                             </span>
                           </div>
@@ -585,7 +586,7 @@ export default function AdminOverview() {
                     </span>
                     <button
                       type="button"
-                      className="text-primary hover:underline font-medium cursor-pointer"
+                      className="min-h-[28px] px-2 text-primary hover:underline font-medium cursor-pointer rounded"
                       onClick={() => setShowAllUsers((prev) => !prev)}
                     >
                       {showAllUsers ? "收起至前 4 位" : `展开全部 (${sortedUsers.length})`}

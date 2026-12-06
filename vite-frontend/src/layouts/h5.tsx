@@ -14,6 +14,19 @@ interface TabItem {
 
 
 
+const H5_PAGE_TITLES: Record<string, string> = {
+  '/dashboard': '数据总览',
+  '/forward': '转发管理',
+  '/tunnel': '隧道管理',
+  '/node': '节点监控',
+  '/limit': '限速管理',
+  '/user': '用户管理',
+  '/config': '系统配置',
+  '/profile': '个人中心',
+  '/settings': '偏好设置',
+  '/change-password': '修改密码',
+};
+
 export default function H5Layout({
   children,
 }: {
@@ -22,6 +35,7 @@ export default function H5Layout({
   const navigate = useNavigate();
   const location = useLocation();
   const [isAdmin, setIsAdmin] = useState(false);
+  const pageTitle = H5_PAGE_TITLES[location.pathname] || siteConfig.name;
 
   // Tabbar配置
   const tabItems: TabItem[] = [
@@ -116,9 +130,14 @@ export default function H5Layout({
         className="fz-bar sticky top-[calc(var(--safe-area-top)+8px)] mt-[calc(var(--safe-area-top)+8px)] mx-3 h-12 flex-shrink-0 flex items-center justify-between px-3.5 z-20"
         style={{ borderRadius: 'var(--fz-r-card)' }}
       >
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 min-w-0">
           <Logo size={22} />
-          <h1 className="text-sm font-bold tracking-tight text-foreground">{siteConfig.name}</h1>
+          <div className="flex items-baseline gap-1.5 min-w-0">
+            <h1 className="text-sm font-bold tracking-tight text-foreground truncate">{pageTitle}</h1>
+            {pageTitle !== siteConfig.name && (
+              <span className="text-[11px] text-default-500 truncate hidden xs:inline">{siteConfig.name}</span>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center gap-2">
@@ -143,6 +162,8 @@ export default function H5Layout({
             return (
               <button
                 key={item.path}
+                type="button"
+                aria-current={isActive ? 'page' : undefined}
                 className="fz-tab"
                 data-active={isActive}
                 onClick={() => handleTabClick(item.path)}

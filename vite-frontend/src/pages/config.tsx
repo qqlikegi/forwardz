@@ -296,8 +296,36 @@ export default function ConfigPage() {
     );
   }
 
+  const jumpTo = (id: string) => {
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const navSections = [
+    { id: 'cfg-basic', label: '基本设置' },
+    { id: 'cfg-flow', label: '流量策略' },
+    { id: 'cfg-latency', label: '延迟探测' },
+    { id: 'cfg-agent', label: '节点升级与同步' },
+    { id: 'cfg-fingerprint', label: '面板指纹' },
+    { id: 'cfg-backup', label: '云备份' },
+  ];
+
   return (
-    <div className="px-3 lg:px-6 py-4 max-w-4xl mx-auto w-full space-y-5">
+    <div className="px-3 lg:px-6 py-3 lg:py-4 max-w-4xl mx-auto w-full space-y-5">
+      {/* 快速定位分段栏 */}
+      <nav aria-label="配置分区导航" className="flex items-center gap-1.5 flex-wrap">
+        {navSections.map((sec) => (
+          <button
+            key={sec.id}
+            type="button"
+            onClick={() => jumpTo(sec.id)}
+            className="fz-cell px-3 min-h-[30px] text-xs font-medium text-default-600 hover:text-foreground hover:bg-[var(--fz-fill)] transition-colors cursor-pointer"
+          >
+            {sec.label}
+          </button>
+        ))}
+      </nav>
+
+      <div id="cfg-basic" className="scroll-mt-16">
       <Card className="fz-card">
         <CardHeader className="px-5 py-4">
           <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 w-full">
@@ -354,6 +382,7 @@ export default function ConfigPage() {
           })}
         </CardBody>
       </Card>
+      </div>
 
       {hasChanges && (
         <Card className="fz-card border-warning-500/40 bg-warning-500/10">
@@ -369,18 +398,28 @@ export default function ConfigPage() {
       )}
 
       {/* 节点流量上报策略 */}
-      <FlowPolicySettings />
+      <div id="cfg-flow" className="scroll-mt-16">
+        <FlowPolicySettings />
+      </div>
 
       {/* 延迟自动探测间隔 */}
-      <LatencyProbeSettings />
+      <div id="cfg-latency" className="scroll-mt-16">
+        <LatencyProbeSettings />
+      </div>
 
-      {/* 节点端远程更新 */}
-      <AgentUpgradeSettings />
+      {/* 节点端远程更新 & 配置同步 */}
+      <div id="cfg-agent" className="scroll-mt-16">
+        <AgentUpgradeSettings />
+      </div>
 
       {/* 面板指纹 & 云存储备份 */}
-      <FingerprintSettings />
+      <div id="cfg-fingerprint" className="scroll-mt-16">
+        <FingerprintSettings />
+      </div>
 
-      <BackupSettings />
+      <div id="cfg-backup" className="scroll-mt-16">
+        <BackupSettings />
+      </div>
     </div>
   );
 } 

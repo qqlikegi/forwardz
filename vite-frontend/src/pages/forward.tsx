@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
+import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from "@heroui/dropdown";
 import { Input } from "@heroui/input";
 import { Textarea } from "@heroui/input";
 import { Select, SelectItem } from "@heroui/select";
@@ -164,6 +165,10 @@ export default function ForwardPage() {
   
   // 拖拽排序相关状态
   const [forwardOrder, setForwardOrder] = useState<number[]>([]);
+
+  // 搜索与状态筛选
+  const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'paused'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   
   // 模态框状态
   const [modalOpen, setModalOpen] = useState(false);
@@ -397,11 +402,11 @@ export default function ForwardPage() {
   };
 
   // 按用户和隧道分组转发数据
-  const groupForwardsByUserAndTunnel = (): UserGroup[] => {
+  const groupForwardsByUserAndTunnel = (applyFilter = true): UserGroup[] => {
     const userMap = new Map<string, UserGroup>();
     
     // 获取排序后的转发列表
-    const sortedForwards = getSortedForwards();
+    const sortedForwards = getSortedForwards(applyFilter);
     
     sortedForwards.forEach(forward => {
       const userKey = forward.userId ? forward.userId.toString() : 'unknown';
@@ -897,8 +902,8 @@ export default function ForwardPage() {
       let forwardsToExport: Forward[] = [];
       
       if (viewMode === 'grouped') {
-        // 分组模式下，获取指定隧道的转发
-        const userGroups = groupForwardsByUserAndTunnel();
+        // 分组模式下，获取指定隧道的转发（导出不受顶部筛选/搜索影响）
+        const userGroups = groupForwardsByUserAndTunnel(false);
         forwardsToExport = userGroups.flatMap(userGroup => 
           userGroup.tunnelGroups
             .filter(tunnelGroup => tunnelGroup.tunnelId === selectedTunnelForExport)
@@ -906,7 +911,7 @@ export default function ForwardPage() {
         );
       } else {
         // 直接显示模式下，过滤指定隧道的转发
-        forwardsToExport = getSortedForwards().filter(forward => forward.tunnelId === selectedTunnelForExport);
+        forwardsToExport = getSortedForwards(false).filter(forward => forward.tunnelId === selectedTunnelForExport);
       }
       
       if (forwardsToExport.length === 0) {
@@ -1159,24 +1164,50 @@ export default function ForwardPage() {
     })
   );
 
-  // 根据排序顺序获取转发列表
-  const getSortedForwards = (): Forward[] => {
-    // 确保 forwards 数组存在且有效
-    if (!forwards || forwards.length === 0) {
-      return [];
-    }
-    
-    // 在平铺模式下，只显示当前用户的转发
-    let filteredForwards = forwards;
+  // 当前视图基础转发列表（平铺模式仅当前用户）
+  const baseScopedForwards = useMemo(() => {
+    if (!forwards || forwards.length === 0) return [];
     if (viewMode === 'direct') {
       const currentUserId = JwtUtil.getUserIdFromToken();
       if (currentUserId !== null) {
-        filteredForwards = forwards.filter(forward => forward.userId === currentUserId);
+        return forwards.filter(forward => forward.userId === currentUserId);
       }
     }
-    
-    // 确保过滤后的转发列表有效
-    if (!filteredForwards || filteredForwards.length === 0) {
+    return forwards;
+  }, [forwards, viewMode]);
+
+  const forwardCounts = useMemo(() => {
+    const running = baseScopedForwards.filter(f => f.serviceRunning).length;
+    const paused = baseScopedForwards.length - running;
+    return { all: baseScopedForwards.length, running, paused };
+  }, [baseScopedForwards]);
+
+  // 根据排序与筛选条件获取转发列表
+  const getSortedForwards = (applyFilter = true): Forward[] => {
+    if (!baseScopedForwards || baseScopedForwards.length === 0) {
+      return [];
+    }
+
+    const q = searchQuery.trim().toLowerCase();
+    const filteredForwards = applyFilter
+      ? baseScopedForwards.filter((f) => {
+          if (statusFilter === 'running' && !f.serviceRunning) return false;
+          if (statusFilter === 'paused' && f.serviceRunning) return false;
+          if (q) {
+            const hit =
+              f.name.toLowerCase().includes(q) ||
+              (f.tunnelName || '').toLowerCase().includes(q) ||
+              (f.remoteAddr || '').toLowerCase().includes(q) ||
+              (f.inIp || '').toLowerCase().includes(q) ||
+              String(f.inPort || '').includes(q) ||
+              (f.userName || '').toLowerCase().includes(q);
+            if (!hit) return false;
+          }
+          return true;
+        })
+      : baseScopedForwards;
+
+    if (filteredForwards.length === 0) {
       return [];
     }
     
@@ -1338,67 +1369,83 @@ export default function ForwardPage() {
               </div>
             </div>
 
-            {/* 统计信息 */}
-            <div className="flex items-center justify-between pt-2 border-t border-divider">
-              <Chip color={strategyDisplay.color as any} variant="flat" size="sm" className="text-xs">
-                {strategyDisplay.text}
-              </Chip>
-              <div className="flex items-center gap-1">
-                <Chip variant="flat" size="sm" className="text-xs" color="primary">
-                  ↑{formatFlow(forward.inFlow || 0)}
-                </Chip>
-               
+            {/* 统计信息：策略与上下行流量收敛到统一中性信息格 */}
+            <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-divider text-center">
+              <div className="fz-cell px-1.5 py-1.5 min-w-0">
+                <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">策略</div>
+                <div className="text-xs font-semibold text-foreground mt-0.5 leading-tight truncate">
+                  {strategyDisplay.text}
+                </div>
               </div>
-              <Chip variant="flat" size="sm" className="text-xs" color="success">
-                  ↓{formatFlow(forward.outFlow || 0)}
-                </Chip>
+              <div className="fz-cell px-1.5 py-1.5 min-w-0">
+                <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">
+                  <span className="text-primary font-semibold">↑</span> 上行
+                </div>
+                <div className="text-xs font-semibold font-mono text-foreground mt-0.5 leading-tight truncate tabular-nums">
+                  {formatFlow(forward.inFlow || 0)}
+                </div>
+              </div>
+              <div className="fz-cell px-1.5 py-1.5 min-w-0">
+                <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">
+                  <span className="text-success font-semibold">↓</span> 下行
+                </div>
+                <div className="text-xs font-semibold font-mono text-foreground mt-0.5 leading-tight truncate tabular-nums">
+                  {formatFlow(forward.outFlow || 0)}
+                </div>
+              </div>
             </div>
           </div>
-          
-          <div className="flex gap-1.5 mt-3">
+
+          <div className="flex items-center gap-1.5 mt-3">
             <Button
               size="sm"
               variant="flat"
-              color="primary"
+              color="default"
               onPress={() => handleEdit(forward)}
-              className="flex-1 min-h-8"
-              startContent={
-                <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
-                  <path d="M13.586 3.586a2 2 0 112.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793L3 14.172V17h2.828l8.38-8.379-2.83-2.828z" />
-                </svg>
-              }
+              className="flex-1 min-h-8 min-w-0"
             >
               编辑
             </Button>
             <Button
               size="sm"
               variant="flat"
-              color="warning"
+              color="primary"
               onPress={() => handleDiagnose(forward)}
-              className="flex-1 min-h-8"
-              startContent={
-                <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
-                  <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
-                </svg>
-              }
+              className="flex-1 min-h-8 min-w-0"
             >
               诊断
             </Button>
-            <Button
-              size="sm"
-              variant="flat"
-              color="danger"
-              onPress={() => handleDelete(forward)}
-              className="flex-1 min-h-8"
-              startContent={
-                <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
-                  <path fillRule="evenodd" d="M9 2a1 1 0 000 2h2a1 1 0 100-2H9z" clipRule="evenodd" />
-                  <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8 7a1 1 0 012 0v4a1 1 0 11-2 0V7zM12 7a1 1 0 012 0v4a1 1 0 11-2 0V7z" clipRule="evenodd" />
-                </svg>
-              }
-            >
-              删除
-            </Button>
+            <Dropdown placement="bottom-end">
+              <DropdownTrigger>
+                <Button
+                  isIconOnly
+                  size="sm"
+                  variant="flat"
+                  color="default"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  aria-label={`转发 ${forward.name} 更多操作`}
+                  className="min-w-8 w-8 min-h-8 flex-shrink-0"
+                >
+                  <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
+                    <path d="M6 10a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm5.5 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm4 1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
+                  </svg>
+                </Button>
+              </DropdownTrigger>
+              <DropdownMenu
+                aria-label="转发操作菜单"
+                onAction={(key) => {
+                  if (key === 'copy-in') showAddressModal(forward.inIp, forward.inPort, '入口端口');
+                  else if (key === 'copy-out') showAddressModal(forward.remoteAddr, null, '目标地址');
+                  else if (key === 'delete') handleDelete(forward);
+                }}
+              >
+                <DropdownItem key="copy-in">查看/复制入口</DropdownItem>
+                <DropdownItem key="copy-out">查看/复制目标</DropdownItem>
+                <DropdownItem key="delete" color="danger" className="text-danger">
+                  删除转发
+                </DropdownItem>
+              </DropdownMenu>
+            </Dropdown>
           </div>
 
           <TunnelLatencyBar
@@ -1426,73 +1473,102 @@ export default function ForwardPage() {
     );
   }
 
+  const sortedFilteredForwards = getSortedForwards();
   const userGroups = groupForwardsByUserAndTunnel();
+  const hasFilter = statusFilter !== 'all' || searchQuery.trim().length > 0;
 
   return (
-    
-      <div className="px-3 lg:px-6 py-8">
-        {/* 页面头部 */}
-        <div className="flex items-center justify-between mb-6">
-          <div className="flex-1">
+    <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
+      {/* 紧凑工作栏：状态筛选 + 搜索 + 视图切换/导入/导出/新增 */}
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
+        <div className="flex items-center gap-2 flex-wrap min-w-0">
+          <div className="fz-segment flex-shrink-0" role="group" aria-label="转发状态筛选">
+            {(
+              [
+                { key: 'all', label: `全部 ${forwardCounts.all}` },
+                { key: 'running', label: `运行 ${forwardCounts.running}` },
+                ...(forwardCounts.paused > 0 ? [{ key: 'paused', label: `暂停 ${forwardCounts.paused}` }] : []),
+              ] as Array<{ key: 'all' | 'running' | 'paused'; label: string }>
+            ).map((tab) => {
+              const active = statusFilter === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  data-active={active}
+                  aria-pressed={active}
+                  className="cursor-pointer whitespace-nowrap"
+                  onClick={() => setStatusFilter(tab.key)}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
-          <div className="flex items-center gap-3">
-            {/* 显示模式切换按钮 */}
-            <Button
-              size="sm"
-              variant="flat"
-              color="default"
-              onPress={handleViewModeChange}
-              isIconOnly
-              className="text-sm"
-              title={viewMode === 'grouped' ? '切换到直接显示' : '切换到分类显示'}
-            >
-              {viewMode === 'grouped' ? (
-                <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-                  <path fillRule="evenodd" d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1v-2zM3 16a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1v-2z" clipRule="evenodd" />
-                </svg>
-              ) : (
-                <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-                  <path d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1v-6zM14 9a1 1 0 00-1 1v6a1 1 0 001 1h2a1 1 0 001-1v-6a1 1 0 00-1-1h-2z" />
-                </svg>
-              )}
-            </Button>
-            
-            {/* 导入按钮 */}
-            <Button
-              size="sm"
-              variant="flat"
-              color="warning"
-              onPress={handleImport}
-            >
-              导入
-            </Button>
-            
-            {/* 导出按钮 */}
-            <Button
-              size="sm"
-              variant="flat"
-              color="success"
-              onPress={handleExport}
-              isLoading={exportLoading}
-          
-            >
-              导出
-            </Button>
-
-            <Button
-              size="sm"
-              variant="flat"
-              color="primary"
-              onPress={handleAdd}
-             
-            >
-              新增
-            </Button>
-            
-        
-          </div>
+          <Input
+            size="sm"
+            isClearable
+            value={searchQuery}
+            onValueChange={setSearchQuery}
+            onClear={() => setSearchQuery('')}
+            placeholder="搜索名称 / 端口 / 隧道 / 地址..."
+            aria-label="搜索转发"
+            className="w-full sm:w-60"
+            classNames={{ inputWrapper: "h-8 min-h-8" }}
+            startContent={
+              <svg className="w-3.5 h-3.5 text-default-400 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+              </svg>
+            }
+          />
         </div>
 
+        <div className="flex items-center justify-end gap-2 flex-wrap">
+          <Button
+            size="sm"
+            variant="flat"
+            color="default"
+            onPress={handleViewModeChange}
+            isIconOnly
+            className="min-w-8 w-8 h-8"
+            aria-label={viewMode === 'grouped' ? '切换到平铺显示' : '切换到分组显示'}
+            title={viewMode === 'grouped' ? '切换到平铺显示' : '切换到分组显示'}
+          >
+            {viewMode === 'grouped' ? (
+              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
+                <path fillRule="evenodd" d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1v-2zM3 16a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1v-2z" clipRule="evenodd" />
+              </svg>
+            ) : (
+              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
+                <path d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1v-6zM14 9a1 1 0 00-1 1v6a1 1 0 001 1h2a1 1 0 001-1v-6a1 1 0 00-1-1h-2z" />
+              </svg>
+            )}
+          </Button>
+
+          <Button size="sm" variant="flat" color="default" onPress={handleImport}>
+            导入
+          </Button>
+
+          <Button size="sm" variant="flat" color="default" onPress={handleExport} isLoading={exportLoading}>
+            导出
+          </Button>
+
+          <Button
+            size="sm"
+            color="primary"
+            onPress={handleAdd}
+            className="font-medium"
+            startContent={
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                <path d="M12 5v14M5 12h14" strokeLinecap="round" />
+              </svg>
+            }
+          >
+            新增转发
+          </Button>
+        </div>
+      </div>
 
         {/* 根据显示模式渲染不同内容 */}
         {viewMode === 'grouped' ? (
@@ -1532,8 +1608,8 @@ export default function ForwardPage() {
                           title={
                             <div className="flex items-center justify-between w-full min-w-0 pr-4">
                               <div className="flex items-center gap-3 min-w-0 flex-1">
-                                <div className="w-8 h-8 bg-success-100 dark:bg-success-900/30 rounded-lg flex items-center justify-center flex-shrink-0">
-                                  <svg className="w-4 h-4 text-success" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                <div className="w-8 h-8 fz-cell flex items-center justify-center flex-shrink-0">
+                                  <svg className="w-4 h-4 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
                                   </svg>
                                 </div>
@@ -1560,27 +1636,49 @@ export default function ForwardPage() {
                 </Card>
               ))}
             </div>
+          ) : baseScopedForwards.length > 0 && hasFilter ? (
+            <Card className="fz-card">
+              <CardBody className="text-center py-12">
+                <div className="flex flex-col items-center gap-3">
+                  <p className="text-sm font-medium text-foreground">没有符合筛选条件的转发</p>
+                  <p className="text-xs text-default-500">可调整搜索关键词或切换状态标签</p>
+                  <Button
+                    size="sm"
+                    variant="flat"
+                    onPress={() => {
+                      setStatusFilter('all');
+                      setSearchQuery('');
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                </div>
+              </CardBody>
+            </Card>
           ) : (
             /* 空状态 */
             <Card className="fz-card">
-              <CardBody className="text-center py-16">
+              <CardBody className="text-center py-14">
                 <div className="flex flex-col items-center gap-4">
-                  <div className="w-16 h-16 bg-default-100 rounded-full flex items-center justify-center">
-                    <svg className="w-8 h-8 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
+                  <div className="w-14 h-14 fz-cell flex items-center justify-center">
+                    <svg className="w-7 h-7 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.6} d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
                     </svg>
                   </div>
                   <div>
-                    <h3 className="text-lg font-semibold text-foreground">暂无转发配置</h3>
-                    <p className="text-default-500 text-sm mt-1">还没有创建任何转发配置，点击上方按钮开始创建</p>
+                    <h3 className="text-base font-semibold text-foreground">暂无转发配置</h3>
+                    <p className="text-default-500 text-sm mt-1">选择一条隧道与目标地址，立即创建第一条端口转发</p>
                   </div>
+                  <Button size="sm" color="primary" onPress={handleAdd}>
+                    立即新增转发
+                  </Button>
                 </div>
               </CardBody>
             </Card>
           )
         ) : (
           /* 直接显示模式 */
-          forwards.length > 0 ? (
+          sortedFilteredForwards.length > 0 ? (
             <DndContext
               sensors={sensors}
               collisionDetection={closestCenter}
@@ -1588,11 +1686,11 @@ export default function ForwardPage() {
               onDragStart={() => {}} // 添加空的 onDragStart 处理器
             >
               <SortableContext
-                items={getSortedForwards().map(f => f.id || 0).filter(id => id > 0)}
+                items={sortedFilteredForwards.map(f => f.id || 0).filter(id => id > 0)}
                 strategy={rectSortingStrategy}
               >
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-                  {getSortedForwards().map((forward) => (
+                  {sortedFilteredForwards.map((forward) => (
                     forward && forward.id ? (
                       <SortableForwardCard key={forward.id} forward={forward} />
                     ) : null
@@ -1600,20 +1698,42 @@ export default function ForwardPage() {
                 </div>
               </SortableContext>
             </DndContext>
+          ) : baseScopedForwards.length > 0 && hasFilter ? (
+            <Card className="fz-card">
+              <CardBody className="text-center py-12">
+                <div className="flex flex-col items-center gap-3">
+                  <p className="text-sm font-medium text-foreground">没有符合筛选条件的转发</p>
+                  <p className="text-xs text-default-500">可调整搜索关键词或切换状态标签</p>
+                  <Button
+                    size="sm"
+                    variant="flat"
+                    onPress={() => {
+                      setStatusFilter('all');
+                      setSearchQuery('');
+                    }}
+                  >
+                    清空筛选
+                  </Button>
+                </div>
+              </CardBody>
+            </Card>
           ) : (
             /* 空状态 */
             <Card className="fz-card">
-              <CardBody className="text-center py-16">
+              <CardBody className="text-center py-14">
                 <div className="flex flex-col items-center gap-4">
-                  <div className="w-16 h-16 bg-default-100 rounded-full flex items-center justify-center">
-                    <svg className="w-8 h-8 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
+                  <div className="w-14 h-14 fz-cell flex items-center justify-center">
+                    <svg className="w-7 h-7 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.6} d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
                     </svg>
                   </div>
                   <div>
-                    <h3 className="text-lg font-semibold text-foreground">暂无转发配置</h3>
-                    <p className="text-default-500 text-sm mt-1">还没有创建任何转发配置，点击上方按钮开始创建</p>
+                    <h3 className="text-base font-semibold text-foreground">暂无转发配置</h3>
+                    <p className="text-default-500 text-sm mt-1">选择一条隧道与目标地址，立即创建第一条端口转发</p>
                   </div>
+                  <Button size="sm" color="primary" onPress={handleAdd}>
+                    立即新增转发
+                  </Button>
                 </div>
               </CardBody>
             </Card>

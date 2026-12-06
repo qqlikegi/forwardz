@@ -542,7 +542,8 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
           onClick={onProbe}
           disabled={probing}
           title="立即探测一次延迟"
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] text-default-500 hover:text-foreground hover:bg-[var(--fz-fill)] transition-colors cursor-pointer flex-shrink-0 disabled:opacity-50"
+          aria-label={`立即探测${title}`}
+          className="inline-flex items-center gap-1 min-h-[28px] px-2 py-1 text-[11px] text-default-500 hover:text-foreground hover:bg-[var(--fz-fill)] transition-colors cursor-pointer flex-shrink-0 disabled:opacity-50"
           style={{ borderRadius: "calc(var(--fz-r-cell) - 2px)" }}
         >
           <svg
@@ -564,26 +565,26 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
       {/* 四格核心指标：最快 / 平均 / 最慢 / 丢包率（严格按阈值动态着色） */}
       <div className="grid grid-cols-4 gap-1 text-center">
         <div className={`flex flex-col items-center justify-center ${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
-          <div className="text-[10px] text-default-500 leading-tight whitespace-nowrap">最快</div>
-          <div className={`${compact ? "text-[11px]" : "text-[11.5px]"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${minColor}`}>
+          <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">最快</div>
+          <div className={`${compact ? "text-[11.5px]" : "text-xs"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${minColor}`}>
             {fmtMs(summary?.minLatency ?? null)}
           </div>
         </div>
         <div className={`flex flex-col items-center justify-center ${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
-          <div className="text-[10px] text-default-500 leading-tight whitespace-nowrap">平均</div>
-          <div className={`${compact ? "text-[11px]" : "text-[11.5px]"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${avgColor}`}>
+          <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">平均</div>
+          <div className={`${compact ? "text-[11.5px]" : "text-xs"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${avgColor}`}>
             {fmtMs(summary?.avgLatency ?? null)}
           </div>
         </div>
         <div className={`flex flex-col items-center justify-center ${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
-          <div className="text-[10px] text-default-500 leading-tight whitespace-nowrap">最慢</div>
-          <div className={`${compact ? "text-[11px]" : "text-[11.5px]"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${maxColor}`}>
+          <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">最慢</div>
+          <div className={`${compact ? "text-[11.5px]" : "text-xs"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${maxColor}`}>
             {fmtMs(summary?.maxLatency ?? null)}
           </div>
         </div>
         <div className={`flex flex-col items-center justify-center ${compact ? "px-0.5" : "px-1"} py-1 rounded bg-[var(--fz-card-bg)]/60 border border-[var(--fz-hairline)] min-w-0`}>
-          <div className="text-[10px] text-default-500 leading-tight whitespace-nowrap">丢包率</div>
-          <div className={`${compact ? "text-[11px]" : "text-[11.5px]"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${lossColor}`}>
+          <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">丢包率</div>
+          <div className={`${compact ? "text-[11.5px]" : "text-xs"} font-bold tabular-nums mt-0.5 leading-tight whitespace-nowrap ${lossColor}`}>
             {fmtLoss(summary?.packetLoss ?? null)}
           </div>
         </div>
@@ -601,11 +602,13 @@ export const TunnelLatencyBar: React.FC<TunnelLatencyBarProps> = ({
         onTouchEnd={() => setHoverIdx(null)}
       >
         {!hasData ? (
-          <div className="h-full w-full flex items-center justify-center border border-dashed border-[var(--fz-hairline)] rounded text-[10.5px] text-default-400 px-1 truncate">
+          <div className="h-full w-full flex items-center justify-center border border-dashed border-[var(--fz-hairline)] rounded text-[11px] text-default-400 px-1 truncate">
             {compact ? "点「测速」或等待自动采集" : "暂无 24h 波形，点击右上角「测速」或等待自动采集"}
           </div>
         ) : (
           <svg
+            role="img"
+            aria-label={`${title} 24小时趋势图：当前状态${health.label}，最快 ${fmtMs(summary?.minLatency ?? null)}，平均 ${fmtMs(summary?.avgLatency ?? null)}，最慢 ${fmtMs(summary?.maxLatency ?? null)}，丢包率 ${fmtLoss(summary?.packetLoss ?? null)}`}
             viewBox={`0 0 ${chart.W} ${chart.H}`}
             preserveAspectRatio="none"
             className="w-full h-full overflow-visible"

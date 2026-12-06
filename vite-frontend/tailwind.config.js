@@ -1,13 +1,13 @@
 import {heroui} from "@heroui/theme"
 
-// ForwardZ 主题：iOS 风格（系统蓝强调色 + 系统灰阶 + 连续圆角）
+// ForwardZ 主题：iOS 风格（系统蓝强调色 + 高对比系统灰阶 + 连续圆角）
 const lightGray = {
-  50: "#F9F9FB", 100: "#F2F2F7", 200: "#E5E5EA", 300: "#D1D1D6", 400: "#AEAEB2",
-  500: "#8E8E93", 600: "#636366", 700: "#48484A", 800: "#3A3A3C", 900: "#1C1C1E",
+  50: "#F9F9FB", 100: "#F2F2F7", 200: "#E5E5EA", 300: "#D1D1D6", 400: "#76767F",
+  500: "#686870", 600: "#52525B", 700: "#3F3F46", 800: "#27272A", 900: "#1C1C1E",
 }
 const darkGray = {
-  50: "#0D0D0F", 100: "#1C1C1E", 200: "#2C2C2E", 300: "#3A3A3C", 400: "#48484A",
-  500: "#8E8E93", 600: "#AEAEB2", 700: "#C7C7CC", 800: "#E5E5EA", 900: "#F2F2F7",
+  50: "#0D0D0F", 100: "#1C1C1E", 200: "#2C2C2E", 300: "#3A3A3C", 400: "#82828C",
+  500: "#9898A2", 600: "#AEAEB2", 700: "#C7C7CC", 800: "#E5E5EA", 900: "#F2F2F7",
 }
 const blue = {
   50: "#EAF3FF", 100: "#D5E8FF", 200: "#AACFFF", 300: "#7FB6FF", 400: "#3F97FF",
@@ -16,6 +16,18 @@ const blue = {
 const blueDark = {
   50: "#001A38", 100: "#002957", 200: "#003D82", 300: "#0052AD", 400: "#0066D6",
   500: "#0A84FF", 600: "#409CFF", 700: "#70B5FF", 800: "#A6D1FF", 900: "#D6EAFF",
+}
+const greenLight = {
+  50: "#F0FDF4", 100: "#DCFCE7", 200: "#BBF7D0", 300: "#86EFAC", 400: "#4ADE80",
+  500: "#15803D", 600: "#15803D", 700: "#166534", 800: "#14532D", 900: "#052E16",
+}
+const amberLight = {
+  50: "#FFFBEB", 100: "#FEF3C7", 200: "#FDE68A", 300: "#FCD34D", 400: "#F59E0B",
+  500: "#B45309", 600: "#B45309", 700: "#92400E", 800: "#78350F", 900: "#451A03",
+}
+const redLight = {
+  50: "#FEF2F2", 100: "#FEE2E2", 200: "#FECACA", 300: "#FCA5A5", 400: "#F87171",
+  500: "#B91C1C", 600: "#B91C1C", 700: "#991B1B", 800: "#7F1D1D", 900: "#450A0A",
 }
 
 /** @type {import('tailwindcss').Config} */
@@ -49,6 +61,9 @@ export default {
           content4: "#D1D1D6",
           default: { ...lightGray, DEFAULT: "#E5E5EA", foreground: "#1C1C1E" },
           primary: { ...blue, DEFAULT: "#007AFF", foreground: "#FFFFFF" },
+          success: { ...greenLight, DEFAULT: "#15803D", foreground: "#FFFFFF" },
+          warning: { ...amberLight, DEFAULT: "#B45309", foreground: "#FFFFFF" },
+          danger: { ...redLight, DEFAULT: "#B91C1C", foreground: "#FFFFFF" },
         },
       },
       dark: {

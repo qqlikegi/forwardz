@@ -1,6 +1,7 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
+import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from "@heroui/dropdown";
 import { Input, Textarea } from "@heroui/input";
 import { NumberInput, isValidNumber } from "@/components/number-input";
 import { Select, SelectItem } from "@heroui/select";
@@ -125,6 +126,10 @@ export default function TunnelPage() {
   const [tunnelToDelete, setTunnelToDelete] = useState<Tunnel | null>(null);
   const [currentDiagnosisTunnel, setCurrentDiagnosisTunnel] = useState<Tunnel | null>(null);
   const [diagnosisResult, setDiagnosisResult] = useState<DiagnosisResult | null>(null);
+
+  // 搜索与筛选
+  const [typeFilter, setTypeFilter] = useState<'all' | 'tunnel' | 'port' | 'paused'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   
   // 表单状态
   const [form, setForm] = useState<TunnelForm>({
@@ -596,6 +601,47 @@ export default function TunnelPage() {
     return { text: '👍 良好', color: 'success' };
   };
 
+  const tunnelStats = useMemo(() => {
+    const isNodePausedLocal = (id: number) => Boolean(nodes.find((n) => n.id === id)?.paused);
+    let pausedCount = 0;
+    let tunnelCount = 0;
+    let portCount = 0;
+    for (const t of tunnels) {
+      if (t.type === 2) tunnelCount += 1;
+      else portCount += 1;
+      if (isAdmin) {
+        const ids = [
+          ...(t.inNodeId || []).map((n) => n.nodeId),
+          ...(t.chainNodes || []).flat().map((n) => n.nodeId),
+          ...(t.outNodeId || []).map((n) => n.nodeId),
+        ];
+        if (ids.some(isNodePausedLocal)) pausedCount += 1;
+      }
+    }
+    return { all: tunnels.length, tunnelCount, portCount, pausedCount };
+  }, [tunnels, nodes, isAdmin]);
+
+  const filteredTunnels = useMemo(() => {
+    const isNodePausedLocal = (id: number) => Boolean(nodes.find((n) => n.id === id)?.paused);
+    const q = searchQuery.trim().toLowerCase();
+    return tunnels.filter((t) => {
+      if (typeFilter === 'tunnel' && t.type !== 2) return false;
+      if (typeFilter === 'port' && t.type !== 1) return false;
+      if (typeFilter === 'paused') {
+        const ids = [
+          ...(t.inNodeId || []).map((n) => n.nodeId),
+          ...(t.chainNodes || []).flat().map((n) => n.nodeId),
+          ...(t.outNodeId || []).map((n) => n.nodeId),
+        ];
+        if (!ids.some(isNodePausedLocal)) return false;
+      }
+      if (q && !t.name.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [tunnels, nodes, typeFilter, searchQuery]);
+
+  const hasFilter = typeFilter !== 'all' || searchQuery.trim().length > 0;
+
   if (loading) {
     return (
       
@@ -610,29 +656,120 @@ export default function TunnelPage() {
   }
 
   return (
-    
-      <div className="px-3 lg:px-6 py-8">
-        {/* 页面头部（仅管理员显示新增按钮） */}
-        {isAdmin && (
-          <div className="flex items-center justify-between mb-6">
-            <div className="flex-1">
-            </div>
-
-            <Button
-              size="sm"
-              variant="flat"
-              color="primary"
-              onPress={handleAdd}
-            >
-              新增
-            </Button>
+    <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
+      {/* 紧凑工作栏：类型与暂停状态筛选 + 搜索 + 新增隧道 */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+        <div className="flex items-center gap-2 flex-wrap min-w-0">
+          <div className="fz-segment flex-shrink-0" role="group" aria-label="隧道类型筛选">
+            {(
+              [
+                { key: 'all', label: `全部 ${tunnelStats.all}` },
+                { key: 'tunnel', label: `隧道 ${tunnelStats.tunnelCount}` },
+                { key: 'port', label: `端口 ${tunnelStats.portCount}` },
+                ...(isAdmin && tunnelStats.pausedCount > 0
+                  ? [{ key: 'paused', label: `含暂停 ${tunnelStats.pausedCount}` }]
+                  : []),
+              ] as Array<{ key: 'all' | 'tunnel' | 'port' | 'paused'; label: string }>
+            ).map((tab) => {
+              const active = typeFilter === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  data-active={active}
+                  aria-pressed={active}
+                  className="cursor-pointer whitespace-nowrap"
+                  onClick={() => setTypeFilter(tab.key)}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
-        )}
+          <Input
+            size="sm"
+            isClearable
+            value={searchQuery}
+            onValueChange={setSearchQuery}
+            onClear={() => setSearchQuery('')}
+            placeholder="搜索隧道名称..."
+            aria-label="搜索隧道"
+            className="w-full sm:w-52"
+            classNames={{ inputWrapper: "h-8 min-h-8" }}
+            startContent={
+              <svg className="w-3.5 h-3.5 text-default-400 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+              </svg>
+            }
+          />
+        </div>
 
-        {/* 隧道卡片网格 */}
-        {tunnels.length > 0 ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
-            {tunnels.map((tunnel) => {
+        {isAdmin && (
+          <Button
+            size="sm"
+            color="primary"
+            onPress={handleAdd}
+            className="self-end sm:self-auto flex-shrink-0 font-medium"
+            startContent={
+              <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                <path d="M12 5v14M5 12h14" strokeLinecap="round" />
+              </svg>
+            }
+          >
+            新增隧道
+          </Button>
+        )}
+      </div>
+
+      {/* 隧道卡片网格 */}
+      {tunnels.length === 0 ? (
+        <Card className="fz-card">
+          <CardBody className="text-center py-14">
+            <div className="flex flex-col items-center gap-4">
+              <div className="w-14 h-14 fz-cell flex items-center justify-center">
+                <svg className="w-7 h-7 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.6} d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
+                </svg>
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-foreground">{isAdmin ? '暂无隧道配置' : '暂无可用隧道'}</h3>
+                <p className="text-default-500 text-sm mt-1">
+                  {isAdmin ? '将已添加的节点串接为端口转发或加密隧道' : '当前账号暂未分配可用隧道，请联系管理员分配'}
+                </p>
+              </div>
+              {isAdmin && (
+                <Button size="sm" color="primary" onPress={handleAdd}>
+                  立即新增隧道
+                </Button>
+              )}
+            </div>
+          </CardBody>
+        </Card>
+      ) : filteredTunnels.length === 0 ? (
+        <Card className="fz-card">
+          <CardBody className="text-center py-12">
+            <div className="flex flex-col items-center gap-3">
+              <p className="text-sm font-medium text-foreground">没有符合筛选条件的隧道</p>
+              <p className="text-xs text-default-500">可调整关键词或切换上方筛选条件</p>
+              {hasFilter && (
+                <Button
+                  size="sm"
+                  variant="flat"
+                  onPress={() => {
+                    setTypeFilter('all');
+                    setSearchQuery('');
+                  }}
+                >
+                  清空筛选
+                </Button>
+              )}
+            </div>
+          </CardBody>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+          {filteredTunnels.map((tunnel) => {
               const typeDisplay = getTypeDisplay(tunnel.type);
               const isNodePausedLocal = (id: number) => Boolean(nodes.find(n => n.id === id)?.paused);
               const tunnelNodeIds = Array.from(new Set([
@@ -695,47 +832,33 @@ export default function TunnelPage() {
                   
                   <CardBody className="pt-0 pb-3">
                     <div className="space-y-3">
-                      {/* 拓扑结构（仅管理员可见，普通用户隐藏入口/几跳/出口） */}
+                      {/* 拓扑结构（中性信息格，避免与状态/告警色冲突） */}
                       {isAdmin && (
                         <div className="pt-2 border-t border-divider">
-                          <div className="flex items-center justify-center gap-2 text-xs">
-                            {/* 入口节点 */}
-                            <div className="inline-flex items-center justify-center gap-1 px-2.5 py-1 bg-primary-50 dark:bg-primary-100/20 rounded-full whitespace-nowrap flex-shrink-0 leading-none">
-                              <svg className="w-3 h-3 text-primary-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
-                                <path fillRule="evenodd" d="M3 4a1 1 0 011-1h12a1 1 0 011 1v12a1 1 0 01-1 1H4a1 1 0 01-1-1V4zm2 2v8h10V6H5z" clipRule="evenodd" />
-                              </svg>
-                              <span className="font-semibold text-primary-700 dark:text-primary-400 leading-none">
-                                {tunnel.inNodeId?.length || 0}入口
+                          <div className="flex items-center justify-center gap-1.5 text-xs">
+                            <div className="fz-cell inline-flex items-center justify-center gap-1 px-2.5 py-1 whitespace-nowrap flex-shrink-0 leading-none">
+                              <span className="font-semibold text-foreground leading-none tabular-nums">
+                                {tunnel.inNodeId?.length || 0} 入口
                               </span>
                             </div>
 
-                            {/* 箭头 */}
-                            <svg className="w-4 h-4 shrink-0 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <svg className="w-3.5 h-3.5 shrink-0 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
                             </svg>
-                            
-                            {/* 转发链 */}
-                            <div className="inline-flex items-center justify-center gap-1 px-2.5 py-1 bg-secondary-50 dark:bg-secondary-100/20 rounded-full whitespace-nowrap flex-shrink-0 leading-none">
-                              <svg className="w-3 h-3 text-secondary-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
-                                <path fillRule="evenodd" d="M12.586 4.586a2 2 0 112.828 2.828l-3 3a2 2 0 01-2.828 0 1 1 0 00-1.414 1.414 4 4 0 005.656 0l3-3a4 4 0 00-5.656-5.656l-1.5 1.5a1 1 0 101.414 1.414l1.5-1.5zm-5 5a2 2 0 012.828 0 1 1 0 101.414-1.414 4 4 0 00-5.656 0l-3 3a4 4 0 105.656 5.656l1.5-1.5a1 1 0 10-1.414-1.414l-1.5 1.5a2 2 0 11-2.828-2.828l3-3z" clipRule="evenodd" />
-                              </svg>
-                              <span className="font-semibold text-secondary-700 dark:text-secondary-400 leading-none">
-                                {tunnel.type === 2 ? (tunnel.chainNodes?.length || 0) : 0}跳
+
+                            <div className="fz-cell inline-flex items-center justify-center gap-1 px-2.5 py-1 whitespace-nowrap flex-shrink-0 leading-none">
+                              <span className="font-semibold text-foreground leading-none tabular-nums">
+                                {tunnel.type === 2 ? (tunnel.chainNodes?.length || 0) : 0} 跳
                               </span>
                             </div>
 
-                            {/* 箭头 */}
-                            <svg className="w-4 h-4 shrink-0 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <svg className="w-3.5 h-3.5 shrink-0 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
                             </svg>
-                            
-                            {/* 出口节点 */}
-                            <div className="inline-flex items-center justify-center gap-1 px-2.5 py-1 bg-success-50 dark:bg-success-100/20 rounded-full whitespace-nowrap flex-shrink-0 leading-none">
-                              <svg className="w-3 h-3 text-success-600 flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
-                                <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-8.707l-3-3a1 1 0 00-1.414 0l-3 3a1 1 0 001.414 1.414L9 9.414V13a1 1 0 102 0V9.414l1.293 1.293a1 1 0 001.414-1.414z" clipRule="evenodd" />
-                              </svg>
-                              <span className="font-semibold text-success-700 dark:text-success-400 leading-none">
-                                {tunnel.type === 2 ? (tunnel.outNodeId?.length || 0) : (tunnel.inNodeId?.length || 0)}出口
+
+                            <div className="fz-cell inline-flex items-center justify-center gap-1 px-2.5 py-1 whitespace-nowrap flex-shrink-0 leading-none">
+                              <span className="font-semibold text-foreground leading-none tabular-nums">
+                                {tunnel.type === 2 ? (tunnel.outNodeId?.length || 0) : (tunnel.inNodeId?.length || 0)} 出口
                               </span>
                             </div>
                           </div>
@@ -744,67 +867,68 @@ export default function TunnelPage() {
 
                       {/* 流量配置 */}
                       <div className={`grid grid-cols-2 gap-2 ${isAdmin ? '' : 'pt-2 border-t border-divider'}`}>
-                        <div className="flex flex-col items-center justify-center text-center py-2 px-1.5 bg-default-50 dark:bg-default-100/30 rounded">
-                          <div className="text-xs text-default-500 leading-tight">流量计算</div>
-                          <div className="text-sm font-semibold text-foreground mt-1 leading-tight">
+                        <div className="fz-cell flex flex-col items-center justify-center text-center py-2 px-1.5">
+                          <div className="text-[11px] text-default-500 leading-tight">流量计算</div>
+                          <div className="text-xs font-semibold text-foreground mt-1 leading-tight">
                             {getFlowDisplay(tunnel.flow)}
                           </div>
                         </div>
-                        <div className="flex flex-col items-center justify-center text-center py-2 px-1.5 bg-default-50 dark:bg-default-100/30 rounded">
-                          <div className="text-xs text-default-500 leading-tight">流量倍率</div>
-                          <div className="text-sm font-semibold text-foreground mt-1 leading-tight">
+                        <div className="fz-cell flex flex-col items-center justify-center text-center py-2 px-1.5">
+                          <div className="text-[11px] text-default-500 leading-tight">流量倍率</div>
+                          <div className="text-xs font-semibold text-foreground mt-1 leading-tight tabular-nums">
                             {tunnel.trafficRatio}x
                           </div>
                         </div>
                       </div>
                     </div>
                     
-                    {/* 操作按钮（仅管理员可见，普通用户隐藏编辑/诊断/删除） */}
+                    {/* 操作按钮（编辑 + 诊断 + 更多菜单收拢删除） */}
                     {isAdmin && (
-                      <div className="flex gap-1.5 mt-3">
+                      <div className="flex items-center gap-1.5 mt-3">
                         <Button
                           size="sm"
                           variant="flat"
-                          color="primary"
+                          color="default"
                           onPress={() => handleEdit(tunnel)}
-                          className="flex-1 min-h-8"
-                          startContent={
-                            <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
-                              <path d="M13.586 3.586a2 2 0 112.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793L3 14.172V17h2.828l8.38-8.379-2.83-2.828z" />
-                            </svg>
-                          }
+                          className="flex-1 min-h-8 min-w-0"
                         >
                           编辑
                         </Button>
                         <Button
                           size="sm"
                           variant="flat"
-                          color="warning"
+                          color="primary"
                           onPress={() => handleDiagnose(tunnel)}
-                          className="flex-1 min-h-8"
-                          startContent={
-                            <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
-                              <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
-                            </svg>
-                          }
+                          className="flex-1 min-h-8 min-w-0"
                         >
                           诊断
                         </Button>
-                        <Button
-                          size="sm"
-                          variant="flat"
-                          color="danger"
-                          onPress={() => handleDelete(tunnel)}
-                          className="flex-1 min-h-8"
-                          startContent={
-                            <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
-                              <path fillRule="evenodd" d="M9 2a1 1 0 000 2h2a1 1 0 100-2H9z" clipRule="evenodd" />
-                              <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8 7a1 1 0 012 0v4a1 1 0 11-2 0V7zM12 7a1 1 0 012 0v4a1 1 0 11-2 0V7z" clipRule="evenodd" />
-                            </svg>
-                          }
-                        >
-                          删除
-                        </Button>
+                        <Dropdown placement="bottom-end">
+                          <DropdownTrigger>
+                            <Button
+                              isIconOnly
+                              size="sm"
+                              variant="flat"
+                              color="default"
+                              aria-label={`隧道 ${tunnel.name} 更多操作`}
+                              className="min-w-8 w-8 min-h-8 flex-shrink-0"
+                            >
+                              <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
+                                <path d="M6 10a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm5.5 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm4 1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
+                              </svg>
+                            </Button>
+                          </DropdownTrigger>
+                          <DropdownMenu
+                            aria-label="隧道操作菜单"
+                            onAction={(key) => {
+                              if (key === 'delete') handleDelete(tunnel);
+                            }}
+                          >
+                            <DropdownItem key="delete" color="danger" className="text-danger">
+                              删除隧道
+                            </DropdownItem>
+                          </DropdownMenu>
+                        </Dropdown>
                       </div>
                     )}
 
@@ -819,25 +943,6 @@ export default function TunnelPage() {
               );
             })}
           </div>
-        ) : (
-          /* 空状态 */
-          <Card className="fz-card">
-            <CardBody className="text-center py-16">
-              <div className="flex flex-col items-center gap-4">
-                <div className="w-16 h-16 bg-default-100 rounded-full flex items-center justify-center">
-                  <svg className="w-8 h-8 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8.111 16.404a5.5 5.5 0 017.778 0M12 20h.01m-7.08-7.071c3.904-3.905 10.236-3.905 14.141 0M1.394 9.393c5.857-5.857 15.355-5.857 21.213 0" />
-                  </svg>
-                </div>
-                <div>
-                  <h3 className="text-lg font-semibold text-foreground">{isAdmin ? '暂无隧道配置' : '暂无可用隧道'}</h3>
-                  <p className="text-default-500 text-sm mt-1">
-                    {isAdmin ? '还没有创建任何隧道配置，点击上方按钮开始创建' : '当前账号暂未分配可用隧道，请联系管理员分配'}
-                  </p>
-                </div>
-              </div>
-            </CardBody>
-          </Card>
         )}
 
         {/* 新增/编辑模态框 */}

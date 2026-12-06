@@ -369,8 +369,9 @@ export default function AdminLayout({
           )}
           {!isMobile && (
             <button
+              type="button"
               aria-label={isCollapsed ? '展开侧栏' : '收起侧栏'}
-              className="w-7 h-7 flex items-center justify-center flex-shrink-0 text-default-500 hover:text-foreground hover:bg-[var(--fz-fill-2)] transition-colors cursor-pointer"
+              className="w-8 h-8 flex items-center justify-center flex-shrink-0 text-default-500 hover:text-foreground hover:bg-[var(--fz-fill-2)] transition-colors cursor-pointer"
               style={{ borderRadius: 'var(--fz-r-btn)' }}
               title={isCollapsed ? '展开侧栏' : '收起侧栏'}
               onClick={toggleCollapsed}
@@ -458,7 +459,7 @@ export default function AdminLayout({
                   <button
                     ref={userMenuBtnRef}
                     data-open={userMenuOpen}
-                    className="fz-user-trigger h-9 min-w-[118px] pl-1.5 pr-2.5 flex items-center justify-between gap-2 text-xs font-medium text-foreground outline-none transition-all cursor-pointer"
+                    className="fz-user-trigger h-9 min-w-[118px] pl-1.5 pr-2.5 flex items-center justify-between gap-2 text-xs font-medium text-foreground transition-all cursor-pointer"
                   >
                     <span className="flex items-center gap-2 min-w-0">
                       <span className="fz-avatar-solid w-6 h-6 text-[11px] font-bold uppercase">

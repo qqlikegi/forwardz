@@ -143,7 +143,7 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
             type="button"
             aria-label="切换界面主题"
             title={`当前主题：${themeMeta.name}`}
-            className={`fz-theme-trigger inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-foreground outline-none transition-colors cursor-pointer ${className}`}
+            className={`fz-theme-trigger inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-foreground transition-colors cursor-pointer ${className}`}
           >
             <ThemeGlyph id={themeMeta.id} size={14} color={themeMeta.swatch[2]} />
             <span>{themeMeta.shortName}</span>

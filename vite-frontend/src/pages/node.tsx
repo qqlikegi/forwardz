@@ -1,6 +1,7 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
+import { Dropdown, DropdownTrigger, DropdownMenu, DropdownItem } from "@heroui/dropdown";
 import { Input } from "@heroui/input";
 import { Textarea } from "@heroui/input";
 import { Modal, ModalContent, ModalHeader, ModalBody, ModalFooter } from "@heroui/modal";
@@ -149,6 +150,10 @@ export default function NodePage() {
   const [pauseHour, setPauseHour] = useState('00');
   const [pauseMinute, setPauseMinute] = useState('00');
   const [pauseSubmitting, setPauseSubmitting] = useState(false);
+
+  // 搜索与状态筛选
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline' | 'paused'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   
   const websocketRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -778,53 +783,146 @@ export default function NodePage() {
     setErrors({});
   };
 
+  const nodeCounts = useMemo(() => {
+    const online = nodeList.filter((n) => n.connectionStatus === 'online').length;
+    const offline = nodeList.length - online;
+    const paused = nodeList.filter((n) => Boolean(n.paused)).length;
+    return { all: nodeList.length, online, offline, paused };
+  }, [nodeList]);
+
+  const filteredNodes = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return nodeList.filter((n) => {
+      if (statusFilter === 'online' && n.connectionStatus !== 'online') return false;
+      if (statusFilter === 'offline' && n.connectionStatus === 'online') return false;
+      if (statusFilter === 'paused' && !n.paused) return false;
+      if (q) {
+        const hit =
+          n.name.toLowerCase().includes(q) ||
+          (n.serverIp || '').toLowerCase().includes(q) ||
+          (n.ip || '').toLowerCase().includes(q);
+        if (!hit) return false;
+      }
+      return true;
+    });
+  }, [nodeList, statusFilter, searchQuery]);
+
+  const hasFilter = statusFilter !== 'all' || searchQuery.trim().length > 0;
+
   return (
-    
-      <div className="px-3 lg:px-6 py-8">
-        {/* 页面头部 */}
-        <div className="flex items-center justify-between mb-6">
-        <div className="flex-1">
+    <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
+      {/* 紧凑工作栏：状态分段筛选 + 搜索 + 新增节点 */}
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+        <div className="flex items-center gap-2 flex-wrap min-w-0">
+          <div className="fz-segment flex-shrink-0" role="group" aria-label="节点状态筛选">
+            {(
+              [
+                { key: 'all', label: `全部 ${nodeCounts.all}` },
+                { key: 'online', label: `在线 ${nodeCounts.online}` },
+                { key: 'offline', label: `离线 ${nodeCounts.offline}` },
+                ...(nodeCounts.paused > 0 ? [{ key: 'paused', label: `暂停 ${nodeCounts.paused}` }] : []),
+              ] as Array<{ key: 'all' | 'online' | 'offline' | 'paused'; label: string }>
+            ).map((tab) => {
+              const active = statusFilter === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  data-active={active}
+                  aria-pressed={active}
+                  className="cursor-pointer whitespace-nowrap"
+                  onClick={() => setStatusFilter(tab.key)}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
+          </div>
+          <Input
+            size="sm"
+            isClearable
+            value={searchQuery}
+            onValueChange={setSearchQuery}
+            onClear={() => setSearchQuery('')}
+            placeholder="搜索节点名 / IP..."
+            aria-label="搜索节点"
+            className="w-full sm:w-56"
+            classNames={{ inputWrapper: "h-8 min-h-8" }}
+            startContent={
+              <svg className="w-3.5 h-3.5 text-default-400 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                <circle cx="11" cy="11" r="7" />
+                <path d="m20 20-3.5-3.5" strokeLinecap="round" />
+              </svg>
+            }
+          />
         </div>
 
         <Button
-              size="sm"
-              variant="flat"
-              color="primary"
-              onPress={handleAdd}
-             
-            >
-              新增
-            </Button>
-     
-        </div>
+          size="sm"
+          color="primary"
+          onPress={handleAdd}
+          className="self-end sm:self-auto flex-shrink-0 font-medium"
+          startContent={
+            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+              <path d="M12 5v14M5 12h14" strokeLinecap="round" />
+            </svg>
+          }
+        >
+          新增节点
+        </Button>
+      </div>
 
-        {/* 节点列表 */}
-        {loading ? (
-          <div className="flex items-center justify-center h-64">
-            <div className="flex items-center gap-3">
-              <Spinner size="sm" />
-              <span className="text-default-600">正在加载...</span>
-            </div>
+      {/* 节点列表 */}
+      {loading ? (
+        <div className="flex items-center justify-center h-64">
+          <div className="flex items-center gap-3">
+            <Spinner size="sm" />
+            <span className="text-default-600">正在加载...</span>
           </div>
-        ) : nodeList.length === 0 ? (
-          <Card className="fz-card">
-            <CardBody className="text-center py-16">
-              <div className="flex flex-col items-center gap-4">
-                <div className="w-16 h-16 bg-default-100 rounded-full flex items-center justify-center">
-                  <svg className="w-8 h-8 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M5 12h14M5 12l4-4m-4 4l4 4" />
-                  </svg>
-                </div>
-                <div>
-                  <h3 className="text-lg font-semibold text-foreground">暂无节点配置</h3>
-                  <p className="text-default-500 text-sm mt-1">还没有创建任何节点配置，点击上方按钮开始创建</p>
-                </div>
+        </div>
+      ) : nodeList.length === 0 ? (
+        <Card className="fz-card">
+          <CardBody className="text-center py-14">
+            <div className="flex flex-col items-center gap-4">
+              <div className="w-14 h-14 fz-cell flex items-center justify-center">
+                <svg className="w-7 h-7 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.6} d="M5 12h14M5 12l4-4m-4 4l4 4" />
+                </svg>
               </div>
-            </CardBody>
-          </Card>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-            {nodeList.map((node) => (
+              <div>
+                <h3 className="text-base font-semibold text-foreground">暂无节点配置</h3>
+                <p className="text-default-500 text-sm mt-1">添加一台或多台 VPS 作为转发入口、中转或出口节点</p>
+              </div>
+              <Button size="sm" color="primary" onPress={handleAdd}>
+                立即新增节点
+              </Button>
+            </div>
+          </CardBody>
+        </Card>
+      ) : filteredNodes.length === 0 ? (
+        <Card className="fz-card">
+          <CardBody className="text-center py-12">
+            <div className="flex flex-col items-center gap-3">
+              <p className="text-sm font-medium text-foreground">没有符合筛选条件的节点</p>
+              <p className="text-xs text-default-500">可调整关键词或切换上方状态标签</p>
+              {hasFilter && (
+                <Button
+                  size="sm"
+                  variant="flat"
+                  onPress={() => {
+                    setStatusFilter('all');
+                    setSearchQuery('');
+                  }}
+                >
+                  清空筛选
+                </Button>
+              )}
+            </div>
+          </CardBody>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
+          {filteredNodes.map((node) => (
               <Card 
                 key={node.id} 
                 className="fz-card"
@@ -946,18 +1044,18 @@ export default function NodePage() {
                     )}
 
                     <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="flex flex-col items-center justify-center text-center p-2 bg-default-50 dark:bg-default-100 rounded">
-                        <div className="text-default-600 leading-tight">上传</div>
-                        <div className="font-mono mt-1 leading-tight">
+                      <div className="fz-cell flex flex-col items-center justify-center text-center p-2">
+                        <div className="text-[11px] text-default-500 leading-tight">上传速度</div>
+                        <div className="font-mono font-medium text-foreground mt-1 leading-tight">
                           {node.connectionStatus === 'online' && node.systemInfo 
                             ? formatSpeed(node.systemInfo.uploadSpeed) 
                             : '-'
                           }
                         </div>
                       </div>
-                      <div className="flex flex-col items-center justify-center text-center p-2 bg-default-50 dark:bg-default-100 rounded">
-                        <div className="text-default-600 leading-tight">下载</div>
-                        <div className="font-mono mt-1 leading-tight">
+                      <div className="fz-cell flex flex-col items-center justify-center text-center p-2">
+                        <div className="text-[11px] text-default-500 leading-tight">下载速度</div>
+                        <div className="font-mono font-medium text-foreground mt-1 leading-tight">
                           {node.connectionStatus === 'online' && node.systemInfo 
                             ? formatSpeed(node.systemInfo.downloadSpeed) 
                             : '-'
@@ -966,20 +1064,24 @@ export default function NodePage() {
                       </div>
                     </div>
 
-                    {/* 流量统计 */}
+                    {/* 流量统计（统一中性卡片质感，仅箭头保留方向语义色） */}
                     <div className="grid grid-cols-2 gap-2 text-xs">
-                      <div className="flex flex-col items-center justify-center text-center p-2 bg-primary-50 dark:bg-primary-100/20 rounded border border-primary-200 dark:border-primary-300/20">
-                        <div className="text-primary-600 dark:text-primary-400 leading-tight">↑ 上行流量</div>
-                        <div className="font-mono text-primary-700 dark:text-primary-300 mt-1 leading-tight">
+                      <div className="fz-cell flex flex-col items-center justify-center text-center p-2">
+                        <div className="text-[11px] text-default-500 leading-tight">
+                          <span className="text-primary font-semibold">↑</span> 上行流量
+                        </div>
+                        <div className="font-mono font-semibold text-foreground mt-1 leading-tight">
                           {node.connectionStatus === 'online' && node.systemInfo 
                             ? formatTraffic(node.systemInfo.uploadTraffic) 
                             : '-'
                           }
                         </div>
                       </div>
-                      <div className="flex flex-col items-center justify-center text-center p-2 bg-success-50 dark:bg-success-100/20 rounded border border-success-200 dark:border-success-300/20">
-                        <div className="text-success-600 dark:text-success-400 leading-tight">↓ 下行流量</div>
-                        <div className="font-mono text-success-700 dark:text-success-300 mt-1 leading-tight">
+                      <div className="fz-cell flex flex-col items-center justify-center text-center p-2">
+                        <div className="text-[11px] text-default-500 leading-tight">
+                          <span className="text-success font-semibold">↓</span> 下行流量
+                        </div>
+                        <div className="font-mono font-semibold text-foreground mt-1 leading-tight">
                           {node.connectionStatus === 'online' && node.systemInfo 
                             ? formatTraffic(node.systemInfo.downloadTraffic) 
                             : '-'
@@ -989,61 +1091,70 @@ export default function NodePage() {
                     </div>
                   </div>
 
-                  {/* 操作按钮 */}
-                  <div className="mt-auto space-y-1.5">
-                    <div className="flex gap-1.5">
-                      <Button
-                        size="sm"
-                        variant="flat"
-                        color="success"
-                        onPress={() => handleCopyInstallCommand(node)}
-                        isLoading={node.copyLoading}
-                        className="flex-1 min-h-8 min-w-0 px-2"
-                      >
-                        安装
-                      </Button>
-                      {node.paused ? (
-                        <Button
-                          size="sm"
-                          variant="flat"
-                          color="secondary"
-                          onPress={() => handleResumeNode(node)}
-                          isLoading={node.pauseLoading}
-                          className="flex-1 min-h-8 min-w-0 px-2"
-                        >
-                          恢复
-                        </Button>
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant="flat"
-                          color="warning"
-                          onPress={() => handleOpenPauseModal(node)}
-                          isLoading={node.pauseLoading}
-                          className="flex-1 min-h-8 min-w-0 px-2"
-                        >
-                          暂停
-                        </Button>
-                      )}
+                  {/* 操作按钮（主次分明：编辑 + 暂停/恢复 + 更多菜单收拢安装与高危删除） */}
+                  <div className="mt-auto pt-1 flex items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="flat"
+                      color="default"
+                      onPress={() => handleEdit(node)}
+                      className="flex-1 min-h-8 min-w-0 px-2"
+                    >
+                      编辑
+                    </Button>
+                    {node.paused ? (
                       <Button
                         size="sm"
                         variant="flat"
                         color="primary"
-                        onPress={() => handleEdit(node)}
+                        onPress={() => handleResumeNode(node)}
+                        isLoading={node.pauseLoading}
                         className="flex-1 min-h-8 min-w-0 px-2"
                       >
-                        编辑
+                        恢复
                       </Button>
+                    ) : (
                       <Button
                         size="sm"
                         variant="flat"
-                        color="danger"
-                        onPress={() => handleDelete(node)}
+                        color="warning"
+                        onPress={() => handleOpenPauseModal(node)}
+                        isLoading={node.pauseLoading}
                         className="flex-1 min-h-8 min-w-0 px-2"
                       >
-                        删除
+                        暂停
                       </Button>
-                    </div>
+                    )}
+                    <Dropdown placement="bottom-end">
+                      <DropdownTrigger>
+                        <Button
+                          isIconOnly
+                          size="sm"
+                          variant="flat"
+                          color="default"
+                          aria-label={`节点 ${node.name} 更多操作`}
+                          className="min-w-8 w-8 min-h-8 flex-shrink-0"
+                        >
+                          <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
+                            <path d="M6 10a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm5.5 0a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0Zm4 1.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
+                          </svg>
+                        </Button>
+                      </DropdownTrigger>
+                      <DropdownMenu
+                        aria-label="节点操作菜单"
+                        onAction={(key) => {
+                          if (key === 'install') handleCopyInstallCommand(node);
+                          else if (key === 'delete') handleDelete(node);
+                        }}
+                      >
+                        <DropdownItem key="install">
+                          复制安装命令
+                        </DropdownItem>
+                        <DropdownItem key="delete" color="danger" className="text-danger">
+                          删除节点
+                        </DropdownItem>
+                      </DropdownMenu>
+                    </Dropdown>
                   </div>
                 </CardBody>
               </Card>
