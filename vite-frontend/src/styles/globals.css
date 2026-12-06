@@ -130,11 +130,11 @@ html[data-fz-theme="ceramic"] {
   --fz-text: #18181b;
   --fz-secondary: #52525b;
   --fz-muted: #686870;
-  --fz-hairline: #e4e4de;
-  --fz-hairline-strong: #d2d2ca;
+  --fz-hairline: #cfcfc6;
+  --fz-hairline-strong: #b3b3a8;
 
   --fz-fill: rgba(24, 24, 27, 0.065);
-  --fz-fill-2: #f5f5f1;
+  --fz-fill-2: #ecece5;
   --fz-fill-hover: rgba(24, 24, 27, 0.1);
   --fz-surface: #ffffff;
 
@@ -153,7 +153,7 @@ html[data-fz-theme="ceramic"] {
 
   --fz-selected: #ffffff;
   --fz-selected-text: #18181b;
-  --fz-selected-shadow: 0 1px 2px rgba(24, 24, 27, 0.08), inset 0 0 0 1px #e4e4de;
+  --fz-selected-shadow: 0 1px 2px rgba(24, 24, 27, 0.1), inset 0 0 0 1px #c2c2b8;
 
   --fz-btn-pri-bg: #18181b;
   --fz-btn-pri-text: #ffffff;
@@ -203,11 +203,11 @@ html[data-fz-theme="obsidian"] {
   --fz-text: #eef0f4;
   --fz-secondary: #a0a7b5;
   --fz-muted: #8d96aa;
-  --fz-hairline: rgba(255, 255, 255, 0.085);
-  --fz-hairline-strong: rgba(255, 255, 255, 0.16);
+  --fz-hairline: rgba(255, 255, 255, 0.13);
+  --fz-hairline-strong: rgba(255, 255, 255, 0.24);
 
-  --fz-fill: rgba(255, 255, 255, 0.075);
-  --fz-fill-2: rgba(255, 255, 255, 0.036);
+  --fz-fill: rgba(255, 255, 255, 0.085);
+  --fz-fill-2: rgba(255, 255, 255, 0.055);
   --fz-fill-hover: rgba(255, 255, 255, 0.12);
   --fz-surface: #13161e;
 
@@ -224,9 +224,9 @@ html[data-fz-theme="obsidian"] {
   --fz-float-bg: rgba(20, 23, 32, 0.92);
   --fz-float-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 16px 40px -14px rgba(0, 0, 0, 0.85);
 
-  --fz-selected: rgba(255, 255, 255, 0.085);
+  --fz-selected: rgba(255, 255, 255, 0.1);
   --fz-selected-text: #ffffff;
-  --fz-selected-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --fz-selected-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16), 0 1px 2px rgba(0, 0, 0, 0.35);
 
   --fz-btn-pri-bg: #eef0f4;
   --fz-btn-pri-text: #0a0b0f;
@@ -275,11 +275,11 @@ html[data-fz-theme="amber"] {
   --fz-text: #f3f4f6;
   --fz-secondary: #9ca3af;
   --fz-muted: #8f96a3;
-  --fz-hairline: rgba(255, 255, 255, 0.08);
-  --fz-hairline-strong: rgba(245, 158, 11, 0.36);
+  --fz-hairline: rgba(255, 255, 255, 0.125);
+  --fz-hairline-strong: rgba(245, 158, 11, 0.44);
 
-  --fz-fill: rgba(245, 158, 11, 0.11);
-  --fz-fill-2: rgba(255, 255, 255, 0.032);
+  --fz-fill: rgba(245, 158, 11, 0.12);
+  --fz-fill-2: rgba(255, 255, 255, 0.052);
   --fz-fill-hover: rgba(245, 158, 11, 0.18);
   --fz-surface: #14161b;
 
@@ -430,7 +430,7 @@ html[data-fz-theme="amber"] .fz-nav-item[data-active="true"] svg {
 /* 主题切换器 */
 .fz-theme-segment {
   background: var(--fz-fill-2);
-  border: 1px solid var(--fz-hairline);
+  border: 1px solid var(--fz-hairline-strong);
   border-radius: var(--fz-r-btn);
 }
 .fz-theme-seg-btn {
@@ -557,7 +557,7 @@ html[data-fz-theme="amber"] .fz-avatar-solid {
   padding: 3px;
   border-radius: var(--fz-r-btn);
   background: var(--fz-fill-2);
-  border: 1px solid var(--fz-hairline);
+  border: 1px solid var(--fz-hairline-strong);
 }
 .fz-segment > button {
   height: 24px;
