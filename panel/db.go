@@ -130,8 +130,19 @@ type Node struct {
 	InterfaceName *string `json:"interfaceName"`
 	TCPListenAddr string  `json:"tcpListenAddr"`
 	UDPListenAddr string  `json:"udpListenAddr"`
-	Paused        bool    `json:"paused"`
-	PausedUntil   *int64  `json:"pausedUntil"`
+	Paused        bool            `json:"paused"`
+	PausedUntil   *int64          `json:"pausedUntil"`
+	SystemInfo    *NodeSystemInfo `json:"systemInfo"`
+}
+
+type NodeSystemInfo struct {
+	CPUUsage        float64 `json:"cpuUsage"`
+	MemoryUsage     float64 `json:"memoryUsage"`
+	UploadTraffic   int64   `json:"uploadTraffic"`
+	DownloadTraffic int64   `json:"downloadTraffic"`
+	UploadSpeed     float64 `json:"uploadSpeed"`
+	DownloadSpeed   float64 `json:"downloadSpeed"`
+	Uptime          int64   `json:"uptime"`
 }
 
 const nodeCols = "id, created_time, updated_time, status, name, secret, server_ip, version, port, http, tls, socks, interface_name, tcp_listen_addr, udp_listen_addr"

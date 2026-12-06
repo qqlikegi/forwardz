@@ -97,6 +97,77 @@ interface Node {
   pauseLoading?: boolean;
 }
 
+type NodeSystemInfoSnapshot = NonNullable<Node['systemInfo']>;
+
+const NODE_TELEMETRY_CACHE_KEY = 'fz_node_telemetry_cache_v1';
+
+function normalizeSystemInfo(raw: any): NodeSystemInfoSnapshot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const cpuUsage = Number(raw.cpuUsage ?? raw.cpu_usage);
+  const memoryUsage = Number(raw.memoryUsage ?? raw.memory_usage);
+  const uploadTraffic = Number(raw.uploadTraffic ?? raw.bytes_transmitted);
+  const downloadTraffic = Number(raw.downloadTraffic ?? raw.bytes_received);
+  const uploadSpeed = Number(raw.uploadSpeed ?? raw.upload_speed ?? 0);
+  const downloadSpeed = Number(raw.downloadSpeed ?? raw.download_speed ?? 0);
+  const uptime = Number(raw.uptime);
+
+  if (
+    !Number.isFinite(cpuUsage) &&
+    !Number.isFinite(memoryUsage) &&
+    !Number.isFinite(uploadTraffic) &&
+    !Number.isFinite(downloadTraffic) &&
+    !Number.isFinite(uptime)
+  ) {
+    return null;
+  }
+
+  return {
+    cpuUsage: Number.isFinite(cpuUsage) ? cpuUsage : 0,
+    memoryUsage: Number.isFinite(memoryUsage) ? memoryUsage : 0,
+    uploadTraffic: Number.isFinite(uploadTraffic) ? uploadTraffic : 0,
+    downloadTraffic: Number.isFinite(downloadTraffic) ? downloadTraffic : 0,
+    uploadSpeed: Number.isFinite(uploadSpeed) ? uploadSpeed : 0,
+    downloadSpeed: Number.isFinite(downloadSpeed) ? downloadSpeed : 0,
+    uptime: Number.isFinite(uptime) ? uptime : 0,
+  };
+}
+
+function loadTelemetryCache(): Record<number, NodeSystemInfoSnapshot> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(NODE_TELEMETRY_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const result: Record<number, NodeSystemInfoSnapshot> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const id = Number(k);
+      const info = normalizeSystemInfo(v);
+      if (Number.isInteger(id) && id > 0 && info) {
+        result[id] = info;
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function writeTelemetryCache(cache: Record<number, NodeSystemInfoSnapshot>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(NODE_TELEMETRY_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // 忽略本地缓存写入受限
+  }
+}
+
+function saveTelemetryEntry(nodeId: number, info: NodeSystemInfoSnapshot): void {
+  const cache = loadTelemetryCache();
+  cache[nodeId] = info;
+  writeTelemetryCache(cache);
+}
+
 interface NodeForm {
   id: number | null;
   name: string;
@@ -150,9 +221,8 @@ export default function NodePage() {
   const [pauseMinute, setPauseMinute] = useState('00');
   const [pauseSubmitting, setPauseSubmitting] = useState(false);
 
-  // 搜索与状态筛选
+  // 状态筛选
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline' | 'paused'>('all');
-  const [searchQuery, setSearchQuery] = useState('');
   
   const websocketRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
@@ -183,19 +253,37 @@ export default function NodePage() {
 
   // 加载节点列表
   const loadNodes = async () => {
-    setLoading(true);
+    if (nodeList.length === 0) {
+      setLoading(true);
+    }
     try {
       const res = await getNodeList();
       if (res.code === 0) {
-        setNodeList(res.data.map((node: any) => ({
-          ...node,
-          paused: !!node.paused,
-          pausedUntil: node.pausedUntil ?? null,
-          connectionStatus: node.status === 1 ? 'online' : 'offline',
-          systemInfo: null,
-          copyLoading: false,
-          pauseLoading: false
-        })));
+        const cachedTelemetry = loadTelemetryCache();
+        setNodeList(prev => {
+          const prevMap = new Map(prev.map(item => [item.id, item]));
+          const nextCache: Record<number, NodeSystemInfoSnapshot> = {};
+          const nextList: Node[] = res.data.map((node: any) => {
+            const existing = prevMap.get(node.id);
+            const backendInfo = normalizeSystemInfo(node.systemInfo);
+            const resolvedSystemInfo =
+              existing?.systemInfo ?? backendInfo ?? cachedTelemetry[node.id] ?? null;
+            if (resolvedSystemInfo) {
+              nextCache[node.id] = resolvedSystemInfo;
+            }
+            return {
+              ...node,
+              paused: !!node.paused,
+              pausedUntil: node.pausedUntil ?? null,
+              connectionStatus: node.status === 1 ? 'online' : 'offline',
+              systemInfo: resolvedSystemInfo,
+              copyLoading: false,
+              pauseLoading: false
+            };
+          });
+          writeTelemetryCache(nextCache);
+          return nextList;
+        });
       } else {
         toast.error(res.msg || '加载节点列表失败');
       }
@@ -263,8 +351,7 @@ export default function NodePage() {
         if (node.id == id) {
           return {
             ...node,
-            connectionStatus: messageData === 1 ? 'online' : 'offline',
-            systemInfo: messageData === 0 ? null : node.systemInfo
+            connectionStatus: messageData === 1 ? 'online' : 'offline'
           };
         }
         return node;
@@ -284,13 +371,13 @@ export default function NodePage() {
             const currentDownload = parseInt(systemInfo.bytes_received) || 0;
             const currentUptime = parseInt(systemInfo.uptime) || 0;
             
-            let uploadSpeed = 0;
-            let downloadSpeed = 0;
+            let uploadSpeed = node.systemInfo?.uploadSpeed ?? 0;
+            let downloadSpeed = node.systemInfo?.downloadSpeed ?? 0;
             
             if (node.systemInfo && node.systemInfo.uptime) {
               const timeDiff = currentUptime - node.systemInfo.uptime;
               
-              if (timeDiff > 0 && timeDiff <= 10) {
+              if (timeDiff > 0 && timeDiff <= 30) {
                 const lastUpload = node.systemInfo.uploadTraffic || 0;
                 const lastDownload = node.systemInfo.downloadTraffic || 0;
                 
@@ -307,21 +394,27 @@ export default function NodePage() {
                 if (!downloadReset && downloadDiff >= 0) {
                   downloadSpeed = downloadDiff / timeDiff;
                 }
+              } else if (timeDiff !== 0) {
+                uploadSpeed = 0;
+                downloadSpeed = 0;
               }
             }
+
+            const nextInfo: NodeSystemInfoSnapshot = {
+              cpuUsage: parseFloat(systemInfo.cpu_usage) || 0,
+              memoryUsage: parseFloat(systemInfo.memory_usage) || 0,
+              uploadTraffic: currentUpload,
+              downloadTraffic: currentDownload,
+              uploadSpeed: uploadSpeed,
+              downloadSpeed: downloadSpeed,
+              uptime: currentUptime
+            };
+            saveTelemetryEntry(node.id, nextInfo);
             
             return {
               ...node,
               connectionStatus: 'online',
-              systemInfo: {
-                cpuUsage: parseFloat(systemInfo.cpu_usage) || 0,
-                memoryUsage: parseFloat(systemInfo.memory_usage) || 0,
-                uploadTraffic: currentUpload,
-                downloadTraffic: currentDownload,
-                uploadSpeed: uploadSpeed,
-                downloadSpeed: downloadSpeed,
-                uptime: currentUptime
-              }
+              systemInfo: nextInfo
             };
           } catch (error) {
             return node;
@@ -366,11 +459,7 @@ export default function NodePage() {
       websocketRef.current = null;
     }
     
-    setNodeList(prev => prev.map(node => ({
-      ...node,
-      connectionStatus: 'offline',
-      systemInfo: null
-    })));
+    // 关闭WS时不清空最近记录的监控数据，避免界面闪烁为 NULL
   };
 
 
@@ -790,27 +879,19 @@ export default function NodePage() {
   }, [nodeList]);
 
   const filteredNodes = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
     return nodeList.filter((n) => {
       if (statusFilter === 'online' && n.connectionStatus !== 'online') return false;
       if (statusFilter === 'offline' && n.connectionStatus === 'online') return false;
       if (statusFilter === 'paused' && !n.paused) return false;
-      if (q) {
-        const hit =
-          n.name.toLowerCase().includes(q) ||
-          (n.serverIp || '').toLowerCase().includes(q) ||
-          (n.ip || '').toLowerCase().includes(q);
-        if (!hit) return false;
-      }
       return true;
     });
-  }, [nodeList, statusFilter, searchQuery]);
+  }, [nodeList, statusFilter]);
 
-  const hasFilter = statusFilter !== 'all' || searchQuery.trim().length > 0;
+  const hasFilter = statusFilter !== 'all';
 
   return (
     <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
-      {/* 紧凑工作栏：状态分段筛选 + 搜索 + 新增节点 */}
+      {/* 紧凑工作栏：状态分段筛选 + 新增节点 */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <div className="fz-segment flex-shrink-0" role="group" aria-label="节点状态筛选">
@@ -837,23 +918,6 @@ export default function NodePage() {
               );
             })}
           </div>
-          <Input
-            size="sm"
-            isClearable
-            value={searchQuery}
-            onValueChange={setSearchQuery}
-            onClear={() => setSearchQuery('')}
-            placeholder="搜索节点名 / IP..."
-            aria-label="搜索节点"
-            className="w-full sm:w-56"
-            classNames={{ inputWrapper: "h-8 min-h-8" }}
-            startContent={
-              <svg className="w-3.5 h-3.5 text-default-400 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-                <circle cx="11" cy="11" r="7" />
-                <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-              </svg>
-            }
-          />
         </div>
 
         <Button
@@ -903,17 +967,16 @@ export default function NodePage() {
           <CardBody className="text-center py-12">
             <div className="flex flex-col items-center gap-3">
               <p className="text-sm font-medium text-foreground">没有符合筛选条件的节点</p>
-              <p className="text-xs text-default-500">可调整关键词或切换上方状态标签</p>
+              <p className="text-xs text-default-500">可切换上方状态标签</p>
               {hasFilter && (
                 <Button
                   size="sm"
                   variant="flat"
                   onPress={() => {
                     setStatusFilter('all');
-                    setSearchQuery('');
                   }}
                 >
-                  清空筛选
+                  显示全部节点
                 </Button>
               )}
             </div>
@@ -972,7 +1035,7 @@ export default function NodePage() {
                     <div className="flex justify-between text-sm">
                       <span className="text-default-600">开机时间</span>
                       <span className="text-xs">
-                        {node.connectionStatus === 'online' && node.systemInfo 
+                        {node.systemInfo 
                           ? formatUptime(node.systemInfo.uptime)
                           : '-'
                         }
@@ -1003,16 +1066,16 @@ export default function NodePage() {
                           <div className="flex justify-between text-xs mb-1 leading-none">
                             <span>CPU</span>
                             <span className="font-mono">
-                              {node.connectionStatus === 'online' && node.systemInfo 
+                              {node.systemInfo 
                                 ? `${node.systemInfo.cpuUsage.toFixed(1)}%` 
                                 : '-'
                               }
                             </span>
                           </div>
                           <Progress
-                            value={node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.cpuUsage : 0}
+                            value={node.systemInfo ? node.systemInfo.cpuUsage : 0}
                             color={getProgressColor(
-                              node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.cpuUsage : 0,
+                              node.systemInfo ? node.systemInfo.cpuUsage : 0,
                               node.connectionStatus !== 'online'
                             )}
                             size="sm"
@@ -1023,16 +1086,16 @@ export default function NodePage() {
                           <div className="flex justify-between text-xs mb-1 leading-none">
                             <span>内存</span>
                             <span className="font-mono">
-                              {node.connectionStatus === 'online' && node.systemInfo 
+                              {node.systemInfo 
                                 ? `${node.systemInfo.memoryUsage.toFixed(1)}%` 
                                 : '-'
                               }
                             </span>
                           </div>
                           <Progress
-                            value={node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.memoryUsage : 0}
+                            value={node.systemInfo ? node.systemInfo.memoryUsage : 0}
                             color={getProgressColor(
-                              node.connectionStatus === 'online' && node.systemInfo ? node.systemInfo.memoryUsage : 0,
+                              node.systemInfo ? node.systemInfo.memoryUsage : 0,
                               node.connectionStatus !== 'online'
                             )}
                             size="sm"
@@ -1046,7 +1109,7 @@ export default function NodePage() {
                       <div className="fz-cell flex flex-col items-center justify-center text-center p-2">
                         <div className="text-[11px] text-default-500 leading-tight">上传速度</div>
                         <div className="font-mono font-medium text-foreground mt-1 leading-tight">
-                          {node.connectionStatus === 'online' && node.systemInfo 
+                          {node.systemInfo 
                             ? formatSpeed(node.systemInfo.uploadSpeed) 
                             : '-'
                           }
@@ -1055,7 +1118,7 @@ export default function NodePage() {
                       <div className="fz-cell flex flex-col items-center justify-center text-center p-2">
                         <div className="text-[11px] text-default-500 leading-tight">下载速度</div>
                         <div className="font-mono font-medium text-foreground mt-1 leading-tight">
-                          {node.connectionStatus === 'online' && node.systemInfo 
+                          {node.systemInfo 
                             ? formatSpeed(node.systemInfo.downloadSpeed) 
                             : '-'
                           }
@@ -1070,7 +1133,7 @@ export default function NodePage() {
                           <span className="text-primary font-semibold">↑</span> 上行流量
                         </div>
                         <div className="font-mono font-semibold text-foreground mt-1 leading-tight">
-                          {node.connectionStatus === 'online' && node.systemInfo 
+                          {node.systemInfo 
                             ? formatTraffic(node.systemInfo.uploadTraffic) 
                             : '-'
                           }
@@ -1081,7 +1144,7 @@ export default function NodePage() {
                           <span className="text-success font-semibold">↓</span> 下行流量
                         </div>
                         <div className="font-mono font-semibold text-foreground mt-1 leading-tight">
-                          {node.connectionStatus === 'online' && node.systemInfo 
+                          {node.systemInfo 
                             ? formatTraffic(node.systemInfo.downloadTraffic) 
                             : '-'
                           }

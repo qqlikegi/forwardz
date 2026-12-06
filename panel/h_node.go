@@ -101,6 +101,7 @@ func nodeCreate(c *Ctx) any {
 func nodeList(c *Ctx) any {
 	resumeDuePausedNodes()
 	pausedMap := loadNodePauseMap()
+	telemetryMap := hub.getTelemetryMap()
 	now := nowMs()
 	list, err := queryList(scanNode, "SELECT "+nodeCols+" FROM node ORDER BY status DESC")
 	must(err)
@@ -108,6 +109,7 @@ func nodeList(c *Ctx) any {
 		n.Secret = nil
 		n.Paused = isNodePaused(pausedMap, n.ID, now)
 		n.PausedUntil = nodePausedUntil(pausedMap, n.ID, now)
+		n.SystemInfo = telemetryMap[n.ID]
 	}
 	return ok(list)
 }
@@ -285,6 +287,7 @@ func nodeDelete(c *Ctx) any {
 		delete(pausedMap, id)
 		saveNodePauseMap(pausedMap)
 	}
+	hub.deleteNodeTelemetry(id)
 	return ok()
 }
 

@@ -87,12 +87,15 @@ import {
   handleNodeUpgradeAll,
   handleNodeUpgradeInfo,
   loadFlowReportPolicy,
+  loadNodeTelemetryMap,
   type NodeRouteDeps,
+  type NodeTelemetrySnapshot,
   type NodeUpgradeDeps,
   type NodeUpgradeState,
   normalizeVersion,
   type ReleaseCache,
   resumeDuePausedNodes,
+  saveNodeTelemetryMap,
   type UpgradeStatusKind,
 } from "./routes/node";
 import {
@@ -191,6 +194,9 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   private jwtSecretCache: string | null = null;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly upgradeStates = new Map<number, NodeUpgradeState>();
+  private telemetryCache: Map<number, NodeTelemetrySnapshot> | null = null;
+  private telemetryDirty = false;
+  private lastTelemetryPersistMs = 0;
   private readonly releaseCache: ReleaseCache = { value: null, fetchedAt: 0 };
   private lockTail: Promise<void> = Promise.resolve();
 
@@ -386,6 +392,70 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     };
   }
 
+  private getTelemetryMap(): Map<number, NodeTelemetrySnapshot> {
+    if (!this.telemetryCache) {
+      this.telemetryCache = loadNodeTelemetryMap(this.db);
+    }
+    return this.telemetryCache;
+  }
+
+  private recordTelemetryFrame(nodeId: number, payload: string): void {
+    try {
+      const parsed = JSON.parse(payload) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || parsed.memory_usage === undefined) return;
+      const map = this.getTelemetryMap();
+      const prev = map.get(nodeId);
+      const currentUpload = parseInt(String(parsed.bytes_transmitted ?? "0"), 10) || 0;
+      const currentDownload = parseInt(String(parsed.bytes_received ?? "0"), 10) || 0;
+      const currentUptime = parseInt(String(parsed.uptime ?? "0"), 10) || 0;
+      const cpuRaw = parseFloat(String(parsed.cpu_usage ?? "0"));
+      const memRaw = parseFloat(String(parsed.memory_usage ?? "0"));
+
+      let uploadSpeed = 0;
+      let downloadSpeed = 0;
+      if (prev && prev.uptime > 0) {
+        const timeDiff = currentUptime - prev.uptime;
+        if (timeDiff > 0 && timeDiff <= 30) {
+          if (currentUpload >= prev.uploadTraffic) {
+            uploadSpeed = (currentUpload - prev.uploadTraffic) / timeDiff;
+          }
+          if (currentDownload >= prev.downloadTraffic) {
+            downloadSpeed = (currentDownload - prev.downloadTraffic) / timeDiff;
+          }
+        } else if (timeDiff === 0) {
+          uploadSpeed = prev.uploadSpeed;
+          downloadSpeed = prev.downloadSpeed;
+        }
+      }
+
+      map.set(nodeId, {
+        cpuUsage: Number.isFinite(cpuRaw) ? cpuRaw : prev?.cpuUsage ?? 0,
+        memoryUsage: Number.isFinite(memRaw) ? memRaw : prev?.memoryUsage ?? 0,
+        uploadTraffic: currentUpload,
+        downloadTraffic: currentDownload,
+        uploadSpeed,
+        downloadSpeed,
+        uptime: currentUptime,
+      });
+      this.telemetryDirty = true;
+      const now = Date.now();
+      if (!prev || now - this.lastTelemetryPersistMs >= 60_000) {
+        saveNodeTelemetryMap(this.db, map);
+        this.telemetryDirty = false;
+        this.lastTelemetryPersistMs = now;
+      }
+    } catch {
+      // 忽略畸形监控帧
+    }
+  }
+
+  private flushTelemetryCache(): void {
+    if (!this.telemetryDirty || !this.telemetryCache) return;
+    saveNodeTelemetryMap(this.db, this.telemetryCache);
+    this.telemetryDirty = false;
+    this.lastTelemetryPersistMs = Date.now();
+  }
+
   private nodeDeps(): NodeRouteDeps {
     const tDeps = this.tunnelDeps();
     return {
@@ -395,6 +465,13 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       withLock: (fn) => this.withLock(fn),
       deleteTunnelInternal: (tid) => deleteTunnelInternal(tDeps, tid),
       onPauseChanged: () => this.scheduleNextAlarm(),
+      onNodeDeleted: (nodeId) => {
+        const map = this.getTelemetryMap();
+        if (map.delete(nodeId)) {
+          saveNodeTelemetryMap(this.db, map);
+          this.telemetryDirty = false;
+        }
+      },
     };
   }
 
@@ -724,6 +801,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
     // 2. 节点系统监控信息（兼容旧版与按需实时推送）
     if (payload.includes("memory_usage")) {
+      this.recordTelemetryFrame(att.id, payload);
       try {
         this.sendRawToNode(ws, att.secret, '{"type":"call"}');
       } catch {
@@ -777,11 +855,12 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     const att = ws.deserializeAttachment() as WsAttachment | null;
     if (!att) return;
     if (!att.isNode) {
-      // 若最后一个管理员已离开节点页，通知所有节点恢复零计费节能心跳
+      // 若最后一个管理员已离开节点页，顺带落盘最近监控快照并通知所有节点恢复零计费节能心跳
       const remaining = this.ctx
         .getWebSockets("admin")
         .filter((s) => s !== ws && s.readyState === WebSocket.OPEN);
       if (remaining.length === 0) {
+        this.flushTelemetryCache();
         this.notifyTelemetryMode(0);
       }
       return;
@@ -792,6 +871,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       .filter((s) => s !== ws && s.readyState === WebSocket.OPEN);
     if (others.length > 0) return; // 已被新连接替换，不置离线
 
+    this.flushTelemetryCache();
     this.db.sql.exec("UPDATE node SET status = 0 WHERE id = ?", att.id);
     this.broadcastToAdmins({ id: String(att.id), type: "status", data: 0 });
   }
@@ -926,7 +1006,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         level: "admin",
         fn: async () => {
           await this.runScheduledNodeResume();
-          return handleNodeList(this.db);
+          return handleNodeList(this.db, this.getTelemetryMap());
         },
       },
       "/api/v1/node/update": { level: "admin", fn: (b) => handleNodeUpdate(this.nodeDeps(), b) },

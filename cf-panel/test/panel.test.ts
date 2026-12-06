@@ -358,7 +358,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
       agentA.received.some((m) => m.type === "SetReportInterval" && m.data?.intervalSec === 2),
     ).toBe(true);
 
-    // 节点发送系统监控信息 -> 管理员实时收到
+    // 节点发送系统监控信息 -> 管理员实时收到，且持久保留最后记录的数据
     agentA.sendEncrypted({
       uptime: 1234,
       cpu_usage: 12.5,
@@ -366,15 +366,46 @@ describe("ForwardZ CF Panel End-to-End", () => {
       bytes_received: 1000,
       bytes_transmitted: 2000,
     });
+    await sleep(40);
+    agentA.sendEncrypted({
+      uptime: 1238,
+      cpu_usage: 18.0,
+      memory_usage: 43.5,
+      bytes_received: 5000,
+      bytes_transmitted: 10000,
+    });
     await sleep(50);
     expect(adminMsgs.some((m) => m.type === "info" && m.id === String(entryNodeId))).toBe(true);
 
-    // 管理员关闭页面 -> 节点自动切回 intervalSec=0 节能模式
+    // 管理员关闭页面 -> 节点自动切回 intervalSec=0 节能模式，同时持久化最近一次监控快照
     adminWs.close(1000, "leave page");
     await sleep(50);
     expect(
       agentA.received.filter((m) => m.type === "SetReportInterval").at(-1)?.data?.intervalSec,
     ).toBe(0);
+
+    const nodesWithTelemetry = await apiPost<Array<{
+      id: number;
+      systemInfo?: {
+        cpuUsage: number;
+        memoryUsage: number;
+        uploadTraffic: number;
+        downloadTraffic: number;
+        uploadSpeed: number;
+        downloadSpeed: number;
+        uptime: number;
+      } | null;
+    }>>("/api/v1/node/list", {}, adminToken);
+    expect(nodesWithTelemetry.code).toBe(0);
+    const snapA = nodesWithTelemetry.data.find((n) => n.id === entryNodeId)?.systemInfo;
+    expect(snapA).toBeTruthy();
+    expect(snapA?.cpuUsage).toBe(18);
+    expect(snapA?.memoryUsage).toBe(43.5);
+    expect(snapA?.uploadTraffic).toBe(10000);
+    expect(snapA?.downloadTraffic).toBe(5000);
+    expect(snapA?.uploadSpeed).toBe(2000);
+    expect(snapA?.downloadSpeed).toBe(1000);
+    expect(snapA?.uptime).toBe(1238);
 
     // 5. 创建隧道转发（入口 -> 出口）
     const createTun = await apiPost(

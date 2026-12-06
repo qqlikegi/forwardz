@@ -36,6 +36,7 @@ export interface NodeRouteDeps {
   withLock<T>(fn: () => Promise<T>): Promise<T>;
   deleteTunnelInternal(tunnelId: number): Promise<void>;
   onPauseChanged?: () => Promise<void>;
+  onNodeDeleted?: (nodeId: number) => void;
 }
 
 export function handleNodeCreate(db: PanelDB, body: Record<string, unknown>): R {
@@ -62,14 +63,65 @@ export function handleNodeCreate(db: PanelDB, body: Record<string, unknown>): R 
   return ok();
 }
 
-export function handleNodeList(db: PanelDB): R {
+export interface NodeTelemetrySnapshot {
+  cpuUsage: number;
+  memoryUsage: number;
+  uploadTraffic: number;
+  downloadTraffic: number;
+  uploadSpeed: number;
+  downloadSpeed: number;
+  uptime: number;
+}
+
+const NODE_LAST_TELEMETRY_KEY = "node_last_telemetry";
+
+export function loadNodeTelemetryMap(db: PanelDB): Map<number, NodeTelemetrySnapshot> {
+  const map = new Map<number, NodeTelemetrySnapshot>();
+  const raw = db.getSetting(NODE_LAST_TELEMETRY_KEY);
+  if (!raw) return map;
+  try {
+    const obj = JSON.parse(raw) as Record<string, Partial<NodeTelemetrySnapshot>>;
+    if (!obj || typeof obj !== "object") return map;
+    for (const [k, v] of Object.entries(obj)) {
+      const id = parseInt(k, 10);
+      if (!Number.isFinite(id) || id <= 0 || !v || typeof v !== "object") continue;
+      map.set(id, {
+        cpuUsage: Number.isFinite(Number(v.cpuUsage)) ? Number(v.cpuUsage) : 0,
+        memoryUsage: Number.isFinite(Number(v.memoryUsage)) ? Number(v.memoryUsage) : 0,
+        uploadTraffic: Number.isFinite(Number(v.uploadTraffic)) ? Number(v.uploadTraffic) : 0,
+        downloadTraffic: Number.isFinite(Number(v.downloadTraffic)) ? Number(v.downloadTraffic) : 0,
+        uploadSpeed: Number.isFinite(Number(v.uploadSpeed)) ? Number(v.uploadSpeed) : 0,
+        downloadSpeed: Number.isFinite(Number(v.downloadSpeed)) ? Number(v.downloadSpeed) : 0,
+        uptime: Number.isFinite(Number(v.uptime)) ? Number(v.uptime) : 0,
+      });
+    }
+  } catch {
+    // 忽略损坏快照
+  }
+  return map;
+}
+
+export function saveNodeTelemetryMap(db: PanelDB, map: Map<number, NodeTelemetrySnapshot>): void {
+  const obj: Record<string, NodeTelemetrySnapshot> = {};
+  for (const [id, snap] of map.entries()) {
+    obj[String(id)] = snap;
+  }
+  db.setSetting(NODE_LAST_TELEMETRY_KEY, JSON.stringify(obj));
+}
+
+export function handleNodeList(
+  db: PanelDB,
+  telemetryMap?: Map<number, NodeTelemetrySnapshot>,
+): R {
   const pausedMap = loadNodePauseMap(db);
+  const effectiveTelemetry = telemetryMap ?? loadNodeTelemetryMap(db);
   const nowMs = Date.now();
   const list = db.listNodes("ORDER BY status DESC").map((n) => ({
     ...n,
     secret: null,
     paused: isNodePaused(pausedMap, n.id, nowMs),
     pausedUntil: nodePausedUntil(pausedMap, n.id, nowMs),
+    systemInfo: effectiveTelemetry.get(n.id) ?? null,
   }));
   return ok(list);
 }
@@ -356,6 +408,7 @@ export async function handleNodeDelete(
       delete pausedMap[id];
       saveNodePauseMap(deps.db, pausedMap);
     }
+    deps.onNodeDeleted?.(id);
     return ok();
   });
 }

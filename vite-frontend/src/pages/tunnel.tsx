@@ -126,9 +126,8 @@ export default function TunnelPage() {
   const [currentDiagnosisTunnel, setCurrentDiagnosisTunnel] = useState<Tunnel | null>(null);
   const [diagnosisResult, setDiagnosisResult] = useState<DiagnosisResult | null>(null);
 
-  // 搜索与筛选
+  // 类型筛选
   const [typeFilter, setTypeFilter] = useState<'all' | 'tunnel' | 'port' | 'paused'>('all');
-  const [searchQuery, setSearchQuery] = useState('');
   
   // 表单状态
   const [form, setForm] = useState<TunnelForm>({
@@ -622,7 +621,6 @@ export default function TunnelPage() {
 
   const filteredTunnels = useMemo(() => {
     const isNodePausedLocal = (id: number) => Boolean(nodes.find((n) => n.id === id)?.paused);
-    const q = searchQuery.trim().toLowerCase();
     return tunnels.filter((t) => {
       if (typeFilter === 'tunnel' && t.type !== 2) return false;
       if (typeFilter === 'port' && t.type !== 1) return false;
@@ -634,12 +632,11 @@ export default function TunnelPage() {
         ];
         if (!ids.some(isNodePausedLocal)) return false;
       }
-      if (q && !t.name.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [tunnels, nodes, typeFilter, searchQuery]);
+  }, [tunnels, nodes, typeFilter]);
 
-  const hasFilter = typeFilter !== 'all' || searchQuery.trim().length > 0;
+  const hasFilter = typeFilter !== 'all';
 
   if (loading) {
     return (
@@ -656,7 +653,7 @@ export default function TunnelPage() {
 
   return (
     <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
-      {/* 紧凑工作栏：类型与暂停状态筛选 + 搜索 + 新增隧道 */}
+      {/* 紧凑工作栏：类型与暂停状态筛选 + 新增隧道 */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <div className="fz-segment flex-shrink-0" role="group" aria-label="隧道类型筛选">
@@ -685,23 +682,6 @@ export default function TunnelPage() {
               );
             })}
           </div>
-          <Input
-            size="sm"
-            isClearable
-            value={searchQuery}
-            onValueChange={setSearchQuery}
-            onClear={() => setSearchQuery('')}
-            placeholder="搜索隧道名称..."
-            aria-label="搜索隧道"
-            className="w-full sm:w-52"
-            classNames={{ inputWrapper: "h-8 min-h-8" }}
-            startContent={
-              <svg className="w-3.5 h-3.5 text-default-400 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-                <circle cx="11" cy="11" r="7" />
-                <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-              </svg>
-            }
-          />
         </div>
 
         {isAdmin && (
@@ -750,17 +730,16 @@ export default function TunnelPage() {
           <CardBody className="text-center py-12">
             <div className="flex flex-col items-center gap-3">
               <p className="text-sm font-medium text-foreground">没有符合筛选条件的隧道</p>
-              <p className="text-xs text-default-500">可调整关键词或切换上方筛选条件</p>
+              <p className="text-xs text-default-500">可切换上方筛选条件</p>
               {hasFilter && (
                 <Button
                   size="sm"
                   variant="flat"
                   onPress={() => {
                     setTypeFilter('all');
-                    setSearchQuery('');
                   }}
                 >
-                  清空筛选
+                  显示全部隧道
                 </Button>
               )}
             </div>

@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -61,18 +63,184 @@ func (c *wsConn) close() {
 	_ = c.conn.Close()
 }
 
+const nodeLastTelemetryKey = "node_last_telemetry"
+
 type Hub struct {
-	mu            sync.RWMutex
-	nodes         map[int64]*wsConn
-	admins        map[*wsConn]struct{}
-	upgradeStates map[int64]*NodeUpgradeState
-	pending       sync.Map // requestId -> chan *AgentResult
+	mu                sync.RWMutex
+	nodes             map[int64]*wsConn
+	admins            map[*wsConn]struct{}
+	upgradeStates     map[int64]*NodeUpgradeState
+	telemetry         map[int64]*NodeSystemInfo
+	telemetryLoaded   bool
+	telemetryDirty    bool
+	lastTelemetrySave int64
+	pending           sync.Map // requestId -> chan *AgentResult
 }
 
 var hub = &Hub{
 	nodes:         map[int64]*wsConn{},
 	admins:        map[*wsConn]struct{}{},
 	upgradeStates: map[int64]*NodeUpgradeState{},
+	telemetry:     map[int64]*NodeSystemInfo{},
+}
+
+func (h *Hub) ensureTelemetryLoadedLocked() {
+	if h.telemetryLoaded || db == nil {
+		return
+	}
+	h.telemetryLoaded = true
+	raw := getSetting(nodeLastTelemetryKey)
+	if raw == "" {
+		return
+	}
+	var saved map[string]*NodeSystemInfo
+	if json.Unmarshal([]byte(raw), &saved) != nil {
+		return
+	}
+	for k, v := range saved {
+		id, err := strconv.ParseInt(k, 10, 64)
+		if err != nil || id <= 0 || v == nil {
+			continue
+		}
+		cp := *v
+		h.telemetry[id] = &cp
+	}
+}
+
+func (h *Hub) getTelemetryMap() map[int64]*NodeSystemInfo {
+	h.mu.Lock()
+	h.ensureTelemetryLoadedLocked()
+	out := make(map[int64]*NodeSystemInfo, len(h.telemetry))
+	for id, v := range h.telemetry {
+		if v != nil {
+			cp := *v
+			out[id] = &cp
+		}
+	}
+	h.mu.Unlock()
+	return out
+}
+
+func parseAnyFloat(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0, false
+		}
+		return x, true
+	case string:
+		f, err := strconv.ParseFloat(x, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	default:
+		if v == nil {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(fmt.Sprint(v), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	}
+}
+
+func parseAnyInt64(v any) int64 {
+	if f, ok := parseAnyFloat(v); ok {
+		return int64(f)
+	}
+	return 0
+}
+
+func (h *Hub) persistTelemetryLocked() {
+	if db == nil {
+		return
+	}
+	out := make(map[string]*NodeSystemInfo, len(h.telemetry))
+	for id, v := range h.telemetry {
+		if v != nil {
+			out[strconv.FormatInt(id, 10)] = v
+		}
+	}
+	if b, err := json.Marshal(out); err == nil {
+		setSetting(nodeLastTelemetryKey, string(b))
+	}
+	h.telemetryDirty = false
+	h.lastTelemetrySave = nowMs()
+}
+
+func (h *Hub) recordTelemetryFrame(nodeID int64, payload []byte) {
+	var parsed map[string]any
+	if json.Unmarshal(payload, &parsed) != nil {
+		return
+	}
+	if _, ok := parsed["memory_usage"]; !ok {
+		return
+	}
+	curUp := parseAnyInt64(parsed["bytes_transmitted"])
+	curDown := parseAnyInt64(parsed["bytes_received"])
+	curUptime := parseAnyInt64(parsed["uptime"])
+	cpuVal, cpuOK := parseAnyFloat(parsed["cpu_usage"])
+	memVal, memOK := parseAnyFloat(parsed["memory_usage"])
+
+	h.mu.Lock()
+	h.ensureTelemetryLoadedLocked()
+	prev := h.telemetry[nodeID]
+	var upSpeed, downSpeed float64
+	if prev != nil && prev.Uptime > 0 {
+		dt := curUptime - prev.Uptime
+		if dt > 0 && dt <= 30 {
+			if curUp >= prev.UploadTraffic {
+				upSpeed = float64(curUp-prev.UploadTraffic) / float64(dt)
+			}
+			if curDown >= prev.DownloadTraffic {
+				downSpeed = float64(curDown-prev.DownloadTraffic) / float64(dt)
+			}
+		} else if dt == 0 {
+			upSpeed = prev.UploadSpeed
+			downSpeed = prev.DownloadSpeed
+		}
+	}
+	if !cpuOK && prev != nil {
+		cpuVal = prev.CPUUsage
+	}
+	if !memOK && prev != nil {
+		memVal = prev.MemoryUsage
+	}
+	h.telemetry[nodeID] = &NodeSystemInfo{
+		CPUUsage:        cpuVal,
+		MemoryUsage:     memVal,
+		UploadTraffic:   curUp,
+		DownloadTraffic: curDown,
+		UploadSpeed:     upSpeed,
+		DownloadSpeed:   downSpeed,
+		Uptime:          curUptime,
+	}
+	h.telemetryDirty = true
+	now := nowMs()
+	if prev == nil || now-h.lastTelemetrySave >= 60_000 {
+		h.persistTelemetryLocked()
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) flushTelemetryCache() {
+	h.mu.Lock()
+	if h.telemetryDirty {
+		h.persistTelemetryLocked()
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) deleteNodeTelemetry(nodeID int64) {
+	h.mu.Lock()
+	h.ensureTelemetryLoadedLocked()
+	if _, ok := h.telemetry[nodeID]; ok {
+		delete(h.telemetry, nodeID)
+		h.persistTelemetryLocked()
+	}
+	h.mu.Unlock()
 }
 
 func (h *Hub) isNodeOnline(nodeID int64) bool {
@@ -287,6 +455,7 @@ func (h *Hub) onClose(c *wsConn) {
 		remaining := len(h.admins)
 		h.mu.Unlock()
 		if remaining == 0 {
+			h.flushTelemetryCache()
 			h.notifyTelemetryMode(0)
 		}
 		return
@@ -300,6 +469,7 @@ func (h *Hub) onClose(c *wsConn) {
 	if !current {
 		return // 已被新连接替换，不改状态
 	}
+	h.flushTelemetryCache()
 	if _, err := db.Exec("UPDATE node SET status = 0 WHERE id = ?", c.id); err != nil {
 		log.Printf("节点 %d 离线状态更新失败: %v", c.id, err)
 	}
@@ -389,6 +559,7 @@ func (h *Hub) onMessage(c *wsConn, raw []byte) {
 	}
 
 	if bytes.Contains(payload, []byte("memory_usage")) {
+		h.recordTelemetryFrame(c.id, payload)
 		_ = c.send([]byte(`{"type":"call"}`))
 	} else if bytes.Contains(payload, []byte("requestId")) {
 		var resp struct {
