@@ -792,48 +792,48 @@ export default function TunnelPage() {
               
               return (
                 <Card key={tunnel.id} className="fz-card">
-                  <CardHeader className="pb-2">
-                    <div className="flex justify-between items-start w-full">
-                      <div className="flex-1 min-w-0">
-                        <h3 className="font-semibold text-foreground truncate text-sm">{tunnel.name}</h3>
-                        <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                          <Chip 
-                            color={typeDisplay.color as any} 
-                            variant="flat" 
+                  <CardHeader className="px-3 pt-3 pb-2">
+                    <div className="fz-cell w-full px-3 py-2.5 flex flex-col items-center justify-center text-center gap-1.5">
+                      <h3 className="font-semibold text-foreground truncate text-sm w-full" title={tunnel.name}>
+                        {tunnel.name}
+                      </h3>
+                      <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                        <Chip
+                          color={typeDisplay.color as any}
+                          variant="flat"
+                          size="sm"
+                          className="text-xs"
+                        >
+                          {typeDisplay.text}
+                        </Chip>
+                        {tunnelFullyPaused ? (
+                          <Chip
+                            color="warning"
+                            variant="flat"
                             size="sm"
                             className="text-xs"
                           >
-                            {typeDisplay.text}
+                            已暂停
                           </Chip>
-                          {tunnelFullyPaused ? (
-                            <Chip
-                              color="warning"
-                              variant="flat"
-                              size="sm"
-                              className="text-xs"
-                            >
-                              已暂停
-                            </Chip>
-                          ) : pausedNodeCount > 0 ? (
-                            <Chip
-                              color="warning"
-                              variant="flat"
-                              size="sm"
-                              className="text-xs"
-                            >
-                              {pausedNodeCount} 节点已暂停
-                            </Chip>
-                          ) : null}
-                        </div>
+                        ) : pausedNodeCount > 0 ? (
+                          <Chip
+                            color="warning"
+                            variant="flat"
+                            size="sm"
+                            className="text-xs"
+                          >
+                            {pausedNodeCount} 节点已暂停
+                          </Chip>
+                        ) : null}
                       </div>
                     </div>
                   </CardHeader>
                   
-                  <CardBody className="pt-0 pb-3">
-                    <div className="space-y-3">
+                  <CardBody className="px-3 pt-1 pb-3">
+                    <div className="space-y-2.5">
                       {/* 拓扑结构（中性信息格，避免与状态/告警色冲突） */}
                       {isAdmin && (
-                        <div className="pt-2 border-t border-divider">
+                        <div>
                           <div className="flex items-center justify-center gap-1.5 text-xs">
                             <div className="fz-cell inline-flex items-center justify-center gap-1 px-2.5 py-1 whitespace-nowrap flex-shrink-0 leading-none">
                               <span className="font-semibold text-foreground leading-none tabular-nums">
@@ -865,7 +865,7 @@ export default function TunnelPage() {
                       )}
 
                       {/* 流量配置 */}
-                      <div className={`grid grid-cols-2 gap-2 ${isAdmin ? '' : 'pt-2 border-t border-divider'}`}>
+                      <div className="grid grid-cols-2 gap-2">
                         <div className="fz-cell flex flex-col items-center justify-center text-center py-2 px-1.5">
                           <div className="text-[11px] text-default-500 leading-tight">流量计算</div>
                           <div className="text-xs font-semibold text-foreground mt-1 leading-tight">
