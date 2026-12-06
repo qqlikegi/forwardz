@@ -100,7 +100,7 @@ export default function FlowPolicySettings() {
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-[16px] font-semibold text-foreground">节点流量上报策略</h2>
-              <span className="fz-cell !rounded-full px-2 py-0.5 text-[11px] font-medium text-default-500 tabular-nums">
+              <span className="fz-cell !rounded-[calc(var(--fz-r-btn)-2px)] px-2 py-0.5 text-[11px] font-medium text-default-500 tabular-nums">
                 在线 {onlineNodes} 台
               </span>
             </div>

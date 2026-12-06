@@ -722,9 +722,10 @@ div[data-slot="base"].bg-content1.rounded-medium {
   box-shadow: none !important;
 }
 
-/* HeroUI Chip：统一修正胶囊框内文字上下左右居中（消除定宽左偏与中文字体基线偏心） */
+/* HeroUI Chip：统一圆角与文字上下左右居中（跟随主题精密圆角，与按钮/外框保持同心几何协调） */
 div.max-w-fit.min-w-min.inline-flex.items-center.box-border.whitespace-nowrap {
   justify-content: center;
+  border-radius: calc(var(--fz-r-btn) - 2px) !important;
 }
 div.max-w-fit.min-w-min.inline-flex.items-center.box-border.whitespace-nowrap > span.flex-1.text-inherit:not(.truncate) {
   display: inline-flex;

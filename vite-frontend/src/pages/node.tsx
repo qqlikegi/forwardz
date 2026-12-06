@@ -887,6 +887,28 @@ export default function NodePage() {
     });
   }, [nodeList, statusFilter]);
 
+  const nodeFilterTabs = useMemo(() => {
+    const tabs: Array<{ key: 'all' | 'online' | 'offline' | 'paused'; label: string }> = [
+      { key: 'all', label: `全部 ${nodeCounts.all}` },
+    ];
+    if (nodeCounts.online > 0 && nodeCounts.online < nodeCounts.all) {
+      tabs.push({ key: 'online', label: `在线 ${nodeCounts.online}` });
+    }
+    if (nodeCounts.offline > 0 && nodeCounts.offline < nodeCounts.all) {
+      tabs.push({ key: 'offline', label: `离线 ${nodeCounts.offline}` });
+    }
+    if (nodeCounts.paused > 0) {
+      tabs.push({ key: 'paused', label: `暂停 ${nodeCounts.paused}` });
+    }
+    return tabs;
+  }, [nodeCounts]);
+
+  useEffect(() => {
+    if (statusFilter !== 'all' && !nodeFilterTabs.some((t) => t.key === statusFilter)) {
+      setStatusFilter('all');
+    }
+  }, [statusFilter, nodeFilterTabs]);
+
   const hasFilter = statusFilter !== 'all';
 
   return (
@@ -895,14 +917,7 @@ export default function NodePage() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <div className="fz-segment flex-shrink-0" role="group" aria-label="节点状态筛选">
-            {(
-              [
-                { key: 'all', label: `全部 ${nodeCounts.all}` },
-                { key: 'online', label: `在线 ${nodeCounts.online}` },
-                { key: 'offline', label: `离线 ${nodeCounts.offline}` },
-                ...(nodeCounts.paused > 0 ? [{ key: 'paused', label: `暂停 ${nodeCounts.paused}` }] : []),
-              ] as Array<{ key: 'all' | 'online' | 'offline' | 'paused'; label: string }>
-            ).map((tab) => {
+            {nodeFilterTabs.map((tab) => {
               const active = statusFilter === tab.key;
               return (
                 <button

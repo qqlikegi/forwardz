@@ -636,6 +636,28 @@ export default function TunnelPage() {
     });
   }, [tunnels, nodes, typeFilter]);
 
+  const tunnelFilterTabs = useMemo(() => {
+    const tabs: Array<{ key: 'all' | 'tunnel' | 'port' | 'paused'; label: string }> = [
+      { key: 'all', label: `全部 ${tunnelStats.all}` },
+    ];
+    if (tunnelStats.tunnelCount > 0 && tunnelStats.tunnelCount < tunnelStats.all) {
+      tabs.push({ key: 'tunnel', label: `隧道转发 ${tunnelStats.tunnelCount}` });
+    }
+    if (tunnelStats.portCount > 0 && tunnelStats.portCount < tunnelStats.all) {
+      tabs.push({ key: 'port', label: `端口转发 ${tunnelStats.portCount}` });
+    }
+    if (isAdmin && tunnelStats.pausedCount > 0) {
+      tabs.push({ key: 'paused', label: `含暂停 ${tunnelStats.pausedCount}` });
+    }
+    return tabs;
+  }, [tunnelStats, isAdmin]);
+
+  useEffect(() => {
+    if (typeFilter !== 'all' && !tunnelFilterTabs.some((t) => t.key === typeFilter)) {
+      setTypeFilter('all');
+    }
+  }, [typeFilter, tunnelFilterTabs]);
+
   const hasFilter = typeFilter !== 'all';
 
   if (loading) {
@@ -657,16 +679,7 @@ export default function TunnelPage() {
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <div className="fz-segment flex-shrink-0" role="group" aria-label="隧道类型筛选">
-            {(
-              [
-                { key: 'all', label: `全部 ${tunnelStats.all}` },
-                { key: 'tunnel', label: `隧道 ${tunnelStats.tunnelCount}` },
-                { key: 'port', label: `端口 ${tunnelStats.portCount}` },
-                ...(isAdmin && tunnelStats.pausedCount > 0
-                  ? [{ key: 'paused', label: `含暂停 ${tunnelStats.pausedCount}` }]
-                  : []),
-              ] as Array<{ key: 'all' | 'tunnel' | 'port' | 'paused'; label: string }>
-            ).map((tab) => {
+            {tunnelFilterTabs.map((tab) => {
               const active = typeFilter === tab.key;
               return (
                 <button
