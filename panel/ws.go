@@ -170,13 +170,13 @@ func (h *Hub) persistTelemetryLocked() {
 	h.lastTelemetrySave = nowMs()
 }
 
-func (h *Hub) recordTelemetryFrame(nodeID int64, payload []byte) {
+func (h *Hub) recordTelemetryFrame(nodeID int64, payload []byte) *NodeSystemInfo {
 	var parsed map[string]any
 	if json.Unmarshal(payload, &parsed) != nil {
-		return
+		return nil
 	}
 	if _, ok := parsed["memory_usage"]; !ok {
-		return
+		return nil
 	}
 	curUp := parseAnyInt64(parsed["bytes_transmitted"])
 	curDown := parseAnyInt64(parsed["bytes_received"])
@@ -208,7 +208,7 @@ func (h *Hub) recordTelemetryFrame(nodeID int64, payload []byte) {
 	if !memOK && prev != nil {
 		memVal = prev.MemoryUsage
 	}
-	h.telemetry[nodeID] = &NodeSystemInfo{
+	snap := &NodeSystemInfo{
 		CPUUsage:        cpuVal,
 		MemoryUsage:     memVal,
 		UploadTraffic:   curUp,
@@ -217,12 +217,15 @@ func (h *Hub) recordTelemetryFrame(nodeID int64, payload []byte) {
 		DownloadSpeed:   downSpeed,
 		Uptime:          curUptime,
 	}
+	h.telemetry[nodeID] = snap
+	cp := *snap
 	h.telemetryDirty = true
 	now := nowMs()
 	if prev == nil || now-h.lastTelemetrySave >= 60_000 {
 		h.persistTelemetryLocked()
 	}
 	h.mu.Unlock()
+	return &cp
 }
 
 func (h *Hub) flushTelemetryCache() {
@@ -299,25 +302,21 @@ func buildReportIntervalPayload(intervalSec int, policy FlowReportPolicy) []byte
 	return msg
 }
 
-func (h *Hub) notifyTelemetryMode(intervalSec int) {
-	payload := buildReportIntervalPayload(intervalSec, loadFlowReportPolicy())
-	h.mu.RLock()
-	nodes := make([]*wsConn, 0, len(h.nodes))
-	for _, n := range h.nodes {
-		nodes = append(nodes, n)
+func (h *Hub) desiredReportIntervalForNode(nodeID int64, activeDNS map[int64]bool) int {
+	if h.hasAdmins() {
+		return 2
 	}
-	h.mu.RUnlock()
-	for _, n := range nodes {
-		_ = n.send(payload)
+	if activeDNS == nil {
+		activeDNS = activeStrategyDNSNodeSet()
 	}
+	if activeDNS[nodeID] {
+		return 10
+	}
+	return 0
 }
 
-func (h *Hub) pushFlowPolicyToOnlineNodes(policy FlowReportPolicy) int {
-	intervalSec := 0
-	if h.hasAdmins() {
-		intervalSec = 2
-	}
-	payload := buildReportIntervalPayload(intervalSec, policy)
+func (h *Hub) syncAllNodeReportIntervals(policy FlowReportPolicy) int {
+	activeDNS := activeStrategyDNSNodeSet()
 	h.mu.RLock()
 	nodes := make([]*wsConn, 0, len(h.nodes))
 	for _, n := range h.nodes {
@@ -326,11 +325,37 @@ func (h *Hub) pushFlowPolicyToOnlineNodes(policy FlowReportPolicy) int {
 	h.mu.RUnlock()
 	pushed := 0
 	for _, n := range nodes {
-		if n.send(payload) == nil {
+		sec := h.desiredReportIntervalForNode(n.id, activeDNS)
+		if n.send(buildReportIntervalPayload(sec, policy)) == nil {
 			pushed++
 		}
 	}
 	return pushed
+}
+
+func (h *Hub) notifyTelemetryMode(intervalSec int) {
+	policy := loadFlowReportPolicy()
+	var activeDNS map[int64]bool
+	if intervalSec == 0 {
+		activeDNS = activeStrategyDNSNodeSet()
+	}
+	h.mu.RLock()
+	nodes := make([]*wsConn, 0, len(h.nodes))
+	for _, n := range h.nodes {
+		nodes = append(nodes, n)
+	}
+	h.mu.RUnlock()
+	for _, n := range nodes {
+		sec := intervalSec
+		if sec == 0 && activeDNS[n.id] {
+			sec = 10
+		}
+		_ = n.send(buildReportIntervalPayload(sec, policy))
+	}
+}
+
+func (h *Hub) pushFlowPolicyToOnlineNodes(policy FlowReportPolicy) int {
+	return h.syncAllNodeReportIntervals(policy)
 }
 
 var upgrader = websocket.Upgrader{
@@ -439,11 +464,8 @@ func (h *Hub) nodeOnline(c *wsConn, httpS, tlsS, socksS string) {
 		})
 	}
 
-	// 与 CF 面板统一：无管理员看监控页时切节能 ping/pong 保活，有管理员时切 2 秒实时推送，并同步最新流量上报策略
-	intervalSec := 0
-	if h.hasAdmins() {
-		intervalSec = 2
-	}
+	// 与 CF 面板统一：有管理员看页=2s，策略 DNS 活跃入口=10s，其余=0 节能保活并同步流量策略
+	intervalSec := h.desiredReportIntervalForNode(c.id, nil)
 	_ = c.send(buildReportIntervalPayload(intervalSec, loadFlowReportPolicy()))
 }
 
@@ -456,6 +478,7 @@ func (h *Hub) onClose(c *wsConn) {
 		h.mu.Unlock()
 		if remaining == 0 {
 			h.flushTelemetryCache()
+			dnsEngine.flush()
 			h.notifyTelemetryMode(0)
 		}
 		return
@@ -470,11 +493,13 @@ func (h *Hub) onClose(c *wsConn) {
 		return // 已被新连接替换，不改状态
 	}
 	h.flushTelemetryCache()
+	dnsEngine.flush()
 	if _, err := db.Exec("UPDATE node SET status = 0 WHERE id = ?", c.id); err != nil {
 		log.Printf("节点 %d 离线状态更新失败: %v", c.id, err)
 	}
 	log.Printf("节点 %d 离线", c.id)
 	h.broadcast(map[string]any{"id": strconv.FormatInt(c.id, 10), "type": "status", "data": 0})
+	go dnsEngine.checkHealthAndFailover(c.id)
 }
 
 func (h *Hub) onMessage(c *wsConn, raw []byte) {
@@ -559,7 +584,9 @@ func (h *Hub) onMessage(c *wsConn, raw []byte) {
 	}
 
 	if bytes.Contains(payload, []byte("memory_usage")) {
-		h.recordTelemetryFrame(c.id, payload)
+		if snap := h.recordTelemetryFrame(c.id, payload); snap != nil {
+			go dnsEngine.onTelemetrySample(c.id, snap)
+		}
 		_ = c.send([]byte(`{"type":"call"}`))
 	} else if bytes.Contains(payload, []byte("requestId")) {
 		var resp struct {

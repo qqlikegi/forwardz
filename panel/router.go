@@ -189,8 +189,9 @@ func newRouter() http.Handler {
 		// 隧道
 		"POST /api/v1/tunnel/create":      admin(tunnelCreate),
 		"POST /api/v1/tunnel/list":        admin(tunnelList),
-		"POST /api/v1/tunnel/update":      admin(tunnelUpdate),
-		"POST /api/v1/tunnel/delete":      admin(tunnelDelete),
+		"POST /api/v1/tunnel/update":          admin(tunnelUpdate),
+		"POST /api/v1/tunnel/delete":          admin(tunnelDelete),
+		"POST /api/v1/tunnel/dns/switch":      admin(tunnelDNSSwitch),
 		"POST /api/v1/tunnel/user/assign": admin(userTunnelAssign),
 		"POST /api/v1/tunnel/user/list":   admin(userTunnelList),
 		"POST /api/v1/tunnel/user/remove": admin(userTunnelRemove),
@@ -230,6 +231,10 @@ func newRouter() http.Handler {
 		"POST /api/v1/backup/list":      admin(backupList),
 		"POST /api/v1/fingerprint/get":  admin(fingerprintGet),
 		"POST /api/v1/fingerprint/save": admin(fingerprintSave),
+		// 策略 DNS (Cloudflare)
+		"POST /api/v1/dns/config/get":  admin(dnsConfigGet),
+		"POST /api/v1/dns/config/save": admin(dnsConfigSave),
+		"POST /api/v1/dns/zones/sync":  admin(dnsZonesSync),
 		// 系统配置
 		"POST /api/v1/config/list":          user(configList),
 		"POST /api/v1/config/get":           public(configGet),

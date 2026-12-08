@@ -19,6 +19,16 @@ import {
   type TunnelRow,
 } from "../db/queries";
 import {
+  applyTunnelDnsPolicyOnSave,
+  cleanupTunnelDnsPolicyOnDelete,
+  type FetchLike,
+  loadTunnelDnsPolicies,
+  normalizeDomain,
+  parseTunnelDnsPolicyInput,
+  type TunnelDnsPolicy,
+} from "./dns";
+import type { NodeTelemetrySnapshot } from "./node";
+import {
   buildBucketLatencyHistory,
   clampLoss,
   type LatencySampleInput,
@@ -52,6 +62,9 @@ export interface TunnelRouteDeps {
   withLock<T>(fn: () => Promise<T>): Promise<T>;
   deleteForwardInternal(f: ForwardRow): Promise<void>;
   syncForward(f: ForwardRow, inPort: number | null): Promise<string>;
+  getTelemetryMap?: () => Map<number, NodeTelemetrySnapshot>;
+  onDnsPolicyChanged?: () => void;
+  fetchImpl?: FetchLike;
 }
 
 function parseChainForm(raw: unknown, defaultType: number): ChainTunnelRow {
@@ -185,8 +198,12 @@ export async function handleTunnelCreate(
       if (nodes.get(id)!.status !== 1) return fail("部分节点不在线");
     }
 
+    const dnsInput = parseTunnelDnsPolicyInput(body.dnsPolicy);
+
     let inIP = inIpParam.v.trim();
-    if (!inIpParam.valid || inIpParam.v === "") {
+    if (dnsInput?.enabled && dnsInput.syncInIp !== false && dnsInput.domain?.trim()) {
+      inIP = normalizeDomain(dnsInput.domain);
+    } else if (!inIpParam.valid || inIpParam.v === "") {
       inIP = inNodes.map((ct) => nodes.get(ct.nodeId)!.serverIp).join(",");
     } else {
       inIP = inIpParam.v;
@@ -221,7 +238,25 @@ export async function handleTunnelCreate(
       ct.id = deps.db.lastInsertId();
     }
 
-    if (tunnelType !== 2) return ok();
+    if (tunnelType !== 2) {
+      if (dnsInput?.enabled) {
+        const dnsRes = await applyTunnelDnsPolicyOnSave(
+          deps.db,
+          tunnelId,
+          inNodes.map((c) => c.nodeId),
+          dnsInput,
+          deps.getTelemetryMap?.(),
+          deps.fetchImpl,
+        );
+        if (!dnsRes.ok) {
+          deps.db.sql.exec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", tunnelId);
+          deps.db.sql.exec("DELETE FROM tunnel WHERE id = ?", tunnelId);
+          return fail(dnsRes.msg);
+        }
+        deps.onDnsPolicyChanged?.();
+      }
+      return ok();
+    }
 
     const chainOK: number[] = [];
     const serviceOK: number[] = [];
@@ -270,11 +305,28 @@ export async function handleTunnelCreate(
       if (!resultOk(r)) return rollback(r.msg);
       chainOK.push(inn.nodeId);
     }
+    if (dnsInput?.enabled) {
+      const dnsRes = await applyTunnelDnsPolicyOnSave(
+        deps.db,
+        tunnelId,
+        inNodes.map((c) => c.nodeId),
+        dnsInput,
+        deps.getTelemetryMap?.(),
+        deps.fetchImpl,
+      );
+      if (!dnsRes.ok) {
+        return rollback(dnsRes.msg);
+      }
+      deps.onDnsPolicyChanged?.();
+    }
     return ok();
   });
 }
 
-export function handleTunnelList(db: PanelDB): R {
+export function handleTunnelList(
+  db: PanelDB,
+  dnsPolicies?: Map<number, TunnelDnsPolicy>,
+): R {
   const tunnels = db.listTunnels();
   const byTunnel = new Map<number, ChainTunnelRow[]>();
   for (const ct of db.listChains("ORDER BY id")) {
@@ -282,6 +334,7 @@ export function handleTunnelList(db: PanelDB): R {
     arr.push(ct);
     byTunnel.set(ct.tunnelId, arr);
   }
+  const policyMap = dnsPolicies ?? loadTunnelDnsPolicies(db);
   const out = tunnels.map((t) => {
     const { inNodes, hops, outNodes } = groupChains(byTunnel.get(t.id) ?? []);
     return {
@@ -297,6 +350,7 @@ export function handleTunnelList(db: PanelDB): R {
       inNodeId: inNodes,
       chainNodes: hops,
       outNodeId: outNodes,
+      dnsPolicy: policyMap.get(t.id) ?? null,
     };
   });
   return ok(out);
@@ -468,11 +522,14 @@ export async function handleTunnelUpdate(
       }
     }
 
+    const dnsInput = body.dnsPolicy !== undefined ? parseTunnelDnsPolicyInput(body.dnsPolicy) : null;
     const autoIP = inNodes.map((ct) => nodes.get(ct.nodeId)!.serverIp).join(",");
     const curInIp = t.inIp ?? "";
     const oldAuto = curInIp === "" || curInIp === deps.db.entryIPs(id);
     let inIP = inIpParam.v.trim();
-    if (inIP === "" || (oldAuto && inIP === curInIp)) {
+    if (dnsInput?.enabled && dnsInput.syncInIp !== false && dnsInput.domain?.trim()) {
+      inIP = normalizeDomain(dnsInput.domain);
+    } else if (inIP === "" || (oldAuto && inIP === curInIp)) {
       inIP = autoIP;
     }
 
@@ -517,6 +574,22 @@ export async function handleTunnelUpdate(
     }
 
     const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, affected));
+
+    if (dnsInput) {
+      const dnsRes = await applyTunnelDnsPolicyOnSave(
+        deps.db,
+        id,
+        inNodes.map((c) => c.nodeId),
+        dnsInput,
+        deps.getTelemetryMap?.(),
+        deps.fetchImpl,
+      );
+      if (!dnsRes.ok) {
+        return fail(`隧道配置已保存，但策略 DNS 应用失败：${dnsRes.msg}`);
+      }
+      deps.onDnsPolicyChanged?.();
+    }
+
     if (errs.length > 0) {
       return fail(
         `隧道已保存，但以下配置同步失败（节点重新连接后会自动重试）：${errs.join("；")}`,
@@ -535,6 +608,8 @@ export async function deleteTunnelInternal(deps: TunnelRouteDeps, id: number): P
   deps.db.sql.exec("DELETE FROM user_tunnel WHERE tunnel_id = ?", id);
   deps.db.sql.exec("DELETE FROM tunnel_latency WHERE tunnel_id = ?", id);
   purgeLatencyKey(deps.db, `t:${id}`);
+  await cleanupTunnelDnsPolicyOnDelete(deps.db, id, deps.fetchImpl);
+  deps.onDnsPolicyChanged?.();
   deps.db.sql.exec("DELETE FROM tunnel WHERE id = ?", id);
 
   const chainName = `chains_${id}`;

@@ -11,6 +11,7 @@ import toast from 'react-hot-toast';
 import { updateConfigs } from '@/api';
 import AgentUpgradeSettings from '@/components/agent-upgrade-settings';
 import BackupSettings from '@/components/backup-settings';
+import DnsSettings from '@/components/dns-settings';
 import FingerprintSettings from '@/components/fingerprint-settings';
 import FlowPolicySettings from '@/components/flow-policy-settings';
 import LatencyProbeSettings from '@/components/latency-probe-settings';
@@ -299,6 +300,7 @@ export default function ConfigPage() {
 
   const navSections = [
     { id: 'cfg-basic', label: '基本设置', title: '面板地址与站点名称' },
+    { id: 'cfg-dns', label: '策略 DNS', title: 'Cloudflare 策略 DNS 与账号域名' },
     { id: 'cfg-flow', label: '流量策略', title: '节点流量上报策略' },
     { id: 'cfg-latency', label: '延迟探测', title: '延迟自动探测间隔' },
     { id: 'cfg-agent', label: '节点更新', title: '节点端远程更新与配置同步' },
@@ -308,7 +310,7 @@ export default function ConfigPage() {
 
   useEffect(() => {
     if (loading || typeof IntersectionObserver === 'undefined') return;
-    const ids = ['cfg-basic', 'cfg-flow', 'cfg-latency', 'cfg-agent', 'cfg-fingerprint', 'cfg-backup'];
+    const ids = ['cfg-basic', 'cfg-dns', 'cfg-flow', 'cfg-latency', 'cfg-agent', 'cfg-fingerprint', 'cfg-backup'];
     const observer = new IntersectionObserver(
       (entries) => {
         const visible = entries
@@ -337,7 +339,7 @@ export default function ConfigPage() {
       {/* 快速定位分区栏（与下方配置卡片等宽对齐，带外框与均分栅格） */}
       <Card className="fz-card">
         <CardBody className="p-2">
-          <nav aria-label="配置分区导航" className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 w-full">
+          <nav aria-label="配置分区导航" className="grid grid-cols-3 sm:grid-cols-7 gap-1.5 w-full">
             {navSections.map((sec) => {
               const active = activeSection === sec.id;
               return (
@@ -437,6 +439,11 @@ export default function ConfigPage() {
           </CardBody>
         </Card>
       )}
+
+      {/* 策略 DNS（Cloudflare 域名管理） */}
+      <div id="cfg-dns" className="scroll-mt-16">
+        <DnsSettings />
+      </div>
 
       {/* 节点流量上报策略 */}
       <div id="cfg-flow" className="scroll-mt-16">

@@ -72,9 +72,10 @@ func tunnelCreate(c *Ctx) any {
 		ChainNodes   [][]chainForm `json:"chainNodes"`
 		OutNodeID    []chainForm   `json:"outNodeId"`
 		InIP         Str           `json:"inIp"`
-		Type         Num           `json:"type"`
-		Flow         Num           `json:"flow"`
-		TrafficRatio Num           `json:"trafficRatio"`
+		Type         Num                   `json:"type"`
+		Flow         Num                   `json:"flow"`
+		TrafficRatio Num                   `json:"trafficRatio"`
+		DNSPolicy    *TunnelDNSPolicyInput `json:"dnsPolicy"`
 	}
 	c.bind(&d)
 	forwardMu.Lock()
@@ -166,7 +167,9 @@ func tunnelCreate(c *Ctx) any {
 	}
 
 	inIP := strings.TrimSpace(d.InIP.V)
-	if !d.InIP.Valid || d.InIP.V == "" {
+	if d.DNSPolicy != nil && d.DNSPolicy.Enabled && (d.DNSPolicy.SyncInIP == nil || *d.DNSPolicy.SyncInIP) && strings.TrimSpace(d.DNSPolicy.Domain) != "" {
+		inIP = normalizeDNSDomain(d.DNSPolicy.Domain)
+	} else if !d.InIP.Valid || d.InIP.V == "" {
 		var ips []string
 		for _, ct := range inNodes {
 			ips = append(ips, nodes[ct.NodeID].ServerIP)
@@ -197,7 +200,18 @@ func tunnelCreate(c *Ctx) any {
 		ct.ID = &id
 	}
 
+	inIDs := make([]int64, 0, len(inNodes))
+	for _, ct := range inNodes {
+		inIDs = append(inIDs, ct.NodeID)
+	}
 	if tunnelType != 2 {
+		if d.DNSPolicy != nil && d.DNSPolicy.Enabled {
+			if err := applyTunnelDNSPolicyOnSave(tunnelID, inIDs, d.DNSPolicy); err != nil {
+				mustExec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", tunnelID)
+				mustExec("DELETE FROM tunnel WHERE id = ?", tunnelID)
+				return fail(err.Error())
+			}
+		}
 		return ok()
 	}
 	// 下发配置（下游优先：出口 -> 中间跳逆序 -> 入口），避免入口提前连向尚未开启监听的下游节点；
@@ -258,6 +272,12 @@ func tunnelCreate(c *Ctx) any {
 		}
 		chainOK = append(chainOK, in.NodeID)
 	}
+	if d.DNSPolicy != nil && d.DNSPolicy.Enabled {
+		if err := applyTunnelDNSPolicyOnSave(tunnelID, inIDs, d.DNSPolicy); err != nil {
+			rollbackCreateTunnel(tunnelID, chainOK, serviceOK)
+			return fail(err.Error())
+		}
+	}
 	return ok()
 }
 
@@ -305,13 +325,14 @@ func tunnelList(c *Ctx) any {
 	for _, ct := range listChains("ORDER BY id") {
 		byTunnel[ct.TunnelID] = append(byTunnel[ct.TunnelID], ct)
 	}
+	dnsPolicies := dnsEngine.snapshotMap()
 	out := []map[string]any{}
 	for _, t := range tunnels {
 		in, hops, outs := groupChains(byTunnel[t.ID])
 		out = append(out, map[string]any{
 			"id": t.ID, "name": t.Name, "type": t.Type, "flow": t.Flow, "trafficRatio": t.TrafficRatio,
 			"status": t.Status, "createdTime": t.CreatedTime, "updatedTime": t.UpdatedTime, "inIp": t.InIP,
-			"inNodeId": in, "chainNodes": hops, "outNodeId": outs,
+			"inNodeId": in, "chainNodes": hops, "outNodeId": outs, "dnsPolicy": dnsPolicies[t.ID],
 		})
 	}
 	return ok(out)
@@ -340,6 +361,7 @@ func deleteTunnelInternal(id int64) {
 	mustExec("DELETE FROM user_tunnel WHERE tunnel_id = ?", id)
 	mustExec("DELETE FROM tunnel_latency WHERE tunnel_id = ?", id)
 	purgeLatencyKey(fmt.Sprintf("t:%d", id))
+	cleanupTunnelDNSPolicyOnDelete(id)
 	mustExec("DELETE FROM tunnel WHERE id = ?", id)
 	chainName := fmt.Sprintf("chains_%d", id)
 	svc := []string{fmt.Sprintf("%d_tls", id)}

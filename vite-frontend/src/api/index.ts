@@ -127,3 +127,60 @@ export const upgradeAgents = (data: { nodeIds?: number[]; force?: boolean } = {}
   Network.post("/node/upgrade-all", data);
 export const syncNodesConfig = (data: { nodeIds?: number[] } = {}) =>
   Network.post("/node/sync-config", data);
+
+// 策略 DNS（Cloudflare 域名管理与多入口自动切换）
+export interface CfZoneItem {
+  id: string;
+  name: string;
+  status?: string;
+}
+
+export interface CfDnsConfigResponse {
+  authMode: 'token' | 'global';
+  email: string;
+  hasApiKey: boolean;
+  apiKeyMask: string;
+  zones: CfZoneItem[];
+  updatedAt: number;
+}
+
+export interface TunnelDnsPolicy {
+  enabled: boolean;
+  domain: string;
+  zoneId: string;
+  zoneName: string;
+  recordId: string;
+  ttl: number;
+  syncInIp: boolean;
+  peakBandwidthMbps: number;
+  peakDurationSec: number;
+  trafficLimitMb: number;
+  cooldownSec: number;
+  activeNodeId: number;
+  activeIp: string;
+  activeSinceMs: number;
+  activeTrafficBytes: number;
+  highBwSinceMs: number;
+  currentBandwidthMbps: number;
+  cooldownUntil: Record<string, number>;
+  lastSwitchAt: number;
+  lastSwitchReason: string;
+  lastError: string;
+}
+
+export const getDnsConfig = () => Network.post<CfDnsConfigResponse>("/dns/config/get");
+export const saveDnsConfig = (data: {
+  authMode?: 'token' | 'global';
+  email?: string;
+  apiKey?: string;
+  syncZones?: boolean;
+  clear?: boolean;
+}) => Network.post<CfDnsConfigResponse>("/dns/config/save", data);
+export const syncDnsZones = (data: {
+  authMode?: 'token' | 'global';
+  email?: string;
+  apiKey?: string;
+  save?: boolean;
+} = {}) => Network.post<CfDnsConfigResponse>("/dns/zones/sync", data);
+export const switchTunnelDns = (data: { tunnelId: number; targetNodeId?: number }) =>
+  Network.post<TunnelDnsPolicy>("/tunnel/dns/switch", data);

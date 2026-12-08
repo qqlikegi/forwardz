@@ -119,6 +119,7 @@ func nodePause(c *Ctx) any {
 	pausedMap := loadNodePauseMap()
 	pausedMap[id] = until
 	saveNodePauseMap(pausedMap)
+	go dnsEngine.checkHealthAndFailover(id)
 	if errs := pushChanges(before, desiredStates(otherNodes)); len(errs) > 0 {
 		return fail("节点已标记暂停，但部分关联节点路由同步失败（重连后自动生效）：" + strings.Join(errs, "；"))
 	}

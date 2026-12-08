@@ -23,6 +23,14 @@ import {
   runBackupNow,
 } from "./routes/backup";
 import {
+  getActiveStrategyDnsNodeIds,
+  handleDnsConfigGet,
+  handleDnsConfigSave,
+  handleDnsZonesSync,
+  StrategyDnsEngine,
+  type StrategyDnsRuntimeHost,
+} from "./routes/dns";
+import {
   type FlowItem,
   handleDashboardOverview,
   handleFlowConfig,
@@ -197,6 +205,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   private telemetryCache: Map<number, NodeTelemetrySnapshot> | null = null;
   private telemetryDirty = false;
   private lastTelemetryPersistMs = 0;
+  private readonly dnsEngine = new StrategyDnsEngine();
   private readonly releaseCache: ReleaseCache = { value: null, fetchedAt: 0 };
   private lockTail: Promise<void> = Promise.resolve();
 
@@ -309,9 +318,38 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     });
   }
 
+  /** 计算某节点期望的监控上报间隔：有管理员看页=2s，策略 DNS 活跃入口=10s，其余=0 节能保活 */
+  private desiredReportIntervalForNode(nodeId: number, activeDnsNodes?: Set<number>): number {
+    const hasAdmin = this.ctx
+      .getWebSockets("admin")
+      .some((s) => s.readyState === WebSocket.OPEN);
+    if (hasAdmin) return 2;
+    const dnsSet = activeDnsNodes ?? getActiveStrategyDnsNodeIds(this.db);
+    return dnsSet.has(nodeId) ? 10 : 0;
+  }
+
+  /** 按当前管理员状态与策略 DNS 活跃入口，为在线节点下发精准上报频率 */
+  private syncAllNodeReportIntervals(policy?: FlowReportPolicy): number {
+    const activeDnsNodes = getActiveStrategyDnsNodeIds(this.db);
+    let pushed = 0;
+    for (const ws of this.ctx.getWebSockets("node")) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (!att?.isNode) continue;
+      const sec = this.desiredReportIntervalForNode(att.id, activeDnsNodes);
+      try {
+        this.sendRawToNode(ws, att.secret, this.buildReportIntervalPayload(sec, policy));
+        pushed++;
+      } catch {
+        // 忽略发送失败
+      }
+    }
+    return pushed;
+  }
+
   /** 按当前是否有管理员打开节点页，动态切换节点端系统信息上报频率 */
   private notifyTelemetryMode(intervalSec: number, targetNodeId?: number): void {
-    const payload = this.buildReportIntervalPayload(intervalSec);
+    const activeDnsNodes = intervalSec === 0 ? getActiveStrategyDnsNodeIds(this.db) : null;
     const sockets =
       targetNodeId !== undefined
         ? this.ctx.getWebSockets(`node:${targetNodeId}`)
@@ -319,8 +357,9 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     for (const ws of sockets) {
       const att = ws.deserializeAttachment() as WsAttachment | null;
       if (!att?.isNode) continue;
+      const sec = intervalSec > 0 ? intervalSec : activeDnsNodes?.has(att.id) ? 10 : 0;
       try {
-        this.sendRawToNode(ws, att.secret, payload);
+        this.sendRawToNode(ws, att.secret, this.buildReportIntervalPayload(sec));
       } catch {
         // 忽略发送失败
       }
@@ -329,21 +368,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
   /** 将最新流量上报策略立即推送到所有在线节点 */
   private pushFlowPolicyToOnlineNodes(policy: FlowReportPolicy): number {
-    const hasAdmin = this.ctx.getWebSockets("admin").length > 0;
-    const payload = this.buildReportIntervalPayload(hasAdmin ? 2 : 0, policy);
-    let pushed = 0;
-    for (const ws of this.ctx.getWebSockets("node")) {
-      if (ws.readyState !== WebSocket.OPEN) continue;
-      const att = ws.deserializeAttachment() as WsAttachment | null;
-      if (!att?.isNode) continue;
-      try {
-        this.sendRawToNode(ws, att.secret, payload);
-        pushed++;
-      } catch {
-        // 忽略发送失败
-      }
-    }
-    return pushed;
+    return this.syncAllNodeReportIntervals(policy);
   }
 
   async sendMsg(nodeId: number, data: unknown, typ: string): Promise<AgentResult> {
@@ -381,6 +406,16 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     };
   }
 
+  private dnsHost(): StrategyDnsRuntimeHost {
+    return {
+      db: this.db,
+      getTelemetryMap: () => this.getTelemetryMap(),
+      onActiveNodeSwitched: () => {
+        this.syncAllNodeReportIntervals();
+      },
+    };
+  }
+
   private tunnelDeps(): TunnelRouteDeps {
     const fDeps = this.forwardDeps();
     return {
@@ -389,6 +424,11 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       withLock: (fn) => this.withLock(fn),
       deleteForwardInternal: (f) => deleteForwardInternal(fDeps, f),
       syncForward: (f, inPort) => syncForward(fDeps, f, inPort),
+      getTelemetryMap: () => this.getTelemetryMap(),
+      onDnsPolicyChanged: () => {
+        this.dnsEngine.reload(this.db);
+        this.syncAllNodeReportIntervals();
+      },
     };
   }
 
@@ -399,10 +439,10 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     return this.telemetryCache;
   }
 
-  private recordTelemetryFrame(nodeId: number, payload: string): void {
+  private recordTelemetryFrame(nodeId: number, payload: string): NodeTelemetrySnapshot | null {
     try {
       const parsed = JSON.parse(payload) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== "object" || parsed.memory_usage === undefined) return;
+      if (!parsed || typeof parsed !== "object" || parsed.memory_usage === undefined) return null;
       const map = this.getTelemetryMap();
       const prev = map.get(nodeId);
       const currentUpload = parseInt(String(parsed.bytes_transmitted ?? "0"), 10) || 0;
@@ -428,7 +468,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         }
       }
 
-      map.set(nodeId, {
+      const snap: NodeTelemetrySnapshot = {
         cpuUsage: Number.isFinite(cpuRaw) ? cpuRaw : prev?.cpuUsage ?? 0,
         memoryUsage: Number.isFinite(memRaw) ? memRaw : prev?.memoryUsage ?? 0,
         uploadTraffic: currentUpload,
@@ -436,7 +476,8 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         uploadSpeed,
         downloadSpeed,
         uptime: currentUptime,
-      });
+      };
+      map.set(nodeId, snap);
       this.telemetryDirty = true;
       const now = Date.now();
       if (!prev || now - this.lastTelemetryPersistMs >= 60_000) {
@@ -444,8 +485,10 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         this.telemetryDirty = false;
         this.lastTelemetryPersistMs = now;
       }
+      return snap;
     } catch {
       // 忽略畸形监控帧
+      return null;
     }
   }
 
@@ -464,7 +507,10 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       releaseRepo: this.releaseRepo,
       withLock: (fn) => this.withLock(fn),
       deleteTunnelInternal: (tid) => deleteTunnelInternal(tDeps, tid),
-      onPauseChanged: () => this.scheduleNextAlarm(),
+      onPauseChanged: async () => {
+        await this.dnsEngine.checkHealthAndFailover(this.dnsHost());
+        await this.scheduleNextAlarm();
+      },
       onNodeDeleted: (nodeId) => {
         const map = this.getTelemetryMap();
         if (map.delete(nodeId)) {
@@ -517,7 +563,9 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   }
 
   async runScheduledNodeResume(): Promise<number> {
-    return resumeDuePausedNodes(this.nodeDeps());
+    const resumed = await resumeDuePausedNodes(this.nodeDeps());
+    await this.dnsEngine.checkHealthAndFailover(this.dnsHost());
+    return resumed;
   }
 
   private async executeLatencyProbeBatch(fastMode: boolean, persistLastMs: boolean): Promise<number> {
@@ -597,6 +645,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   override async alarm(): Promise<void> {
     const now = Date.now();
     await this.runScheduledNodeResume();
+    await this.dnsEngine.checkHealthAndFailover(this.dnsHost());
 
     const backupDue = this.nextBackupDueMs();
     if (Number.isFinite(backupDue) && now >= backupDue - 2_000) {
@@ -700,10 +749,10 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         });
       }
 
-      // 若当前已有管理员打开节点监控页，立即开启 2 秒实时推送；否则保持 0 计费节能心跳，并同步最新流量上报策略
-      const hasAdmin = this.ctx.getWebSockets("admin").length > 0;
+      // 若有管理员看页用 2s，若为策略 DNS 活跃入口用 10s，其余保持 0 节能保活并同步流量策略
+      const initInterval = this.desiredReportIntervalForNode(att.id);
       try {
-        this.sendRawToNode(server, att.secret, this.buildReportIntervalPayload(hasAdmin ? 2 : 0));
+        this.sendRawToNode(server, att.secret, this.buildReportIntervalPayload(initInterval));
       } catch {
         // 忽略
       }
@@ -801,7 +850,10 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
     // 2. 节点系统监控信息（兼容旧版与按需实时推送）
     if (payload.includes("memory_usage")) {
-      this.recordTelemetryFrame(att.id, payload);
+      const snap = this.recordTelemetryFrame(att.id, payload);
+      if (snap) {
+        await this.dnsEngine.onTelemetrySample(this.dnsHost(), att.id, snap);
+      }
       try {
         this.sendRawToNode(ws, att.secret, '{"type":"call"}');
       } catch {
@@ -851,16 +903,17 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     }
   }
 
-  private handleSocketClosed(ws: WebSocket): void {
+  private async handleSocketClosed(ws: WebSocket): Promise<void> {
     const att = ws.deserializeAttachment() as WsAttachment | null;
     if (!att) return;
     if (!att.isNode) {
-      // 若最后一个管理员已离开节点页，顺带落盘最近监控快照并通知所有节点恢复零计费节能心跳
+      // 若最后一个管理员已离开节点页，顺带落盘最近监控快照并恢复节点节能/策略 DNS 上报频率
       const remaining = this.ctx
         .getWebSockets("admin")
         .filter((s) => s !== ws && s.readyState === WebSocket.OPEN);
       if (remaining.length === 0) {
         this.flushTelemetryCache();
+        this.dnsEngine.flush(this.db);
         this.notifyTelemetryMode(0);
       }
       return;
@@ -872,16 +925,18 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     if (others.length > 0) return; // 已被新连接替换，不置离线
 
     this.flushTelemetryCache();
+    this.dnsEngine.flush(this.db);
     this.db.sql.exec("UPDATE node SET status = 0 WHERE id = ?", att.id);
     this.broadcastToAdmins({ id: String(att.id), type: "status", data: 0 });
+    await this.dnsEngine.checkHealthAndFailover(this.dnsHost(), att.id);
   }
 
   override async webSocketClose(ws: WebSocket): Promise<void> {
-    this.handleSocketClosed(ws);
+    await this.handleSocketClosed(ws);
   }
 
   override async webSocketError(ws: WebSocket): Promise<void> {
-    this.handleSocketClosed(ws);
+    await this.handleSocketClosed(ws);
     try {
       ws.close(1011, "error");
     } catch {
@@ -1062,9 +1117,27 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
       // 隧道 & 用户隧道权限
       "/api/v1/tunnel/create": { level: "admin", fn: (b) => handleTunnelCreate(this.tunnelDeps(), b) },
-      "/api/v1/tunnel/list": { level: "admin", fn: () => handleTunnelList(this.db) },
+      "/api/v1/tunnel/list": {
+        level: "admin",
+        fn: () => handleTunnelList(this.db, this.dnsEngine.getPolicies(this.db)),
+      },
       "/api/v1/tunnel/update": { level: "admin", fn: (b) => handleTunnelUpdate(this.tunnelDeps(), b) },
       "/api/v1/tunnel/delete": { level: "admin", fn: (b) => handleTunnelDelete(this.tunnelDeps(), b) },
+      "/api/v1/tunnel/dns/switch": {
+        level: "admin",
+        fn: async (b) => {
+          const tunnelId = paramInt(b, "tunnelId");
+          const targetNodeId = b.targetNodeId ? paramInt(b, "targetNodeId") : undefined;
+          const res = await this.dnsEngine.performSwitch(
+            this.dnsHost(),
+            tunnelId,
+            "手动切换入口",
+            targetNodeId,
+            true,
+          );
+          return res.ok ? ok(res.policy) : failCode(-1, res.msg);
+        },
+      },
       "/api/v1/tunnel/user/assign": { level: "admin", fn: (b) => handleUserTunnelAssign(this.db, b) },
       "/api/v1/tunnel/user/list": { level: "admin", fn: (b) => handleUserTunnelList(this.db, b) },
       "/api/v1/tunnel/user/remove": {
@@ -1163,6 +1236,11 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       "/api/v1/backup/list": { level: "admin", fn: () => handleBackupList(this.backupHost()) },
       "/api/v1/fingerprint/get": { level: "admin", fn: () => handleFingerprintGet(this.db) },
       "/api/v1/fingerprint/save": { level: "admin", fn: (b) => handleFingerprintSave(this.db, b) },
+
+      // 策略 DNS (Cloudflare)
+      "/api/v1/dns/config/get": { level: "admin", fn: () => handleDnsConfigGet(this.db) },
+      "/api/v1/dns/config/save": { level: "admin", fn: (b) => handleDnsConfigSave(this.db, b) },
+      "/api/v1/dns/zones/sync": { level: "admin", fn: (b) => handleDnsZonesSync(this.db, b) },
 
       // 系统配置
       "/api/v1/config/list": { level: "user", fn: () => handleConfigList(this.db) },

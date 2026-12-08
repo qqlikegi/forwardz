@@ -19,9 +19,10 @@ type tunnelEditForm struct {
 	Flow         Num           `json:"flow"`
 	InIP         Str           `json:"inIp"`
 	TrafficRatio Num           `json:"trafficRatio"`
-	InNodeID     *[]chainForm  `json:"inNodeId"`
-	ChainNodes   [][]chainForm `json:"chainNodes"`
-	OutNodeID    []chainForm   `json:"outNodeId"`
+	InNodeID     *[]chainForm          `json:"inNodeId"`
+	ChainNodes   [][]chainForm         `json:"chainNodes"`
+	OutNodeID    []chainForm           `json:"outNodeId"`
+	DNSPolicy    *TunnelDNSPolicyInput `json:"dnsPolicy"`
 }
 
 func copyChain(ct *ChainTunnel) *ChainTunnel {
@@ -233,7 +234,9 @@ func tunnelUpdate(c *Ctx) any {
 	autoIP := strings.Join(ips, ",")
 	oldAuto := t.inIP() == "" || t.inIP() == entryIPs(id)
 	inIP := strings.TrimSpace(d.InIP.V)
-	if inIP == "" || (oldAuto && inIP == t.inIP()) {
+	if d.DNSPolicy != nil && d.DNSPolicy.Enabled && (d.DNSPolicy.SyncInIP == nil || *d.DNSPolicy.SyncInIP) && strings.TrimSpace(d.DNSPolicy.Domain) != "" {
+		inIP = normalizeDNSDomain(d.DNSPolicy.Domain)
+	} else if inIP == "" || (oldAuto && inIP == t.inIP()) {
 		inIP = autoIP
 	}
 
@@ -287,7 +290,17 @@ func tunnelUpdate(c *Ctx) any {
 	log.Printf("隧道 %d 已修改：节点 %d 个，迁移转发端口 新增 %d / 删除 %d", id, len(newChains), len(adds), len(dels))
 
 	// ---------- 实时下发 ----------
-	if errs := pushChanges(before, desiredStates(affected)); len(errs) > 0 {
+	errs := pushChanges(before, desiredStates(affected))
+	if d.DNSPolicy != nil {
+		inIDs := make([]int64, 0, len(inNodes))
+		for _, ct := range inNodes {
+			inIDs = append(inIDs, ct.NodeID)
+		}
+		if err := applyTunnelDNSPolicyOnSave(id, inIDs, d.DNSPolicy); err != nil {
+			return fail("隧道配置已保存，但策略 DNS 应用失败：" + err.Error())
+		}
+	}
+	if len(errs) > 0 {
 		return fail("隧道已保存，但以下配置同步失败（节点重新连接后会自动重试）：" + strings.Join(errs, "；"))
 	}
 	return ok()

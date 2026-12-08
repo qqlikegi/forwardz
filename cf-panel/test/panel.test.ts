@@ -1,5 +1,5 @@
 import { SELF, env } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   aesDecrypt,
   aesEncrypt,
@@ -11,6 +11,15 @@ import {
 import { processServerAddress, speedToMBps } from "../src/utils/validation";
 import { parseReleaseAtom } from "../src/routes/node";
 import { computeToleratedPacketLoss, filterLatencyStats } from "../src/routes/latency";
+import {
+  applyTunnelDnsPolicyOnSave,
+  cleanupTunnelDnsPolicyOnDelete,
+  handleDnsConfigSave,
+  matchZoneForDomain,
+  StrategyDnsEngine,
+  type FetchLike,
+} from "../src/routes/dns";
+import type { PanelDB } from "../src/db/queries";
 
 async function apiPost<T = any>(
   path: string,
@@ -1135,5 +1144,430 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(computeToleratedPacketLoss(5, 0, 500, 24)).toBe(100); // 全超时断连 → 100%
     expect(computeToleratedPacketLoss(10, 4, 600, 24)).toBe(60); // 丢包率 >= 50% 不隐藏 → 60%
     expect(computeToleratedPacketLoss(0, 0, 0, 24)).toBeNull();
+  });
+
+  it("策略 DNS：Cloudflare 域名同步、删旧建新 A 记录、峰值带宽/累计流量循环切换与 3 分钟冷却", async () => {
+    // 1. 构造内存 Mock PanelDB + Mock Cloudflare API v4
+    const settings = new Map<string, string>();
+    const mockNodes = new Map<number, { id: number; name: string; serverIp: string; status: number }>([
+      [1, { id: 1, name: "入口A", serverIp: "1.1.1.10", status: 1 }],
+      [2, { id: 2, name: "入口B", serverIp: "2.2.2.20", status: 1 }],
+    ]);
+    const mockDb = {
+      getSetting: (k: string) => settings.get(k) ?? "",
+      setSetting: (k: string, v: string) => {
+        settings.set(k, v);
+      },
+      getNode: (id: number) => mockNodes.get(id) ?? null,
+      listChains: (_where?: string, tid?: number) =>
+        tid === 10
+          ? [
+              { id: 1, tunnelId: 10, chainType: 1, nodeId: 1, port: null, strategy: null, inx: null, protocol: null },
+              { id: 2, tunnelId: 10, chainType: 1, nodeId: 2, port: null, strategy: null, inx: null, protocol: null },
+            ]
+          : [],
+    } as unknown as PanelDB;
+
+    interface MockRec {
+      id: string;
+      name: string;
+      type: string;
+      content: string;
+      ttl: number;
+      proxied: boolean;
+    }
+    const cfRecords: MockRec[] = [
+      // 模拟目标子域名已被旧 CNAME 记录占用
+      { id: "old-cname-1", name: "hk.demo.com", type: "CNAME", content: "legacy.target.net", ttl: 1, proxied: true },
+    ];
+    let seq = 1;
+    const cfCalls: string[] = [];
+
+    const mockCfFetch: FetchLike = async (input, init) => {
+      const u = new URL(String(input));
+      const method = (init?.method || "GET").toUpperCase();
+      cfCalls.push(`${method} ${u.pathname}${u.search}`);
+
+      const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      expect(authHeader).toBe("Bearer cf-test-token-1234567890");
+
+      if (method === "GET" && u.pathname === "/client/v4/zones") {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [
+              { id: "zone-demo", name: "demo.com", status: "active" },
+              { id: "zone-sub", name: "cn.demo.com", status: "active" },
+            ],
+            result_info: { page: 1, per_page: 50, total_count: 2, total_pages: 1 },
+          }),
+        );
+      }
+      if (method === "GET" && u.pathname === "/client/v4/zones/zone-demo/dns_records") {
+        const nameFilter = u.searchParams.get("name");
+        const matched = nameFilter
+          ? cfRecords.filter((r) => r.name.toLowerCase() === nameFilter.toLowerCase())
+          : cfRecords;
+        return new Response(JSON.stringify({ success: true, result: matched }));
+      }
+      if (method === "DELETE" && u.pathname.startsWith("/client/v4/zones/zone-demo/dns_records/")) {
+        const recId = u.pathname.split("/").pop()!;
+        const idx = cfRecords.findIndex((r) => r.id === recId);
+        if (idx >= 0) cfRecords.splice(idx, 1);
+        return new Response(JSON.stringify({ success: true, result: { id: recId } }));
+      }
+      if (method === "POST" && u.pathname === "/client/v4/zones/zone-demo/dns_records") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        const rec: MockRec = {
+          id: `rec-${seq++}`,
+          name: body.name,
+          type: body.type,
+          content: body.content,
+          ttl: body.ttl,
+          proxied: Boolean(body.proxied),
+        };
+        cfRecords.push(rec);
+        return new Response(JSON.stringify({ success: true, result: rec }));
+      }
+      if (method === "PATCH" && u.pathname.startsWith("/client/v4/zones/zone-demo/dns_records/")) {
+        const recId = u.pathname.split("/").pop()!;
+        const body = JSON.parse(String(init?.body || "{}"));
+        const rec = cfRecords.find((r) => r.id === recId);
+        if (!rec) {
+          return new Response(JSON.stringify({ success: false, errors: [{ message: "not found" }] }), { status: 404 });
+        }
+        rec.content = body.content;
+        rec.type = body.type;
+        rec.ttl = body.ttl;
+        rec.proxied = Boolean(body.proxied);
+        return new Response(JSON.stringify({ success: true, result: rec }));
+      }
+      return new Response(JSON.stringify({ success: false, errors: [{ message: "unexpected path" }] }), { status: 404 });
+    };
+
+    // 2. 保存凭证并拉取账号下所有域名
+    const savedCfg = await handleDnsConfigSave(
+      mockDb,
+      { authMode: "token", apiKey: "cf-test-token-1234567890", syncZones: true },
+      mockCfFetch,
+    );
+    expect(savedCfg.code).toBe(0);
+    expect((savedCfg.data as any).hasApiKey).toBe(true);
+    expect((savedCfg.data as any).apiKeyMask).not.toContain("1234567890");
+    expect((savedCfg.data as any).zones.map((z: any) => z.name)).toEqual(["cn.demo.com", "demo.com"]);
+    expect(matchZoneForDomain("a.cn.demo.com", (savedCfg.data as any).zones)?.id).toBe("zone-sub");
+
+    // 3. 隧道绑定 hk.demo.com -> 必须先删除旧 CNAME，再新建仅 DNS 的 A 记录指向入口 A (1.1.1.10)
+    const bindRes = await applyTunnelDnsPolicyOnSave(
+      mockDb,
+      10,
+      [1, 2],
+      {
+        enabled: true,
+        domain: "hk.demo.com",
+        preferredNodeId: 1,
+        peakBandwidthMbps: 100,
+        peakDurationSec: 30,
+        trafficLimitMb: 500,
+        cooldownSec: 180,
+        ttl: 60,
+        syncInIp: true,
+      },
+      new Map(),
+      mockCfFetch,
+    );
+    expect(bindRes.ok).toBe(true);
+    expect(cfRecords).toHaveLength(1);
+    expect(cfRecords[0]).toMatchObject({
+      id: "rec-1",
+      name: "hk.demo.com",
+      type: "A",
+      content: "1.1.1.10",
+      ttl: 60,
+      proxied: false,
+    });
+    expect(cfCalls).toContain("DELETE /client/v4/zones/zone-demo/dns_records/old-cname-1");
+
+    // 4. 持续高带宽达标切换：10s 抖动不切换，持续 >= 30s 自动无缝切换到入口 B 并给入口 A 施加 3 分钟冷却
+    const engine = new StrategyDnsEngine();
+    const telemetry = new Map();
+    let switchNotifyCount = 0;
+    const host = {
+      db: mockDb,
+      getTelemetryMap: () => telemetry,
+      onActiveNodeSwitched: () => {
+        switchNotifyCount++;
+      },
+      fetchImpl: mockCfFetch,
+    };
+
+    const t0 = 1_700_000_000_000;
+    // 120 Mbps = 15_000_000 Bytes/s
+    await engine.onTelemetrySample(
+      host,
+      1,
+      { cpuUsage: 20, memoryUsage: 30, uploadTraffic: 100_000_000, downloadTraffic: 100_000_000, uploadSpeed: 15_000_000, downloadSpeed: 15_000_000, uptime: 100 },
+      t0,
+    );
+    expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(1);
+
+    // 仅持续 20s（未到 30s）：不切换
+    await engine.onTelemetrySample(
+      host,
+      1,
+      { cpuUsage: 22, memoryUsage: 30, uploadTraffic: 200_000_000, downloadTraffic: 200_000_000, uploadSpeed: 15_000_000, downloadSpeed: 15_000_000, uptime: 120 },
+      t0 + 20_000,
+    );
+    expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(1);
+
+    // 持续到达 30s：无缝切换到入口 B (2.2.2.20)，入口 A 冷却 180 秒
+    await engine.onTelemetrySample(
+      host,
+      1,
+      { cpuUsage: 25, memoryUsage: 31, uploadTraffic: 300_000_000, downloadTraffic: 300_000_000, uploadSpeed: 15_000_000, downloadSpeed: 15_000_000, uptime: 130 },
+      t0 + 30_000,
+    );
+    const polAfterBw = engine.getPolicies(mockDb).get(10)!;
+    expect(polAfterBw.activeNodeId).toBe(2);
+    expect(polAfterBw.activeIp).toBe("2.2.2.20");
+    expect(polAfterBw.cooldownUntil["1"]).toBe(t0 + 30_000 + 180_000);
+    expect(cfRecords[0].content).toBe("2.2.2.20");
+    expect(switchNotifyCount).toBe(1);
+
+    // 5. 累计流量达标切换 + 3 分钟冷却保护：
+    // 入口 B 在入口 A 仍在冷却期（+60s）时累计流量超过 500MB -> 不提前切回正在冷却的入口 A
+    await engine.onTelemetrySample(
+      host,
+      2,
+      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 10_000_000, downloadTraffic: 10_000_000, uploadSpeed: 5_000_000, downloadSpeed: 5_000_000, uptime: 200 },
+      t0 + 40_000,
+    );
+    await engine.onTelemetrySample(
+      host,
+      2,
+      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 310_000_000, downloadTraffic: 310_000_000, uploadSpeed: 5_000_000, downloadSpeed: 5_000_000, uptime: 220 },
+      t0 + 60_000,
+    );
+    expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(2);
+
+    // 3 分钟冷却结束后（t0 + 220s）再收到帧：立即循环切回入口 A (1.1.1.10)，入口 B 进入 3 分钟冷却
+    await engine.onTelemetrySample(
+      host,
+      2,
+      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 320_000_000, downloadTraffic: 320_000_000, uploadSpeed: 5_000_000, downloadSpeed: 5_000_000, uptime: 230 },
+      t0 + 220_000,
+    );
+    const polCycleBack = engine.getPolicies(mockDb).get(10)!;
+    expect(polCycleBack.activeNodeId).toBe(1);
+    expect(polCycleBack.activeIp).toBe("1.1.1.10");
+    expect(polCycleBack.cooldownUntil["2"]).toBe(t0 + 220_000 + 180_000);
+    expect(cfRecords[0].content).toBe("1.1.1.10");
+
+    // 6. 活跃入口离线时故障转移（即使备用入口处于冷却期也优先保障业务可用）
+    mockNodes.get(1)!.status = 0;
+    await engine.checkHealthAndFailover(host, 1, t0 + 250_000);
+    expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(2);
+    expect(cfRecords[0].content).toBe("2.2.2.20");
+
+    // 7. 删除隧道时清理受管 CF A 记录
+    await cleanupTunnelDnsPolicyOnDelete(mockDb, 10, mockCfFetch);
+    expect(cfRecords).toHaveLength(0);
+  });
+
+  it("策略 DNS 全链路 HTTP API（系统设置同步 + 隧道绑定 + 手动切入口 + 活跃节点 10s 轻量采样）", async () => {
+    const liveRecords: Array<{ id: string; name: string; type: string; content: string; ttl: number; proxied: boolean }> = [
+      { id: "stale-a-1", name: "auto.edge.test", type: "A", content: "9.9.9.9", ttl: 120, proxied: false },
+    ];
+    let nextRecId = 100;
+    const origFetch = globalThis.fetch.bind(globalThis);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!urlStr.startsWith("https://api.cloudflare.com/client/v4/")) {
+        return origFetch(input, init);
+      }
+      const u = new URL(urlStr);
+      const method = (init?.method || "GET").toUpperCase();
+
+      if (method === "GET" && u.pathname === "/client/v4/zones") {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ id: "z-edge", name: "edge.test", status: "active" }],
+            result_info: { page: 1, per_page: 50, total_count: 1, total_pages: 1 },
+          }),
+        );
+      }
+      if (method === "GET" && u.pathname === "/client/v4/zones/z-edge/dns_records") {
+        const nameFilter = u.searchParams.get("name");
+        const matched = nameFilter
+          ? liveRecords.filter((r) => r.name.toLowerCase() === nameFilter.toLowerCase())
+          : liveRecords;
+        return new Response(JSON.stringify({ success: true, result: matched }));
+      }
+      if (method === "DELETE" && u.pathname.startsWith("/client/v4/zones/z-edge/dns_records/")) {
+        const id = u.pathname.split("/").pop()!;
+        const idx = liveRecords.findIndex((r) => r.id === id);
+        if (idx >= 0) liveRecords.splice(idx, 1);
+        return new Response(JSON.stringify({ success: true, result: { id } }));
+      }
+      if (method === "POST" && u.pathname === "/client/v4/zones/z-edge/dns_records") {
+        const b = JSON.parse(String(init?.body || "{}"));
+        const rec = {
+          id: `live-${nextRecId++}`,
+          name: b.name,
+          type: b.type,
+          content: b.content,
+          ttl: b.ttl,
+          proxied: Boolean(b.proxied),
+        };
+        liveRecords.push(rec);
+        return new Response(JSON.stringify({ success: true, result: rec }));
+      }
+      if (method === "PATCH" && u.pathname.startsWith("/client/v4/zones/z-edge/dns_records/")) {
+        const id = u.pathname.split("/").pop()!;
+        const b = JSON.parse(String(init?.body || "{}"));
+        const rec = liveRecords.find((r) => r.id === id);
+        if (rec) {
+          rec.content = b.content;
+          rec.ttl = b.ttl;
+        }
+        return new Response(JSON.stringify({ success: true, result: rec ?? { id } }));
+      }
+      return new Response(JSON.stringify({ success: false, errors: [{ message: "unexpected cf api call" }] }), {
+        status: 404,
+      });
+    });
+
+    try {
+      // 初始化管理员并登录
+      const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+      let token = "";
+      if (st.data?.needSetup) {
+        const init = await apiPost<{ token: string }>("/api/v1/setup/init", {
+          username: "dnsadmin",
+          password: "DnsPassword#2026",
+        });
+        token = init.data.token;
+      } else {
+        const login = await apiPost<{ token: string }>("/api/v1/user/login", {
+          username: "boss",
+          password: "StrongPassword#2026",
+        });
+        token = login.data.token;
+      }
+
+      // 1. 系统设置保存 CF 凭证并拉取域名
+      const dnsSave = await apiPost<{ zones: Array<{ name: string }>; hasApiKey: boolean }>(
+        "/api/v1/dns/config/save",
+        { authMode: "token", apiKey: "live-cf-token-abcdef123456", syncZones: true },
+        token,
+      );
+      expect(dnsSave.code).toBe(0);
+      expect(dnsSave.data.hasApiKey).toBe(true);
+      expect(dnsSave.data.zones.map((z) => z.name)).toEqual(["edge.test"]);
+
+      const dnsGet = await apiPost<{ hasApiKey: boolean; zones: Array<{ name: string }> }>(
+        "/api/v1/dns/config/get",
+        {},
+        token,
+      );
+      expect(dnsGet.code).toBe(0);
+      expect(dnsGet.data.zones[0].name).toBe("edge.test");
+
+      // 2. 创建两个在线入口机并接入模拟 Agent
+      expect(
+        (
+          await apiPost(
+            "/api/v1/node/create",
+            { name: "DNS入口1", serverIp: "10.20.30.1", port: "20000-20010" },
+            token,
+          )
+        ).code,
+      ).toBe(0);
+      expect(
+        (
+          await apiPost(
+            "/api/v1/node/create",
+            { name: "DNS入口2", serverIp: "10.20.30.2", port: "20000-20010" },
+            token,
+          )
+        ).code,
+      ).toBe(0);
+
+      const nList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, token);
+      const n1 = nList.data.find((n) => n.name === "DNS入口1")!.id;
+      const n2 = nList.data.find((n) => n.name === "DNS入口2")!.id;
+      const s1 = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: n1 }, token)).data)![1];
+      const s2 = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: n2 }, token)).data)![1];
+      const a1 = await connectFakeAgent(s1);
+      const a2 = await connectFakeAgent(s2);
+      await sleep(50);
+
+      // 3. 新建双入口端口转发隧道并启用策略 DNS
+      const createRes = await apiPost(
+        "/api/v1/tunnel/create",
+        {
+          name: "策略DNS双入口测试",
+          type: 1,
+          flow: 2,
+          trafficRatio: 1,
+          inNodeId: [{ nodeId: n1 }, { nodeId: n2 }],
+          dnsPolicy: {
+            enabled: true,
+            domain: "auto.edge.test",
+            preferredNodeId: n1,
+            peakBandwidthMbps: 80,
+            peakDurationSec: 30,
+            trafficLimitMb: 1024,
+            cooldownSec: 180,
+            syncInIp: true,
+          },
+        },
+        token,
+      );
+      expect(createRes.code).toBe(0);
+      await sleep(50);
+
+      // 旧 A 记录 9.9.9.9 已被删除，新建指向 10.20.30.1
+      expect(liveRecords).toHaveLength(1);
+      expect(liveRecords[0].content).toBe("10.20.30.1");
+
+      // 活跃入口 n1 自动切到 10s 轻量遥测，备入口 n2 保持 0 节能保活
+      expect(a1.received.filter((m) => m.type === "SetReportInterval").at(-1)?.data?.intervalSec).toBe(10);
+      expect(a2.received.filter((m) => m.type === "SetReportInterval").at(-1)?.data?.intervalSec).toBe(0);
+
+      const tList = await apiPost<Array<{ id: number; name: string; inIp: string; dnsPolicy?: any }>>(
+        "/api/v1/tunnel/list",
+        {},
+        token,
+      );
+      const createdTun = tList.data.find((t) => t.name === "策略DNS双入口测试")!;
+      expect(createdTun.inIp).toBe("auto.edge.test");
+      expect(createdTun.dnsPolicy?.activeNodeId).toBe(n1);
+      expect(createdTun.dnsPolicy?.activeIp).toBe("10.20.30.1");
+
+      // 4. 手动切入口 -> A 记录更新为 10.20.30.2，10s 遥测自动移交到 n2
+      const sw = await apiPost<{ activeNodeId: number; activeIp: string }>(
+        "/api/v1/tunnel/dns/switch",
+        { tunnelId: createdTun.id },
+        token,
+      );
+      expect(sw.code).toBe(0);
+      expect(sw.data.activeNodeId).toBe(n2);
+      expect(sw.data.activeIp).toBe("10.20.30.2");
+      expect(liveRecords[0].content).toBe("10.20.30.2");
+      await sleep(50);
+      expect(a1.received.filter((m) => m.type === "SetReportInterval").at(-1)?.data?.intervalSec).toBe(0);
+      expect(a2.received.filter((m) => m.type === "SetReportInterval").at(-1)?.data?.intervalSec).toBe(10);
+
+      // 5. 删除隧道自动清理受管 CF A 记录
+      expect((await apiPost("/api/v1/tunnel/delete", { id: createdTun.id }, token)).code).toBe(0);
+      expect(liveRecords).toHaveLength(0);
+
+      a1.ws.close(1000, "done");
+      a2.ws.close(1000, "done");
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

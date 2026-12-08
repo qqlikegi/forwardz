@@ -9,6 +9,7 @@ import { Chip } from "@heroui/chip";
 import { Spinner } from "@heroui/spinner";
 import { Divider } from "@heroui/divider";
 import { Alert } from "@heroui/alert";
+import { Switch } from "@heroui/switch";
 import toast from 'react-hot-toast';
 
 
@@ -21,7 +22,11 @@ import {
   getNodeList,
   diagnoseTunnel,
   getTunnelLatencyHistory,
-  probeTunnelLatencyNow
+  probeTunnelLatencyNow,
+  getDnsConfig,
+  switchTunnelDns,
+  type CfZoneItem,
+  type TunnelDnsPolicy
 } from "@/api";
 import {
   TunnelLatencyBar,
@@ -53,11 +58,35 @@ interface Tunnel {
   trafficRatio: number;
   status: number;
   createdTime: string;
+  dnsPolicy?: TunnelDnsPolicy | null;
 }
+
+interface DnsPolicyForm {
+  enabled: boolean;
+  domain: string;
+  preferredNodeId: number;
+  peakBandwidthMbps: number;
+  peakDurationSec: number;
+  trafficLimitMb: number;
+  cooldownMin: number;
+  syncInIp: boolean;
+}
+
+const defaultDnsPolicyForm = (): DnsPolicyForm => ({
+  enabled: false,
+  domain: '',
+  preferredNodeId: 0,
+  peakBandwidthMbps: 100,
+  peakDurationSec: 30,
+  trafficLimitMb: 0,
+  cooldownMin: 3,
+  syncInIp: true,
+});
 
 interface Node {
   id: number;
   name: string;
+  serverIp?: string;
   status: number; // 1: 在线, 0: 离线
   paused?: boolean; // 是否已暂停
   pausedUntil?: number | null;
@@ -74,6 +103,7 @@ interface TunnelForm {
   trafficRatio: number;
   inIp: string; // 入口IP
   status: number;
+  dnsPolicy: DnsPolicyForm;
 }
 
 interface DiagnosisResult {
@@ -111,6 +141,9 @@ export default function TunnelPage() {
   const [nodes, setNodes] = useState<Node[]>([]);
   const [latencyMap, setLatencyMap] = useState<Record<string, TunnelLatencySummary>>({});
   const [probingIds, setProbingIds] = useState<Set<number>>(new Set());
+  const [cfZones, setCfZones] = useState<CfZoneItem[]>([]);
+  const [cfConfigured, setCfConfigured] = useState(false);
+  const [switchingDnsIds, setSwitchingDnsIds] = useState<Set<number>>(new Set());
   
   // 模态框状态
   const [modalOpen, setModalOpen] = useState(false);
@@ -139,7 +172,8 @@ export default function TunnelPage() {
     flow: 1,
     trafficRatio: 1.0,
     inIp: '',
-    status: 1
+    status: 1,
+    dnsPolicy: defaultDnsPolicyForm()
   });
   
   // 表单验证错误
@@ -153,10 +187,11 @@ export default function TunnelPage() {
   const loadData = async () => {
     setLoading(true);
     try {
-      const [tunnelsRes, nodesRes, latencyRes] = await Promise.all([
+      const [tunnelsRes, nodesRes, latencyRes, dnsCfgRes] = await Promise.all([
         isAdmin ? getTunnelList() : userTunnel(),
         isAdmin ? getNodeList() : Promise.resolve({ code: 0, data: [], msg: '' }),
-        getTunnelLatencyHistory(24).catch(() => ({ code: -1, data: null }))
+        getTunnelLatencyHistory(24).catch(() => ({ code: -1, data: null })),
+        isAdmin ? getDnsConfig().catch(() => ({ code: -1, data: null })) : Promise.resolve({ code: -1, data: null })
       ]);
       
       if (tunnelsRes.code === 0) {
@@ -170,6 +205,10 @@ export default function TunnelPage() {
           setNodes(nodesRes.data || []);
         } else {
           console.warn('获取节点列表失败:', nodesRes.msg);
+        }
+        if (dnsCfgRes && dnsCfgRes.code === 0 && dnsCfgRes.data) {
+          setCfZones(Array.isArray(dnsCfgRes.data.zones) ? dnsCfgRes.data.zones : []);
+          setCfConfigured(Boolean(dnsCfgRes.data.hasApiKey));
         }
       }
 
@@ -235,6 +274,27 @@ export default function TunnelPage() {
       }
     }
     
+    if (form.dnsPolicy.enabled) {
+      const dom = form.dnsPolicy.domain.trim().toLowerCase().replace(/\.+$/, '');
+      if (!dom) {
+        newErrors.dnsDomain = '请输入策略域名（例如 entry.example.com）';
+      } else if (!/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(dom)) {
+        newErrors.dnsDomain = '域名格式无效，请输入完整域名（如 hk.example.com）';
+      }
+      if (!isValidNumber(form.dnsPolicy.peakBandwidthMbps, 0, 100000)) {
+        newErrors.dnsPeakBw = '峰值带宽需 ≥ 0';
+      }
+      if (!isValidNumber(form.dnsPolicy.peakDurationSec, 5, 3600)) {
+        newErrors.dnsPeakDur = '持续时长需在 5-3600 秒之间';
+      }
+      if (!isValidNumber(form.dnsPolicy.trafficLimitMb, 0, 10000000)) {
+        newErrors.dnsTraffic = '累计流量阈值需 ≥ 0';
+      }
+      if (!isValidNumber(form.dnsPolicy.cooldownMin, 0, 1440)) {
+        newErrors.dnsCooldown = '冷却时间需在 0-1440 分钟之间';
+      }
+    }
+
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   };
@@ -251,7 +311,8 @@ export default function TunnelPage() {
       flow: 1,
       trafficRatio: 1.0,
       inIp: '',
-      status: 1
+      status: 1,
+      dnsPolicy: defaultDnsPolicyForm()
     });
     setErrors({});
     setModalOpen(true);
@@ -266,6 +327,7 @@ export default function TunnelPage() {
       ...(tunnel.outNodeId || []).map(n => n.nodeId),
     ]);
     
+    const dp = tunnel.dnsPolicy;
     // 直接使用列表数据，getAllTunnels 已经包含完整的节点信息
     setForm({
       id: tunnel.id,
@@ -277,7 +339,19 @@ export default function TunnelPage() {
       flow: tunnel.flow,
       trafficRatio: tunnel.trafficRatio,
       inIp: tunnel.inIp ? tunnel.inIp.split(',').map(ip => ip.trim()).join('\n') : '',
-      status: tunnel.status
+      status: tunnel.status,
+      dnsPolicy: dp && dp.enabled
+        ? {
+            enabled: true,
+            domain: dp.domain || '',
+            preferredNodeId: dp.activeNodeId || 0,
+            peakBandwidthMbps: dp.peakBandwidthMbps ?? 0,
+            peakDurationSec: dp.peakDurationSec ?? 30,
+            trafficLimitMb: dp.trafficLimitMb ?? 0,
+            cooldownMin: Math.round(((dp.cooldownSec ?? 180) / 60) * 10) / 10,
+            syncInIp: dp.syncInIp !== false,
+          }
+        : defaultDnsPolicyForm()
     });
     setErrors({});
     setModalOpen(true);
@@ -448,7 +522,18 @@ export default function TunnelPage() {
         ...form,
         inIp: inIpString,
         outNodeId: cleanedOutNodeId,
-        chainNodes: cleanedChainNodes
+        chainNodes: cleanedChainNodes,
+        dnsPolicy: {
+          enabled: form.dnsPolicy.enabled,
+          domain: form.dnsPolicy.domain.trim().toLowerCase().replace(/\.+$/, ''),
+          preferredNodeId: form.dnsPolicy.preferredNodeId || undefined,
+          peakBandwidthMbps: Number(form.dnsPolicy.peakBandwidthMbps) || 0,
+          peakDurationSec: Math.max(5, Math.round(Number(form.dnsPolicy.peakDurationSec) || 30)),
+          trafficLimitMb: Number(form.dnsPolicy.trafficLimitMb) || 0,
+          cooldownSec: Math.max(0, Math.round((Number(form.dnsPolicy.cooldownMin) || 0) * 60)),
+          ttl: 60,
+          syncInIp: form.dnsPolicy.syncInIp,
+        }
       };
       
       const response = isEdit 
@@ -559,6 +644,33 @@ export default function TunnelPage() {
     }
   };
 
+
+  // 立即手动切换隧道策略 DNS 到下一个可用入口
+  const handleSwitchDns = async (tunnel: Tunnel) => {
+    setSwitchingDnsIds((prev) => new Set(prev).add(tunnel.id));
+    try {
+      const res = await switchTunnelDns({ tunnelId: tunnel.id });
+      if (res.code === 0 && res.data) {
+        const nextNode = nodes.find((n) => n.id === res.data.activeNodeId);
+        toast.success(`已切换 ${res.data.domain} → ${nextNode?.name || res.data.activeIp}`);
+        setTunnels((prev) =>
+          prev.map((item) =>
+            item.id === tunnel.id ? { ...item, dnsPolicy: res.data } : item,
+          ),
+        );
+      } else {
+        toast.error(res.msg || '切换入口失败');
+      }
+    } catch {
+      toast.error('网络错误，切换失败');
+    } finally {
+      setSwitchingDnsIds((prev) => {
+        const next = new Set(prev);
+        next.delete(tunnel.id);
+        return next;
+      });
+    }
+  };
 
   // 获取类型显示
   const getTypeDisplay = (type: number) => {
@@ -871,6 +983,94 @@ export default function TunnelPage() {
                           </div>
                         </div>
                       </div>
+
+                      {/* 策略 DNS 实时状态块 */}
+                      {tunnel.dnsPolicy?.enabled && (() => {
+                        const dp = tunnel.dnsPolicy;
+                        const activeNode = nodes.find((n) => n.id === dp.activeNodeId);
+                        const usedMb = (dp.activeTrafficBytes || 0) / (1024 * 1024);
+                        const nowMs = Date.now();
+                        const coolingList = Object.entries(dp.cooldownUntil || {})
+                          .filter(([, until]) => until > nowMs)
+                          .map(([nid, until]) => {
+                            const n = nodes.find((item) => item.id === Number(nid));
+                            const remainSec = Math.max(1, Math.ceil((until - nowMs) / 1000));
+                            const m = Math.floor(remainSec / 60);
+                            const s = remainSec % 60;
+                            return `${n?.name || `#${nid}`} ${m > 0 ? `${m}m${s}s` : `${s}s`}`;
+                          });
+                        const ruleParts: string[] = [];
+                        if (dp.peakBandwidthMbps > 0) {
+                          ruleParts.push(`峰值 ${dp.currentBandwidthMbps.toFixed(1)}/${dp.peakBandwidthMbps}Mbps(${dp.peakDurationSec}s)`);
+                        }
+                        if (dp.trafficLimitMb > 0) {
+                          ruleParts.push(`累计 ${usedMb.toFixed(1)}/${dp.trafficLimitMb}MB`);
+                        }
+                        if (dp.cooldownSec > 0) {
+                          ruleParts.push(`冷却 ${Math.round((dp.cooldownSec / 60) * 10) / 10}m`);
+                        }
+                        return (
+                          <div className="fz-cell p-2.5 space-y-1.5 text-left">
+                            <div className="flex items-center justify-between gap-2 min-w-0">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <Chip size="sm" variant="flat" color="primary" className="text-[10px] h-5 flex-shrink-0">
+                                  策略 DNS
+                                </Chip>
+                                <span
+                                  className="text-xs font-mono font-semibold text-foreground truncate"
+                                  title={dp.domain}
+                                >
+                                  {dp.domain}
+                                </span>
+                              </div>
+                              {isAdmin && (tunnel.inNodeId?.length || 0) >= 2 && (
+                                <Button
+                                  size="sm"
+                                  variant="flat"
+                                  color="secondary"
+                                  isLoading={switchingDnsIds.has(tunnel.id)}
+                                  onPress={() => handleSwitchDns(tunnel)}
+                                  className="h-6 min-h-6 min-w-0 px-2 text-[11px] flex-shrink-0"
+                                >
+                                  切入口
+                                </Button>
+                              )}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-default-600">
+                              <span className="truncate">
+                                当前入口：
+                                <span className="font-medium text-foreground">
+                                  {activeNode?.name || `#${dp.activeNodeId}`}
+                                </span>
+                              </span>
+                              <span className="font-mono text-default-500 flex-shrink-0">{dp.activeIp}</span>
+                            </div>
+
+                            {ruleParts.length > 0 && (
+                              <div className="text-[11px] text-default-500 font-mono truncate" title={ruleParts.join(' · ')}>
+                                {ruleParts.join(' · ')}
+                              </div>
+                            )}
+
+                            {coolingList.length > 0 && (
+                              <div className="text-[11px] text-warning-600 dark:text-warning-400 truncate">
+                                冷却中：{coolingList.join('、')}
+                              </div>
+                            )}
+
+                            {dp.lastError ? (
+                              <div className="text-[11px] text-danger truncate" title={dp.lastError}>
+                                异常：{dp.lastError}
+                              </div>
+                            ) : dp.lastSwitchReason ? (
+                              <div className="text-[11px] text-default-400 truncate" title={dp.lastSwitchReason}>
+                                最近：{dp.lastSwitchReason}
+                              </div>
+                            ) : null}
+                          </div>
+                        );
+                      })()}
                     </div>
                     
                     {/* 操作按钮：编辑 + 诊断 + 删除单行平铺 */}
@@ -1038,9 +1238,13 @@ export default function TunnelPage() {
                       isInvalid={!!errors.inIp}
                       errorMessage={errors.inIp}
                       variant="bordered"
-                      minRows={3}
-                      maxRows={5}
-                      description="支持多个IP，每行一个地址,为空时使用入口节点ip"
+                      minRows={2}
+                      maxRows={4}
+                      description={
+                        form.dnsPolicy.enabled && form.dnsPolicy.syncInIp
+                          ? '已开启策略 DNS 并自动同步，保存时将自动把入口地址更新为下方策略域名'
+                          : '支持多个IP，每行一个地址，为空时使用入口节点IP'
+                      }
                     />
 
                     <Divider />
@@ -1105,6 +1309,278 @@ export default function TunnelPage() {
                           </SelectItem>
                         ))}
                       </Select>
+                    </div>
+
+                    {/* 策略 DNS 配置（Cloudflare A 记录自动切换多入口） */}
+                    <div className="fz-cell p-3.5 space-y-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-foreground">
+                            策略 DNS（多入口达量无缝切换）
+                          </div>
+                          <p className="text-xs text-default-500 mt-0.5">
+                            通过 Cloudflare A 记录指向当前入口机，持续高带宽或累计流量达标时自动切换下一入口，循环往复
+                          </p>
+                        </div>
+                        <Switch
+                          size="sm"
+                          isSelected={form.dnsPolicy.enabled}
+                          onValueChange={(v) =>
+                            setForm((prev) => ({
+                              ...prev,
+                              dnsPolicy: { ...prev.dnsPolicy, enabled: v },
+                            }))
+                          }
+                          aria-label="启用策略 DNS"
+                        />
+                      </div>
+
+                      {form.dnsPolicy.enabled && (() => {
+                        const normDom = form.dnsPolicy.domain.trim().toLowerCase().replace(/\.+$/, '');
+                        const matchedZone = cfZones
+                          .filter((z) => normDom === z.name || normDom.endsWith(`.${z.name}`))
+                          .sort((a, b) => b.name.length - a.name.length)[0];
+                        const applyZoneSuffix = (zoneName: string) => {
+                          setForm((prev) => {
+                            const cur = prev.dnsPolicy.domain.trim().toLowerCase().replace(/\.+$/, '');
+                            const prevZone = cfZones
+                              .filter((z) => cur === z.name || cur.endsWith(`.${z.name}`))
+                              .sort((a, b) => b.name.length - a.name.length)[0];
+                            let sub = '';
+                            if (!cur) {
+                              sub = 'entry';
+                            } else if (prevZone) {
+                              sub = cur === prevZone.name ? '' : cur.slice(0, -(prevZone.name.length + 1));
+                            } else if (!cur.includes('.')) {
+                              sub = cur;
+                            } else {
+                              sub = cur.split('.')[0];
+                            }
+                            const nextDomain = sub ? `${sub}.${zoneName}` : zoneName;
+                            return {
+                              ...prev,
+                              dnsPolicy: { ...prev.dnsPolicy, domain: nextDomain },
+                            };
+                          });
+                        };
+
+                        return (
+                          <div className="space-y-3 pt-1">
+                            {!cfConfigured && (
+                              <Alert
+                                color="warning"
+                                variant="flat"
+                                className="text-xs"
+                                description="尚未在「系统设置 → 策略 DNS (Cloudflare)」配置 Cloudflare 凭证，请先前往系统设置保存并同步域名后再启用。"
+                              />
+                            )}
+
+                            {form.inNodeId.length < 2 && (
+                              <Alert
+                                color="primary"
+                                variant="flat"
+                                className="text-xs"
+                                description="当前仅选择了不足 2 个入口节点：保存后可正常创建域名 A 记录，勾选 ≥ 2 个入口节点后即可启用自动达量轮换切换。"
+                              />
+                            )}
+
+                            <div className="space-y-1.5">
+                              <Input
+                                label="策略域名（仅创建 A 记录）"
+                                placeholder={
+                                  cfZones.length > 0
+                                    ? `例如 entry.${cfZones[0].name}`
+                                    : '例如 entry.example.com'
+                                }
+                                value={form.dnsPolicy.domain}
+                                onValueChange={(v) =>
+                                  setForm((prev) => ({
+                                    ...prev,
+                                    dnsPolicy: { ...prev.dnsPolicy, domain: v },
+                                  }))
+                                }
+                                isInvalid={!!errors.dnsDomain}
+                                errorMessage={errors.dnsDomain}
+                                variant="bordered"
+                                size="sm"
+                                description={
+                                  matchedZone
+                                    ? `已匹配 Cloudflare 根域名：${matchedZone.name}（若该域名已有旧记录，保存时自动删除后新建 A 记录）`
+                                    : '直接输入完整域名；若该域名已被占用会自动删除旧记录再新建 A 记录（TTL 60s，仅 DNS）'
+                                }
+                              />
+
+                              {cfZones.length > 0 && (
+                                <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                                  <span className="text-[11px] text-default-500">已同步根域名：</span>
+                                  {cfZones.map((z) => {
+                                    const active = matchedZone?.id === z.id;
+                                    return (
+                                      <button
+                                        key={z.id}
+                                        type="button"
+                                        onClick={() => applyZoneSuffix(z.name)}
+                                        className={`px-2 py-0.5 text-[11px] rounded-md border transition-colors cursor-pointer ${
+                                          active
+                                            ? 'bg-primary/15 border-primary/50 text-primary font-medium'
+                                            : 'bg-[var(--fz-surface)] border-[var(--fz-hairline)] text-default-600 hover:border-primary/40 hover:text-foreground'
+                                        }`}
+                                      >
+                                        {z.name}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+
+                            {form.inNodeId.length > 0 && (
+                              <Select
+                                label="优先 / 当前指向入口机"
+                                placeholder="默认按入口顺序选择首个在线节点"
+                                selectedKeys={
+                                  form.dnsPolicy.preferredNodeId &&
+                                  form.inNodeId.some((c) => c.nodeId === form.dnsPolicy.preferredNodeId)
+                                    ? [String(form.dnsPolicy.preferredNodeId)]
+                                    : [String(form.inNodeId[0].nodeId)]
+                                }
+                                onSelectionChange={(keys) => {
+                                  const k = Array.from(keys)[0] as string;
+                                  if (k) {
+                                    setForm((prev) => ({
+                                      ...prev,
+                                      dnsPolicy: { ...prev.dnsPolicy, preferredNodeId: parseInt(k, 10) },
+                                    }));
+                                  }
+                                }}
+                                variant="bordered"
+                                size="sm"
+                              >
+                                {form.inNodeId.map((ct) => {
+                                  const n = nodes.find((item) => item.id === ct.nodeId);
+                                  return (
+                                    <SelectItem
+                                      key={String(ct.nodeId)}
+                                      textValue={n ? `${n.name} (${n.serverIp || ''})` : `节点 #${ct.nodeId}`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2 text-xs">
+                                        <span>{n?.name || `节点 #${ct.nodeId}`}</span>
+                                        <span className="font-mono text-default-400">{n?.serverIp || ''}</span>
+                                      </div>
+                                    </SelectItem>
+                                  );
+                                })}
+                              </Select>
+                            )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <NumberInput
+                                label="峰值带宽切换阈值"
+                                placeholder="0 表示关闭"
+                                value={form.dnsPolicy.peakBandwidthMbps}
+                                onValueChange={(v) =>
+                                  setForm((prev) => ({
+                                    ...prev,
+                                    dnsPolicy: { ...prev.dnsPolicy, peakBandwidthMbps: v },
+                                  }))
+                                }
+                                decimal
+                                min={0}
+                                max={100000}
+                                isInvalid={!!errors.dnsPeakBw}
+                                errorMessage={errors.dnsPeakBw}
+                                variant="bordered"
+                                size="sm"
+                                description="单向带宽持续达到该值即触发切换（0 = 关闭）"
+                                endContent={<span className="text-default-400 text-xs">Mbps</span>}
+                              />
+
+                              <NumberInput
+                                label="高带宽持续时长"
+                                placeholder="默认 30"
+                                value={form.dnsPolicy.peakDurationSec}
+                                onValueChange={(v) =>
+                                  setForm((prev) => ({
+                                    ...prev,
+                                    dnsPolicy: { ...prev.dnsPolicy, peakDurationSec: v },
+                                  }))
+                                }
+                                min={5}
+                                max={3600}
+                                isInvalid={!!errors.dnsPeakDur}
+                                errorMessage={errors.dnsPeakDur}
+                                variant="bordered"
+                                size="sm"
+                                description="避免瞬时抖动误切（建议 20–60 秒）"
+                                endContent={<span className="text-default-400 text-xs">秒</span>}
+                              />
+
+                              <NumberInput
+                                label="单入口累计流量切换阈值"
+                                placeholder="0 表示关闭"
+                                value={form.dnsPolicy.trafficLimitMb}
+                                onValueChange={(v) =>
+                                  setForm((prev) => ({
+                                    ...prev,
+                                    dnsPolicy: { ...prev.dnsPolicy, trafficLimitMb: v },
+                                  }))
+                                }
+                                decimal
+                                min={0}
+                                max={10000000}
+                                isInvalid={!!errors.dnsTraffic}
+                                errorMessage={errors.dnsTraffic}
+                                variant="bordered"
+                                size="sm"
+                                description={
+                                  form.dnsPolicy.trafficLimitMb > 0
+                                    ? `约 ${(form.dnsPolicy.trafficLimitMb / 1024).toFixed(2)} GB 后自动换下一个入口（0 = 关闭）`
+                                    : '当前入口累计消耗达到该流量后切换（0 = 关闭）'
+                                }
+                                endContent={<span className="text-default-400 text-xs">MB</span>}
+                              />
+
+                              <NumberInput
+                                label="入口冷却时间"
+                                placeholder="默认 3"
+                                value={form.dnsPolicy.cooldownMin}
+                                onValueChange={(v) =>
+                                  setForm((prev) => ({
+                                    ...prev,
+                                    dnsPolicy: { ...prev.dnsPolicy, cooldownMin: v },
+                                  }))
+                                }
+                                decimal
+                                min={0}
+                                max={1440}
+                                isInvalid={!!errors.dnsCooldown}
+                                errorMessage={errors.dnsCooldown}
+                                variant="bordered"
+                                size="sm"
+                                description="切出后的入口机冷却时间内不会被切回（默认 3 分钟）"
+                                endContent={<span className="text-default-400 text-xs">分钟</span>}
+                              />
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 pt-1">
+                              <span className="text-xs text-default-600">
+                                自动将隧道「入口IP」同步为该策略域名（推荐，转发管理直接显示域名）
+                              </span>
+                              <Switch
+                                size="sm"
+                                isSelected={form.dnsPolicy.syncInIp}
+                                onValueChange={(v) =>
+                                  setForm((prev) => ({
+                                    ...prev,
+                                    dnsPolicy: { ...prev.dnsPolicy, syncInIp: v },
+                                  }))
+                                }
+                                aria-label="同步入口IP为策略域名"
+                              />
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     {/* 隧道转发时显示转发链配置 */}
