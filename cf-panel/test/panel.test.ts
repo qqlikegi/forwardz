@@ -1353,6 +1353,8 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(polAfterBw.activeIp).toBe("2.2.2.20");
     expect(polAfterBw.pendingSwitchReason).toBe("");
     expect(polAfterBw.cooldownUntil["1"]).toBe(t0 + 50_000 + 180_000);
+    expect(polAfterBw.propagationUntil).toBe(t0 + 50_000 + 90_000);
+    expect(polAfterBw.drainingNodeId).toBe(1);
     expect(cfRecords[0].content).toBe("2.2.2.20");
     expect(switchNotifyCount).toBe(1);
 
@@ -1383,6 +1385,8 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(polCycleBack.activeNodeId).toBe(1);
     expect(polCycleBack.activeIp).toBe("1.1.1.10");
     expect(polCycleBack.cooldownUntil["2"]).toBe(t0 + 240_000 + 180_000);
+    expect(polCycleBack.propagationUntil).toBe(t0 + 240_000 + 90_000);
+    expect(polCycleBack.drainingNodeId).toBe(2);
     expect(cfRecords[0].content).toBe("1.1.1.10");
 
     // 5.5 手动切换不受冷却时间限制，且不施加冷却：入口 B 仍在冷却期时手动切入口应立即切过去，且入口 A 不会被加冷却
@@ -1724,5 +1728,202 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(utAfterSync.data.find((r) => r.tunnelId === tid)?.expTime).toBe(expWithSync);
 
     ag.ws.close(1000, "done");
+  });
+
+  it("策略 DNS：TTL 缓存无缝切换保护（同域原子 PATCH + 90s 传播防震荡 + 冷却下限 + 动态尾流提前切换）", async () => {
+    const settings = new Map<string, string>();
+    const mockNodes = new Map<number, { id: number; name: string; serverIp: string; status: number }>([
+      [1, { id: 1, name: "入口A", serverIp: "10.0.0.1", status: 1 }],
+      [2, { id: 2, name: "入口B", serverIp: "10.0.0.2", status: 1 }],
+      [3, { id: 3, name: "入口C", serverIp: "10.0.0.3", status: 1 }],
+    ]);
+    const mockDb = {
+      getSetting: (k: string) => settings.get(k) ?? "",
+      setSetting: (k: string, v: string) => {
+        settings.set(k, v);
+      },
+      getNode: (id: number) => mockNodes.get(id) ?? null,
+      listChains: () => [
+        { nodeId: 1, chainType: 1, inx: 0 },
+        { nodeId: 2, chainType: 1, inx: 1 },
+        { nodeId: 3, chainType: 1, inx: 2 },
+      ],
+    } as unknown as Parameters<typeof handleDnsConfigSave>[0];
+
+    const cfCalls: string[] = [];
+    const cfRecords: Array<{ id: string; name: string; type: string; content: string; ttl: number; proxied: boolean }> = [];
+    let recSeq = 1;
+    const mockCfFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+      const method = (init?.method || "GET").toUpperCase();
+      cfCalls.push(`${method} ${url.pathname}`);
+      if (method === "GET" && url.pathname === "/client/v4/zones") {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ id: "zone-ttl", name: "ttl.test", status: "active" }],
+            result_info: { total_pages: 1 },
+          }),
+        );
+      }
+      if (method === "GET" && url.pathname === "/client/v4/zones/zone-ttl/dns_records") {
+        const name = url.searchParams.get("name");
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: cfRecords.filter((r) => !name || r.name === name),
+          }),
+        );
+      }
+      if (method === "POST" && url.pathname === "/client/v4/zones/zone-ttl/dns_records") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        const rec = {
+          id: `ttl-rec-${recSeq++}`,
+          name: body.name,
+          type: body.type,
+          content: body.content,
+          ttl: body.ttl,
+          proxied: Boolean(body.proxied),
+        };
+        cfRecords.push(rec);
+        return new Response(JSON.stringify({ success: true, result: rec }));
+      }
+      if (method === "PATCH" && url.pathname.startsWith("/client/v4/zones/zone-ttl/dns_records/")) {
+        const id = url.pathname.split("/").pop()!;
+        const rec = cfRecords.find((r) => r.id === id);
+        if (!rec) {
+          return new Response(JSON.stringify({ success: false, errors: [{ message: "not found" }] }), { status: 404 });
+        }
+        const body = JSON.parse(String(init?.body || "{}"));
+        rec.content = body.content;
+        rec.ttl = body.ttl;
+        rec.proxied = Boolean(body.proxied);
+        return new Response(JSON.stringify({ success: true, result: rec }));
+      }
+      return new Response(JSON.stringify({ success: false, errors: [{ message: "unexpected" }] }), { status: 404 });
+    };
+
+    await handleDnsConfigSave(
+      mockDb,
+      { authMode: "token", apiKey: "cf-ttl-token-1234567890", syncZones: true },
+      mockCfFetch,
+    );
+
+    // 1. 首次绑定创建 A 记录 (TTL 60s, cooldownSec=60s 故意设短以验证自动补齐到 90s 下限)
+    const bind1 = await applyTunnelDnsPolicyOnSave(
+      mockDb,
+      20,
+      [1, 2, 3],
+      {
+        enabled: true,
+        domain: "edge.ttl.test",
+        preferredNodeId: 1,
+        peakBandwidthMbps: 50,
+        peakDurationSec: 20,
+        trafficLimitMb: 1000,
+        cooldownSec: 60,
+        ttl: 60,
+        deferOnLargeDownload: false,
+      },
+      new Map(),
+      mockCfFetch,
+    );
+    expect(bind1.ok).toBe(true);
+    expect(cfRecords[0].id).toBe("ttl-rec-1");
+
+    // 2. 同域编辑策略参数必须走原子 PATCH，不得触发 DELETE 造成 NXDOMAIN 负缓存空窗
+    cfCalls.length = 0;
+    const bind2 = await applyTunnelDnsPolicyOnSave(
+      mockDb,
+      20,
+      [1, 2, 3],
+      {
+        enabled: true,
+        domain: "edge.ttl.test",
+        preferredNodeId: 1,
+        peakBandwidthMbps: 50,
+        peakDurationSec: 20,
+        trafficLimitMb: 1000,
+        cooldownSec: 60,
+        ttl: 60,
+        deferOnLargeDownload: false,
+      },
+      new Map(),
+      mockCfFetch,
+    );
+    expect(bind2.ok).toBe(true);
+    expect(cfCalls).toEqual(["PATCH /client/v4/zones/zone-ttl/dns_records/ttl-rec-1"]);
+
+    // 3. 入口 A 峰值带宽持续达标 -> 自动切到入口 B，入口 A 冷却被自动兜底抬升至 90s（TTL 60s + 30s）
+    const engine = new StrategyDnsEngine();
+    const host = {
+      db: mockDb,
+      getTelemetryMap: () => new Map(),
+      fetchImpl: mockCfFetch,
+    };
+    const t0 = 1_710_000_000_000;
+    // 80 Mbps = 10_000_000 B/s
+    await engine.onTelemetrySample(
+      host,
+      1,
+      { cpuUsage: 20, memoryUsage: 20, uploadTraffic: 0, downloadTraffic: 0, uploadSpeed: 10_000_000, downloadSpeed: 10_000_000, uptime: 100 },
+      t0,
+    );
+    await engine.onTelemetrySample(
+      host,
+      1,
+      { cpuUsage: 20, memoryUsage: 20, uploadTraffic: 100_000_000, downloadTraffic: 100_000_000, uploadSpeed: 10_000_000, downloadSpeed: 10_000_000, uptime: 125 },
+      t0 + 25_000,
+    );
+    const polB = engine.getPolicies(mockDb).get(20)!;
+    expect(polB.activeNodeId).toBe(2);
+    expect(polB.drainingNodeId).toBe(1);
+    expect(polB.propagationUntil).toBe(t0 + 25_000 + 90_000);
+    expect(polB.cooldownUntil["1"]).toBe(t0 + 25_000 + 90_000);
+    expect(cfRecords[0].content).toBe("10.0.0.2");
+
+    // 4. 在 90s TTL 传播稳定期内，即使入口 C 完全健康且无冷却、入口 B 持续高带宽 + 大流量，也严禁再次自动切换防震荡
+    await engine.onTelemetrySample(
+      host,
+      2,
+      { cpuUsage: 30, memoryUsage: 30, uploadTraffic: 10_000_000, downloadTraffic: 10_000_000, uploadSpeed: 10_000_000, downloadSpeed: 10_000_000, uptime: 200 },
+      t0 + 35_000,
+    );
+    await engine.onTelemetrySample(
+      host,
+      2,
+      { cpuUsage: 30, memoryUsage: 30, uploadTraffic: 410_000_000, downloadTraffic: 410_000_000, uploadSpeed: 10_000_000, downloadSpeed: 10_000_000, uptime: 245 },
+      t0 + 80_000,
+    );
+    const polDuringProp = engine.getPolicies(mockDb).get(20)!;
+    expect(polDuringProp.activeNodeId).toBe(2);
+    expect(polDuringProp.highBwSinceMs).toBe(0);
+    expect(cfRecords[0].content).toBe("10.0.0.2");
+
+    // 5. 90s TTL 传播稳定期结束后 (t0 + 120s > t0 + 115s)：
+    // 入口 B 累计流量达到 919.3 MB (< 1000 MB)，加上当前 3 MB/s × 30s(半个TTL) = ~85.8 MB 预计尾流 >= 1000 MB，
+    // 在撞上限速线之前提前无缝切换到入口 C，且切换原因明确标注 TTL 排空余量
+    await engine.onTelemetrySample(
+      host,
+      2,
+      {
+        cpuUsage: 15,
+        memoryUsage: 25,
+        uploadTraffic: 492_000_000,
+        downloadTraffic: 492_000_000,
+        uploadSpeed: 1_500_000,
+        downloadSpeed: 1_500_000,
+        uptime: 285,
+      },
+      t0 + 120_000,
+    );
+    const polC = engine.getPolicies(mockDb).get(20)!;
+    expect(polC.activeNodeId).toBe(3);
+    expect(polC.activeIp).toBe("10.0.0.3");
+    expect(polC.drainingNodeId).toBe(2);
+    expect(polC.propagationUntil).toBe(t0 + 120_000 + 90_000);
+    expect(polC.lastSwitchReason).toContain("累计流量预留 TTL 排空余量达标");
+    expect(polC.lastSwitchReason).toContain("入口B → 入口C");
+    expect(cfRecords[0].content).toBe("10.0.0.3");
   });
 });

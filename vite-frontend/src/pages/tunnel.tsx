@@ -186,15 +186,17 @@ export default function TunnelPage() {
     loadData();
   }, []);
 
-  // 有入口处于冷却倒计时时每秒刷新一次显示，倒计时结束后自动停止
+  // 有入口处于冷却或 DNS TTL 传播排空倒计时时每秒刷新一次显示，倒计时结束后自动停止
   useEffect(() => {
-    const hasActiveCooldown = tunnels.some((t) => {
-      const cool = t.dnsPolicy?.cooldownUntil;
-      if (!cool) return false;
+    const hasActiveTimer = tunnels.some((t) => {
+      const dp = t.dnsPolicy;
+      if (!dp) return false;
       const now = Date.now();
-      return Object.values(cool).some((until) => until > now);
+      if ((dp.propagationUntil ?? 0) > now) return true;
+      const cool = dp.cooldownUntil;
+      return Boolean(cool && Object.values(cool).some((until) => until > now));
     });
-    if (!hasActiveCooldown) return;
+    if (!hasActiveTimer) return;
     const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [tunnels]);
@@ -1105,6 +1107,8 @@ export default function TunnelPage() {
                               {entries.map((ct) => {
                                 const n = nodes.find((item) => item.id === ct.nodeId);
                                 const isActive = ct.nodeId === dp.activeNodeId;
+                                const isPropagating = (dp.propagationUntil ?? 0) > nowMs;
+                                const isDraining = isPropagating && !isActive && ct.nodeId === dp.drainingNodeId;
                                 const coolUntil = dp.cooldownUntil?.[String(ct.nodeId)] ?? 0;
                                 const isCooling = !isActive && coolUntil > nowMs;
                                 const isOffline = Boolean(n && n.status !== 1);
@@ -1143,9 +1147,11 @@ export default function TunnelPage() {
                                             ? 'bg-success'
                                             : isOffline || isPausedNode
                                               ? 'bg-default-400'
-                                              : isCooling
-                                                ? 'bg-warning'
-                                                : 'bg-default-300'
+                                              : isDraining
+                                                ? 'bg-primary'
+                                                : isCooling
+                                                  ? 'bg-warning'
+                                                  : 'bg-default-300'
                                         }`}
                                       />
                                       <span
@@ -1168,6 +1174,10 @@ export default function TunnelPage() {
                                       ) : isPausedNode ? (
                                         <span className="text-[10px] text-warning-700 dark:text-warning-300 bg-warning/10 px-1 py-0.5 rounded-[4px] leading-none flex-shrink-0">
                                           暂停
+                                        </span>
+                                      ) : isDraining ? (
+                                        <span className="text-[10px] text-primary bg-primary/10 px-1 py-0.5 rounded-[4px] leading-none flex-shrink-0 tabular-nums">
+                                          TTL 排空中 {fmtRemain(dp.propagationUntil!)}
                                         </span>
                                       ) : isCooling ? (
                                         <span className="text-[10px] text-warning-700 dark:text-warning-300 bg-warning/10 px-1 py-0.5 rounded-[4px] leading-none flex-shrink-0 tabular-nums">
@@ -1236,7 +1246,7 @@ export default function TunnelPage() {
                               </div>
                             )}
 
-                            {/* 状态提示条：仅在异常 / 大文件传输保护暂缓 / 发生过真实切换时显示 */}
+                            {/* 状态提示条：异常 / 大文件传输保护 / TTL 传播稳定期 / 真实切换原因 */}
                             {dp.lastError ? (
                               <div
                                 className="rounded-[5px] bg-danger/10 text-danger px-2 py-1 text-[11px] truncate"
@@ -1250,6 +1260,10 @@ export default function TunnelPage() {
                                 title={dp.pendingSwitchReason}
                               >
                                 大文件传输保护中：待速率回落后自动切入口
+                              </div>
+                            ) : (dp.propagationUntil ?? 0) > nowMs ? (
+                              <div className="rounded-[5px] bg-primary/10 text-primary px-2 py-1 text-[11px] truncate tabular-nums">
+                                DNS 传播中（{fmtRemain(dp.propagationUntil!)}）· 旧入口保持在线排空，期间不自动再切
                               </div>
                             ) : showReason ? (
                               <div

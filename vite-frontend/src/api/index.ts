@@ -164,6 +164,8 @@ export interface TunnelDnsPolicy {
   highBwSinceMs: number;
   sustainedTransferSinceMs?: number;
   pendingSwitchReason?: string;
+  propagationUntil?: number;
+  drainingNodeId?: number;
   currentBandwidthMbps: number;
   cooldownUntil: Record<string, number>;
   lastSwitchAt: number;

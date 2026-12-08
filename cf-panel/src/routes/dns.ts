@@ -10,9 +10,16 @@ const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 const DEFAULT_TTL = 60;
 const DEFAULT_COOLDOWN_SEC = 180; // 3 分钟
 const DEFAULT_PEAK_DURATION_SEC = 30;
+const TTL_PROPAGATION_BUFFER_SEC = 30; // TTL(60s) + 30s 缓存尾流缓冲 = 90s 稳定保护期
+const TTL_TAIL_MARGIN_MAX_RATIO = 0.15; // 累计流量 TTL 尾流预留上限（最多提前 15%）
 const LARGE_DL_ACTIVE_MBPS = 16; // 持续 ≥ 16 Mbps (2 MB/s) 视为高速传输中
 const LARGE_DL_IDLE_MBPS = 8; // 回落至 < 8 Mbps (1 MB/s) 视为大文件传输结束
 const LARGE_DL_SUSTAINED_MS = 20_000; // 连续高速传输 ≥ 20 秒认定为大文件下载
+
+function ttlGraceDurationMs(ttl: number): number {
+  const effectiveTtl = ttl === 1 ? 300 : Math.max(60, ttl || DEFAULT_TTL);
+  return (effectiveTtl + TTL_PROPAGATION_BUFFER_SEC) * 1000;
+}
 const IPV4_RE =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 const DOMAIN_RE =
@@ -54,6 +61,8 @@ export interface TunnelDnsPolicy {
   highBwSinceMs: number;
   sustainedTransferSinceMs: number;
   pendingSwitchReason: string;
+  propagationUntil: number; // TTL 传播与旧入口排空稳定截止时间戳（期间禁止自动再次切出，防 DNS 震荡）
+  drainingNodeId: number; // 刚切出、正在等待 TTL 缓存排空的旧入口 ID
   currentBandwidthMbps: number;
   cooldownUntil: Record<string, number>;
   lastSwitchAt: number;
@@ -207,6 +216,8 @@ function normalizePolicy(raw: Partial<TunnelDnsPolicy>): TunnelDnsPolicy {
     highBwSinceMs: intNonNeg(raw.highBwSinceMs, 0),
     sustainedTransferSinceMs: intNonNeg(raw.sustainedTransferSinceMs, 0),
     pendingSwitchReason: typeof raw.pendingSwitchReason === "string" ? raw.pendingSwitchReason : "",
+    propagationUntil: intNonNeg(raw.propagationUntil, 0),
+    drainingNodeId: intNonNeg(raw.drainingNodeId, 0),
     currentBandwidthMbps: Math.round(numNonNeg(raw.currentBandwidthMbps, 0) * 100) / 100,
     cooldownUntil,
     lastSwitchAt: intNonNeg(raw.lastSwitchAt, 0),
@@ -725,15 +736,22 @@ export async function applyTunnelDnsPolicyOnSave(
       ? Math.trunc(input.ttl)
       : prev?.ttl ?? DEFAULT_TTL;
 
+  const sameManagedDomain = Boolean(
+    prev && prev.recordId && prev.domain === domain && prev.zoneId === zone.id,
+  );
   // 若域名变更，清理之前由 ForwardZ 管理的旧域名记录
-  if (prev && prev.recordId && (prev.domain !== domain || prev.zoneId !== zone.id)) {
+  if (prev && prev.recordId && !sameManagedDomain) {
     await deleteCfRecordBestEffort(cfCfg, prev.zoneId, prev.recordId, fetchImpl);
   }
 
   let recordId = "";
   try {
-    // 严格遵守需求：编辑或新建隧道时若域名被占用则删除旧记录再新建 A 记录
-    recordId = await replaceCfARecord(cfCfg, zone.id, domain, targetIp, ttl, fetchImpl);
+    // 同域名已有受管记录时优先 PATCH 原子更新（零 NXDOMAIN 负缓存空窗）；
+    // 新建或更换域名时按需先删除同名旧记录再新建干净 A 记录。
+    recordId =
+      sameManagedDomain && prev
+        ? await updateOrReplaceCfARecord(cfCfg, zone.id, prev.recordId, domain, targetIp, ttl, fetchImpl)
+        : await replaceCfARecord(cfCfg, zone.id, domain, targetIp, ttl, fetchImpl);
   } catch (e) {
     return {
       ok: false,
@@ -741,7 +759,9 @@ export async function applyTunnelDnsPolicyOnSave(
     };
   }
 
-  const sameActiveNode = prev && prev.activeNodeId === chosenNodeId;
+  const sameActiveNode = Boolean(prev && prev.activeNodeId === chosenNodeId);
+  const switchedSameDomain = Boolean(sameManagedDomain && prev && prev.activeNodeId > 0 && !sameActiveNode);
+  const graceMs = ttlGraceDurationMs(ttl);
   const snap = telemetryMap?.get(chosenNodeId);
   const nextPolicy = normalizePolicy({
     enabled: true,
@@ -758,17 +778,27 @@ export async function applyTunnelDnsPolicyOnSave(
     deferOnLargeDownload: input.deferOnLargeDownload ?? prev?.deferOnLargeDownload ?? true,
     activeNodeId: chosenNodeId,
     activeIp: targetIp,
-    activeSinceMs: sameActiveNode ? prev.activeSinceMs || now : now,
-    activeTrafficBytes: sameActiveNode ? prev.activeTrafficBytes : 0,
-    lastSampleUpBytes: sameActiveNode ? prev.lastSampleUpBytes : snap?.uploadTraffic ?? 0,
-    lastSampleDownBytes: sameActiveNode ? prev.lastSampleDownBytes : snap?.downloadTraffic ?? 0,
-    highBwSinceMs: sameActiveNode ? prev.highBwSinceMs : 0,
-    sustainedTransferSinceMs: sameActiveNode ? prev.sustainedTransferSinceMs : 0,
-    pendingSwitchReason: sameActiveNode ? prev.pendingSwitchReason : "",
-    currentBandwidthMbps: sameActiveNode ? prev.currentBandwidthMbps : 0,
+    activeSinceMs: sameActiveNode ? prev!.activeSinceMs || now : now,
+    activeTrafficBytes: sameActiveNode ? prev!.activeTrafficBytes : 0,
+    lastSampleUpBytes: sameActiveNode ? prev!.lastSampleUpBytes : snap?.uploadTraffic ?? 0,
+    lastSampleDownBytes: sameActiveNode ? prev!.lastSampleDownBytes : snap?.downloadTraffic ?? 0,
+    highBwSinceMs: sameActiveNode ? prev!.highBwSinceMs : 0,
+    sustainedTransferSinceMs: sameActiveNode ? prev!.sustainedTransferSinceMs : 0,
+    pendingSwitchReason: sameActiveNode ? prev!.pendingSwitchReason : "",
+    propagationUntil: sameActiveNode
+      ? prev!.propagationUntil
+      : switchedSameDomain
+        ? now + graceMs
+        : 0,
+    drainingNodeId: sameActiveNode
+      ? prev!.drainingNodeId
+      : switchedSameDomain
+        ? prev!.activeNodeId
+        : 0,
+    currentBandwidthMbps: sameActiveNode ? prev!.currentBandwidthMbps : 0,
     cooldownUntil: prev?.cooldownUntil ?? {},
-    lastSwitchAt: sameActiveNode ? prev.lastSwitchAt : now,
-    lastSwitchReason: sameActiveNode ? prev.lastSwitchReason : `初始化指向 ${chosenNode.name}`,
+    lastSwitchAt: sameActiveNode ? prev!.lastSwitchAt : now,
+    lastSwitchReason: sameActiveNode ? prev!.lastSwitchReason : `初始化指向 ${chosenNode.name}`,
     lastError: "",
   });
 
@@ -901,9 +931,13 @@ export class StrategyDnsEngine {
         pol.lastSampleDownBytes = snap.downloadTraffic;
       }
 
-      // 清理过期冷却
+      // 清理过期冷却与已完成的 TTL 传播排空状态
       for (const [k, until] of Object.entries(pol.cooldownUntil)) {
         if (until <= nowMs) delete pol.cooldownUntil[k];
+      }
+      if (pol.propagationUntil > 0 && pol.propagationUntil <= nowMs) {
+        pol.propagationUntil = 0;
+        pol.drainingNodeId = 0;
       }
 
       // 跟踪是否正处于持续大文件传输（连续 ≥20s 速率 ≥16 Mbps；回落 <8 Mbps 视为传输结束）
@@ -914,6 +948,15 @@ export class StrategyDnsEngine {
       } else if (bwMbps < LARGE_DL_IDLE_MBPS) {
         pol.sustainedTransferSinceMs = 0;
       }
+
+      // TTL 传播稳定期（默认 60s TTL + 30s 缓存尾流 = 90s）：
+      // DNS 尚未全网生效且旧入口仍在排空期间，禁止触发自动再切换与高带宽计时，避免解析分裂与乒乓震荡
+      if (pol.propagationUntil > nowMs) {
+        pol.highBwSinceMs = 0;
+        this.persist(host.db, false);
+        continue;
+      }
+
       const isLargeTransferActive =
         pol.deferOnLargeDownload &&
         pol.sustainedTransferSinceMs > 0 &&
@@ -938,12 +981,23 @@ export class StrategyDnsEngine {
         pol.highBwSinceMs = 0;
       }
 
-      // 2. 累计流量达标检测
+      // 2. 累计流量达标检测（含 TTL 60s 排空尾流动态预留，上限提前 15%，防止切换后尾流撑爆限速线）
       if (!triggerReason && pol.trafficLimitMb > 0) {
         const limitBytes = pol.trafficLimitMb * 1024 * 1024;
-        if (pol.activeTrafficBytes >= limitBytes) {
+        const effectiveTtlSec = pol.ttl === 1 ? 300 : Math.max(60, pol.ttl || DEFAULT_TTL);
+        const totalBytesPerSec = Math.max(0, snap.uploadSpeed) + Math.max(0, snap.downloadSpeed);
+        const estimatedTailBytes = Math.min(
+          limitBytes * TTL_TAIL_MARGIN_MAX_RATIO,
+          totalBytesPerSec * (effectiveTtlSec * 0.5),
+        );
+        if (pol.activeTrafficBytes + estimatedTailBytes >= limitBytes) {
           const usedMb = pol.activeTrafficBytes / (1024 * 1024);
-          triggerReason = `累计流量达标 (${usedMb.toFixed(1)} ≥ ${pol.trafficLimitMb} MB)`;
+          if (pol.activeTrafficBytes >= limitBytes) {
+            triggerReason = `累计流量达标 (${usedMb.toFixed(1)} ≥ ${pol.trafficLimitMb} MB)`;
+          } else {
+            const tailMb = estimatedTailBytes / (1024 * 1024);
+            triggerReason = `累计流量预留 TTL 排空余量达标 (${usedMb.toFixed(1)} + 预计尾流 ${tailMb.toFixed(0)} ≥ ${pol.trafficLimitMb} MB)`;
+          }
         }
       }
 
@@ -1063,9 +1117,11 @@ export class StrategyDnsEngine {
 
       const oldNodeId = pol.activeNodeId;
       const oldNodeName = oldNodeId > 0 ? host.db.getNode(oldNodeId)?.name || `#${oldNodeId}` : "";
-      // 仅自动切换施加冷却期；手动切换不受冷却限制，也不给切出入口加冷却
+      const graceMs = ttlGraceDurationMs(pol.ttl);
+      // 仅自动切换施加冷却期（下限自动覆盖 TTL+30s 排空期）；手动切换不受冷却限制，也不给切出入口加冷却
       if (!isManual && oldNodeId > 0 && oldNodeId !== nextTarget.nodeId && pol.cooldownSec > 0) {
-        pol.cooldownUntil[String(oldNodeId)] = nowMs + pol.cooldownSec * 1000;
+        const effectiveCooldownMs = Math.max(pol.cooldownSec * 1000, graceMs);
+        pol.cooldownUntil[String(oldNodeId)] = nowMs + effectiveCooldownMs;
       }
       // 被切换为当前活跃入口的节点清除冷却标记，避免同时显示为当前入口又在冷却中
       delete pol.cooldownUntil[String(nextTarget.nodeId)];
@@ -1085,6 +1141,8 @@ export class StrategyDnsEngine {
       pol.highBwSinceMs = 0;
       pol.sustainedTransferSinceMs = 0;
       pol.pendingSwitchReason = "";
+      pol.propagationUntil = nowMs + graceMs;
+      pol.drainingNodeId = oldNodeId > 0 && oldNodeId !== nextTarget.nodeId ? oldNodeId : 0;
       pol.currentBandwidthMbps = 0;
       pol.lastSwitchAt = nowMs;
       pol.lastSwitchReason = oldNodeName

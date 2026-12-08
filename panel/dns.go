@@ -25,10 +25,22 @@ const (
 	defaultDNSTTL          = 60
 	defaultDNSCooldownSec  = 180
 	defaultPeakDurationSec = 30
+	ttlPropagationBufSec   = 30
+	ttlTailMarginMaxRatio  = 0.15
 	largeDLActiveMbps      = 16.0
 	largeDLIdleMbps        = 8.0
 	largeDLSustainedMs     = 20_000
 )
+
+func ttlGraceDurationMs(ttl int) int64 {
+	eff := ttl
+	if eff == 1 {
+		eff = 300
+	} else if eff < 60 {
+		eff = defaultDNSTTL
+	}
+	return int64(eff+ttlPropagationBufSec) * 1000
+}
 
 var (
 	dnsDomainRe  = regexp.MustCompile(`^(?i)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
@@ -72,6 +84,8 @@ type TunnelDNSPolicy struct {
 	HighBwSinceMs            int64            `json:"highBwSinceMs"`
 	SustainedTransferSinceMs int64            `json:"sustainedTransferSinceMs"`
 	PendingSwitchReason      string           `json:"pendingSwitchReason"`
+	PropagationUntil         int64            `json:"propagationUntil"`
+	DrainingNodeID           int64            `json:"drainingNodeId"`
 	CurrentBandwidthMbps     float64          `json:"currentBandwidthMbps"`
 	CooldownUntil            map[string]int64 `json:"cooldownUntil"`
 	LastSwitchAt             int64            `json:"lastSwitchAt"`
@@ -864,16 +878,25 @@ func applyTunnelDNSPolicyOnSave(tunnelID int64, entranceIDs []int64, input *Tunn
 		ttl = *input.TTL
 	}
 
-	if prev != nil && prev.RecordID != "" && (prev.Domain != domain || prev.ZoneID != zone.ID) {
+	sameManagedDomain := prev != nil && prev.RecordID != "" && prev.Domain == domain && prev.ZoneID == zone.ID
+	if prev != nil && prev.RecordID != "" && !sameManagedDomain {
 		deleteCFRecordBestEffort(cfCfg, prev.ZoneID, prev.RecordID)
 	}
 
-	recordID, err := replaceCFARecord(cfCfg, zone.ID, domain, targetIP, ttl)
+	var recordID string
+	var err error
+	if sameManagedDomain {
+		recordID, err = updateOrReplaceCFARecord(cfCfg, zone.ID, prev.RecordID, domain, targetIP, ttl)
+	} else {
+		recordID, err = replaceCFARecord(cfCfg, zone.ID, domain, targetIP, ttl)
+	}
 	if err != nil {
 		return fmt.Errorf("Cloudflare 创建/更新 A 记录失败: %v", err)
 	}
 
 	sameActive := prev != nil && prev.ActiveNodeID == chosenID
+	switchedSameDomain := sameManagedDomain && prev.ActiveNodeID > 0 && !sameActive
+	graceMs := ttlGraceDurationMs(ttl)
 	syncInIP := true
 	if input.SyncInIP != nil {
 		syncInIP = *input.SyncInIP
@@ -943,6 +966,8 @@ func applyTunnelDNSPolicyOnSave(tunnelID int64, entranceIDs []int64, input *Tunn
 		next.HighBwSinceMs = prev.HighBwSinceMs
 		next.SustainedTransferSinceMs = prev.SustainedTransferSinceMs
 		next.PendingSwitchReason = prev.PendingSwitchReason
+		next.PropagationUntil = prev.PropagationUntil
+		next.DrainingNodeID = prev.DrainingNodeID
 		next.CurrentBandwidthMbps = prev.CurrentBandwidthMbps
 		next.LastSwitchAt = prev.LastSwitchAt
 		next.LastSwitchReason = prev.LastSwitchReason
@@ -955,6 +980,10 @@ func applyTunnelDNSPolicyOnSave(tunnelID int64, entranceIDs []int64, input *Tunn
 		}
 		next.LastSwitchAt = now
 		next.LastSwitchReason = "初始化指向 " + chosenNode.Name
+		if switchedSameDomain {
+			next.PropagationUntil = now + graceMs
+			next.DrainingNodeID = prev.ActiveNodeID
+		}
 	}
 	if prev != nil {
 		for k, until := range prev.CooldownUntil {
@@ -1028,6 +1057,10 @@ func (e *StrategyDNSEngine) onTelemetrySample(nodeID int64, snap *NodeSystemInfo
 				delete(pol.CooldownUntil, k)
 			}
 		}
+		if pol.PropagationUntil > 0 && pol.PropagationUntil <= now {
+			pol.PropagationUntil = 0
+			pol.DrainingNodeID = 0
+		}
 
 		if bwMbps >= largeDLActiveMbps {
 			if pol.SustainedTransferSinceMs == 0 {
@@ -1036,6 +1069,13 @@ func (e *StrategyDNSEngine) onTelemetrySample(nodeID int64, snap *NodeSystemInfo
 		} else if bwMbps < largeDLIdleMbps {
 			pol.SustainedTransferSinceMs = 0
 		}
+
+		// TTL 传播稳定期内禁止触发自动再切换，防止 DNS 未生效前发生乒乓震荡
+		if pol.PropagationUntil > now {
+			pol.HighBwSinceMs = 0
+			continue
+		}
+
 		isLargeTransferActive := pol.DeferOnLargeDownload &&
 			pol.SustainedTransferSinceMs > 0 &&
 			now-pol.SustainedTransferSinceMs >= largeDLSustainedMs
@@ -1059,10 +1099,23 @@ func (e *StrategyDNSEngine) onTelemetrySample(nodeID int64, snap *NodeSystemInfo
 		}
 
 		if reason == "" && pol.TrafficLimitMB > 0 {
-			limitBytes := int64(pol.TrafficLimitMB * 1024 * 1024)
-			if pol.ActiveTrafficBytes >= limitBytes {
+			limitBytes := pol.TrafficLimitMB * 1024 * 1024
+			effTTLSec := float64(pol.TTL)
+			if pol.TTL == 1 {
+				effTTLSec = 300
+			} else if pol.TTL < 60 {
+				effTTLSec = defaultDNSTTL
+			}
+			totalBps := math.Max(0, snap.UploadSpeed) + math.Max(0, snap.DownloadSpeed)
+			tailBytes := math.Min(limitBytes*ttlTailMarginMaxRatio, totalBps*(effTTLSec*0.5))
+			if float64(pol.ActiveTrafficBytes)+tailBytes >= limitBytes {
 				usedMB := float64(pol.ActiveTrafficBytes) / (1024.0 * 1024.0)
-				reason = fmt.Sprintf("累计流量达标 (%.1f ≥ %.1f MB)", usedMB, pol.TrafficLimitMB)
+				if float64(pol.ActiveTrafficBytes) >= limitBytes {
+					reason = fmt.Sprintf("累计流量达标 (%.1f ≥ %.1f MB)", usedMB, pol.TrafficLimitMB)
+				} else {
+					tailMB := tailBytes / (1024.0 * 1024.0)
+					reason = fmt.Sprintf("累计流量预留 TTL 排空余量达标 (%.1f + 预计尾流 %.0f ≥ %.1f MB)", usedMB, tailMB, pol.TrafficLimitMB)
+				}
 			}
 		}
 
@@ -1199,11 +1252,16 @@ func (e *StrategyDNSEngine) performSwitch(tunnelID int64, reason string, targetN
 				oldName = fmt.Sprintf("#%d", oldID)
 			}
 		}
+		graceMs := ttlGraceDurationMs(cur.TTL)
 		if !isManual && oldID > 0 && oldID != nextID && cur.CooldownSec > 0 {
 			if cur.CooldownUntil == nil {
 				cur.CooldownUntil = map[string]int64{}
 			}
-			cur.CooldownUntil[strconv.FormatInt(oldID, 10)] = now + int64(cur.CooldownSec)*1000
+			effCooldownMs := int64(cur.CooldownSec) * 1000
+			if effCooldownMs < graceMs {
+				effCooldownMs = graceMs
+			}
+			cur.CooldownUntil[strconv.FormatInt(oldID, 10)] = now + effCooldownMs
 		}
 		if cur.CooldownUntil != nil {
 			delete(cur.CooldownUntil, strconv.FormatInt(nextID, 10))
@@ -1228,6 +1286,12 @@ func (e *StrategyDNSEngine) performSwitch(tunnelID int64, reason string, targetN
 		cur.HighBwSinceMs = 0
 		cur.SustainedTransferSinceMs = 0
 		cur.PendingSwitchReason = ""
+		cur.PropagationUntil = now + graceMs
+		if oldID > 0 && oldID != nextID {
+			cur.DrainingNodeID = oldID
+		} else {
+			cur.DrainingNodeID = 0
+		}
 		cur.CurrentBandwidthMbps = 0
 		cur.LastSwitchAt = now
 		if oldName != "" {
