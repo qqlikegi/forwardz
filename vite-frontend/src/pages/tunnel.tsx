@@ -1263,7 +1263,7 @@ export default function TunnelPage() {
                               </div>
                             ) : (dp.propagationUntil ?? 0) > nowMs ? (
                               <div className="rounded-[5px] bg-primary/10 text-primary px-2 py-1 text-[11px] truncate tabular-nums">
-                                DNS 传播中（{fmtRemain(dp.propagationUntil!)}）· 旧入口保持在线排空，期间不自动再切
+                                DNS 传播中（{fmtRemain(dp.propagationUntil!)}）· 旧入口等待排空
                               </div>
                             ) : showReason ? (
                               <div
