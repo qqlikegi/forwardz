@@ -25,6 +25,9 @@ const (
 	defaultDNSTTL          = 60
 	defaultDNSCooldownSec  = 180
 	defaultPeakDurationSec = 30
+	largeDLActiveMbps      = 16.0
+	largeDLIdleMbps        = 8.0
+	largeDLSustainedMs     = 20_000
 )
 
 var (
@@ -56,34 +59,38 @@ type TunnelDNSPolicy struct {
 	TTL                  int              `json:"ttl"`
 	SyncInIP             bool             `json:"syncInIp"`
 	PeakBandwidthMbps    float64          `json:"peakBandwidthMbps"`
-	PeakDurationSec      int              `json:"peakDurationSec"`
-	TrafficLimitMB       float64          `json:"trafficLimitMb"`
-	CooldownSec          int              `json:"cooldownSec"`
-	ActiveNodeID         int64            `json:"activeNodeId"`
-	ActiveIP             string           `json:"activeIp"`
-	ActiveSinceMs        int64            `json:"activeSinceMs"`
-	ActiveTrafficBytes   int64            `json:"activeTrafficBytes"`
-	LastSampleUpBytes    int64            `json:"lastSampleUpBytes"`
-	LastSampleDownBytes  int64            `json:"lastSampleDownBytes"`
-	HighBwSinceMs        int64            `json:"highBwSinceMs"`
-	CurrentBandwidthMbps float64          `json:"currentBandwidthMbps"`
-	CooldownUntil        map[string]int64 `json:"cooldownUntil"`
-	LastSwitchAt         int64            `json:"lastSwitchAt"`
-	LastSwitchReason     string           `json:"lastSwitchReason"`
-	LastError            string           `json:"lastError"`
+	PeakDurationSec          int              `json:"peakDurationSec"`
+	TrafficLimitMB           float64          `json:"trafficLimitMb"`
+	CooldownSec              int              `json:"cooldownSec"`
+	DeferOnLargeDownload     bool             `json:"deferOnLargeDownload"`
+	ActiveNodeID             int64            `json:"activeNodeId"`
+	ActiveIP                 string           `json:"activeIp"`
+	ActiveSinceMs            int64            `json:"activeSinceMs"`
+	ActiveTrafficBytes       int64            `json:"activeTrafficBytes"`
+	LastSampleUpBytes        int64            `json:"lastSampleUpBytes"`
+	LastSampleDownBytes      int64            `json:"lastSampleDownBytes"`
+	HighBwSinceMs            int64            `json:"highBwSinceMs"`
+	SustainedTransferSinceMs int64            `json:"sustainedTransferSinceMs"`
+	PendingSwitchReason      string           `json:"pendingSwitchReason"`
+	CurrentBandwidthMbps     float64          `json:"currentBandwidthMbps"`
+	CooldownUntil            map[string]int64 `json:"cooldownUntil"`
+	LastSwitchAt             int64            `json:"lastSwitchAt"`
+	LastSwitchReason         string           `json:"lastSwitchReason"`
+	LastError                string           `json:"lastError"`
 }
 
 type TunnelDNSPolicyInput struct {
-	Enabled           bool     `json:"enabled"`
-	Domain            string   `json:"domain"`
-	PreferredNodeID   *int64   `json:"preferredNodeId"`
-	ActiveNodeID      *int64   `json:"activeNodeId"`
-	PeakBandwidthMbps *float64 `json:"peakBandwidthMbps"`
-	PeakDurationSec   *int     `json:"peakDurationSec"`
-	TrafficLimitMB    *float64 `json:"trafficLimitMb"`
-	CooldownSec       *int     `json:"cooldownSec"`
-	TTL               *int     `json:"ttl"`
-	SyncInIP          *bool    `json:"syncInIp"`
+	Enabled              bool     `json:"enabled"`
+	Domain               string   `json:"domain"`
+	PreferredNodeID      *int64   `json:"preferredNodeId"`
+	ActiveNodeID         *int64   `json:"activeNodeId"`
+	PeakBandwidthMbps    *float64 `json:"peakBandwidthMbps"`
+	PeakDurationSec      *int     `json:"peakDurationSec"`
+	TrafficLimitMB       *float64 `json:"trafficLimitMb"`
+	CooldownSec          *int     `json:"cooldownSec"`
+	DeferOnLargeDownload *bool    `json:"deferOnLargeDownload"`
+	TTL                  *int     `json:"ttl"`
+	SyncInIP             *bool    `json:"syncInIp"`
 }
 
 type cfAPIResponse struct {
@@ -598,7 +605,7 @@ func tunnelDNSSwitch(c *Ctx) any {
 	if d.TargetNodeID.Valid {
 		target = d.TargetNodeID.Int()
 	}
-	pol, errMsg := dnsEngine.performSwitch(d.TunnelID.Int(), "手动切换入口", target, true)
+	pol, errMsg := dnsEngine.performSwitch(d.TunnelID.Int(), "手动切换入口", target, true, true)
 	if errMsg != "" {
 		return fail(errMsg)
 	}
@@ -703,6 +710,7 @@ func pickNextEntranceNodeGo(
 	cooldownUntil map[string]int64,
 	now int64,
 	ignoreCooldownOnForce bool,
+	bypassCooldownCompletely bool,
 ) (nodeID int64, ip, name string, found bool) {
 	if len(entranceIDs) <= 1 {
 		return 0, "", "", false
@@ -739,6 +747,9 @@ func pickNextEntranceNodeGo(
 		nIP := strings.TrimSpace(n.ServerIP)
 		if !isValidIPv4(nIP) {
 			continue
+		}
+		if bypassCooldownCompletely {
+			return nid, nIP, n.Name, true
 		}
 		until := cooldownUntil[strconv.FormatInt(nid, 10)]
 		if until <= now {
@@ -896,21 +907,30 @@ func applyTunnelDNSPolicyOnSave(tunnelID int64, entranceIDs []int64, input *Tunn
 		cooldown = *input.CooldownSec
 	}
 
+	deferDL := true
+	if prev != nil {
+		deferDL = prev.DeferOnLargeDownload
+	}
+	if input.DeferOnLargeDownload != nil {
+		deferDL = *input.DeferOnLargeDownload
+	}
+
 	next := &TunnelDNSPolicy{
-		Enabled:           true,
-		Domain:            domain,
-		ZoneID:            zone.ID,
-		ZoneName:          zone.Name,
-		RecordID:          recordID,
-		TTL:               ttl,
-		SyncInIP:          syncInIP,
-		PeakBandwidthMbps: peakBw,
-		PeakDurationSec:   peakDur,
-		TrafficLimitMB:    trafficLimit,
-		CooldownSec:       cooldown,
-		ActiveNodeID:      chosenID,
-		ActiveIP:          targetIP,
-		CooldownUntil:     map[string]int64{},
+		Enabled:              true,
+		Domain:               domain,
+		ZoneID:               zone.ID,
+		ZoneName:             zone.Name,
+		RecordID:             recordID,
+		TTL:                  ttl,
+		SyncInIP:             syncInIP,
+		PeakBandwidthMbps:    peakBw,
+		PeakDurationSec:      peakDur,
+		TrafficLimitMB:       trafficLimit,
+		CooldownSec:          cooldown,
+		DeferOnLargeDownload: deferDL,
+		ActiveNodeID:         chosenID,
+		ActiveIP:             targetIP,
+		CooldownUntil:        map[string]int64{},
 	}
 	if sameActive {
 		next.ActiveSinceMs = prev.ActiveSinceMs
@@ -921,6 +941,8 @@ func applyTunnelDNSPolicyOnSave(tunnelID int64, entranceIDs []int64, input *Tunn
 		next.LastSampleUpBytes = prev.LastSampleUpBytes
 		next.LastSampleDownBytes = prev.LastSampleDownBytes
 		next.HighBwSinceMs = prev.HighBwSinceMs
+		next.SustainedTransferSinceMs = prev.SustainedTransferSinceMs
+		next.PendingSwitchReason = prev.PendingSwitchReason
 		next.CurrentBandwidthMbps = prev.CurrentBandwidthMbps
 		next.LastSwitchAt = prev.LastSwitchAt
 		next.LastSwitchReason = prev.LastSwitchReason
@@ -1007,14 +1029,25 @@ func (e *StrategyDNSEngine) onTelemetrySample(nodeID int64, snap *NodeSystemInfo
 			}
 		}
 
-		reason := ""
+		if bwMbps >= largeDLActiveMbps {
+			if pol.SustainedTransferSinceMs == 0 {
+				pol.SustainedTransferSinceMs = now
+			}
+		} else if bwMbps < largeDLIdleMbps {
+			pol.SustainedTransferSinceMs = 0
+		}
+		isLargeTransferActive := pol.DeferOnLargeDownload &&
+			pol.SustainedTransferSinceMs > 0 &&
+			now-pol.SustainedTransferSinceMs >= largeDLSustainedMs
+
+		reason := pol.PendingSwitchReason
 		if pol.PeakBandwidthMbps > 0 {
 			if bwMbps >= pol.PeakBandwidthMbps {
 				if pol.HighBwSinceMs == 0 {
 					pol.HighBwSinceMs = now
 				}
 				sustainedMs := now - pol.HighBwSinceMs
-				if sustainedMs >= int64(pol.PeakDurationSec)*1000 {
+				if reason == "" && sustainedMs >= int64(pol.PeakDurationSec)*1000 {
 					sec := int(math.Max(1, math.Round(float64(sustainedMs)/1000.0)))
 					reason = fmt.Sprintf("峰值带宽持续 %ds 达标 (%.1f ≥ %.1f Mbps)", sec, bwMbps, pol.PeakBandwidthMbps)
 				}
@@ -1034,7 +1067,12 @@ func (e *StrategyDNSEngine) onTelemetrySample(nodeID int64, snap *NodeSystemInfo
 		}
 
 		if reason != "" {
-			triggers = append(triggers, pendingTrigger{tunnelID: tid, reason: reason})
+			if isLargeTransferActive {
+				pol.PendingSwitchReason = reason
+				e.persistLocked(true)
+			} else {
+				triggers = append(triggers, pendingTrigger{tunnelID: tid, reason: reason})
+			}
 		}
 	}
 	if changed {
@@ -1043,7 +1081,7 @@ func (e *StrategyDNSEngine) onTelemetrySample(nodeID int64, snap *NodeSystemInfo
 	e.mu.Unlock()
 
 	for _, tr := range triggers {
-		if _, errMsg := e.performSwitch(tr.tunnelID, tr.reason, 0, false); errMsg != "" {
+		if _, errMsg := e.performSwitch(tr.tunnelID, tr.reason, 0, false, false); errMsg != "" {
 			log.Printf("策略 DNS 隧道 %d 自动切换跳过: %s", tr.tunnelID, errMsg)
 		}
 	}
@@ -1073,13 +1111,13 @@ func (e *StrategyDNSEngine) checkHealthAndFailover(onlyNodeID int64) {
 				reason = fmt.Sprintf("入口「%s」离线，自动切换", cur.Name)
 			}
 		}
-		if _, errMsg := e.performSwitch(tid, reason, 0, true); errMsg != "" {
+		if _, errMsg := e.performSwitch(tid, reason, 0, true, false); errMsg != "" {
 			log.Printf("策略 DNS 隧道 %d 故障切换跳过: %s", tid, errMsg)
 		}
 	}
 }
 
-func (e *StrategyDNSEngine) performSwitch(tunnelID int64, reason string, targetNodeID int64, forceIgnoreCooldown bool) (*TunnelDNSPolicy, string) {
+func (e *StrategyDNSEngine) performSwitch(tunnelID int64, reason string, targetNodeID int64, forceIgnoreCooldown, isManual bool) (*TunnelDNSPolicy, string) {
 	e.mu.Lock()
 	e.ensureLoadedLocked()
 	if e.switching[tunnelID] {
@@ -1121,13 +1159,16 @@ func (e *StrategyDNSEngine) performSwitch(tunnelID int64, reason string, targetN
 		if !inEntrance {
 			return nil, "目标节点不是该隧道的入口节点"
 		}
+		if targetNodeID == polCopy.ActiveNodeID {
+			return nil, "目标节点已是当前入口"
+		}
 		n := getNode(targetNodeID)
 		if n == nil || !isValidIPv4(n.ServerIP) {
 			return nil, "目标入口节点不存在或 IPv4 无效"
 		}
 		nextID, nextIP, nextName, found = n.ID, strings.TrimSpace(n.ServerIP), n.Name, true
 	} else {
-		nextID, nextIP, nextName, found = pickNextEntranceNodeGo(entranceIDs, polCopy.ActiveNodeID, polCopy.CooldownUntil, now, forceIgnoreCooldown)
+		nextID, nextIP, nextName, found = pickNextEntranceNodeGo(entranceIDs, polCopy.ActiveNodeID, polCopy.CooldownUntil, now, forceIgnoreCooldown, isManual)
 	}
 	if !found {
 		return nil, "暂无可用备用入口（可能均在冷却期或离线/暂停）"
@@ -1150,11 +1191,22 @@ func (e *StrategyDNSEngine) performSwitch(tunnelID int64, reason string, targetN
 	cur := e.policies[tunnelID]
 	if cur != nil {
 		oldID := cur.ActiveNodeID
-		if oldID > 0 && oldID != nextID && cur.CooldownSec > 0 {
+		oldName := ""
+		if oldID > 0 {
+			if on := getNode(oldID); on != nil {
+				oldName = on.Name
+			} else {
+				oldName = fmt.Sprintf("#%d", oldID)
+			}
+		}
+		if !isManual && oldID > 0 && oldID != nextID && cur.CooldownSec > 0 {
 			if cur.CooldownUntil == nil {
 				cur.CooldownUntil = map[string]int64{}
 			}
 			cur.CooldownUntil[strconv.FormatInt(oldID, 10)] = now + int64(cur.CooldownSec)*1000
+		}
+		if cur.CooldownUntil != nil {
+			delete(cur.CooldownUntil, strconv.FormatInt(nextID, 10))
 		}
 		for k, until := range cur.CooldownUntil {
 			if until <= now {
@@ -1174,9 +1226,15 @@ func (e *StrategyDNSEngine) performSwitch(tunnelID int64, reason string, targetN
 			cur.LastSampleDownBytes = 0
 		}
 		cur.HighBwSinceMs = 0
+		cur.SustainedTransferSinceMs = 0
+		cur.PendingSwitchReason = ""
 		cur.CurrentBandwidthMbps = 0
 		cur.LastSwitchAt = now
-		cur.LastSwitchReason = reason + " → " + nextName
+		if oldName != "" {
+			cur.LastSwitchReason = fmt.Sprintf("%s：%s → %s", reason, oldName, nextName)
+		} else {
+			cur.LastSwitchReason = reason + " → " + nextName
+		}
 		cur.LastError = ""
 		e.persistLocked(true)
 		polCopy = normalizeDNSPolicy(cur)

@@ -190,7 +190,7 @@ func (h *Hub) recordTelemetryFrame(nodeID int64, payload []byte) *NodeSystemInfo
 	var upSpeed, downSpeed float64
 	if prev != nil && prev.Uptime > 0 {
 		dt := curUptime - prev.Uptime
-		if dt > 0 && dt <= 30 {
+		if dt > 0 && dt <= 120 {
 			if curUp >= prev.UploadTraffic {
 				upSpeed = float64(curUp-prev.UploadTraffic) / float64(dt)
 			}

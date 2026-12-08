@@ -10,6 +10,9 @@ const CF_API_BASE = "https://api.cloudflare.com/client/v4";
 const DEFAULT_TTL = 60;
 const DEFAULT_COOLDOWN_SEC = 180; // 3 分钟
 const DEFAULT_PEAK_DURATION_SEC = 30;
+const LARGE_DL_ACTIVE_MBPS = 16; // 持续 ≥ 16 Mbps (2 MB/s) 视为高速传输中
+const LARGE_DL_IDLE_MBPS = 8; // 回落至 < 8 Mbps (1 MB/s) 视为大文件传输结束
+const LARGE_DL_SUSTAINED_MS = 20_000; // 连续高速传输 ≥ 20 秒认定为大文件下载
 const IPV4_RE =
   /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 const DOMAIN_RE =
@@ -41,6 +44,7 @@ export interface TunnelDnsPolicy {
   peakDurationSec: number;
   trafficLimitMb: number;
   cooldownSec: number;
+  deferOnLargeDownload: boolean;
   activeNodeId: number;
   activeIp: string;
   activeSinceMs: number;
@@ -48,6 +52,8 @@ export interface TunnelDnsPolicy {
   lastSampleUpBytes: number;
   lastSampleDownBytes: number;
   highBwSinceMs: number;
+  sustainedTransferSinceMs: number;
+  pendingSwitchReason: string;
   currentBandwidthMbps: number;
   cooldownUntil: Record<string, number>;
   lastSwitchAt: number;
@@ -63,6 +69,7 @@ export interface TunnelDnsPolicyInput {
   peakDurationSec?: number;
   trafficLimitMb?: number;
   cooldownSec?: number;
+  deferOnLargeDownload?: boolean;
   ttl?: number;
   syncInIp?: boolean;
 }
@@ -190,6 +197,7 @@ function normalizePolicy(raw: Partial<TunnelDnsPolicy>): TunnelDnsPolicy {
     peakDurationSec: Math.max(5, intNonNeg(raw.peakDurationSec, DEFAULT_PEAK_DURATION_SEC) || DEFAULT_PEAK_DURATION_SEC),
     trafficLimitMb: Math.round(numNonNeg(raw.trafficLimitMb, 0) * 100) / 100,
     cooldownSec: intNonNeg(raw.cooldownSec, DEFAULT_COOLDOWN_SEC),
+    deferOnLargeDownload: raw.deferOnLargeDownload !== false,
     activeNodeId: intNonNeg(raw.activeNodeId, 0),
     activeIp: typeof raw.activeIp === "string" ? raw.activeIp.trim() : "",
     activeSinceMs: intNonNeg(raw.activeSinceMs, 0),
@@ -197,6 +205,8 @@ function normalizePolicy(raw: Partial<TunnelDnsPolicy>): TunnelDnsPolicy {
     lastSampleUpBytes: intNonNeg(raw.lastSampleUpBytes, 0),
     lastSampleDownBytes: intNonNeg(raw.lastSampleDownBytes, 0),
     highBwSinceMs: intNonNeg(raw.highBwSinceMs, 0),
+    sustainedTransferSinceMs: intNonNeg(raw.sustainedTransferSinceMs, 0),
+    pendingSwitchReason: typeof raw.pendingSwitchReason === "string" ? raw.pendingSwitchReason : "",
     currentBandwidthMbps: Math.round(numNonNeg(raw.currentBandwidthMbps, 0) * 100) / 100,
     cooldownUntil,
     lastSwitchAt: intNonNeg(raw.lastSwitchAt, 0),
@@ -549,6 +559,7 @@ export function parseTunnelDnsPolicyInput(raw: unknown): TunnelDnsPolicyInput | 
     peakDurationSec: numOpt(m.peakDurationSec),
     trafficLimitMb: numOpt(m.trafficLimitMb),
     cooldownSec: numOpt(m.cooldownSec),
+    deferOnLargeDownload: m.deferOnLargeDownload === undefined ? undefined : Boolean(m.deferOnLargeDownload),
     ttl: numOpt(m.ttl),
     syncInIp: m.syncInIp === undefined ? true : Boolean(m.syncInIp),
   };
@@ -575,6 +586,7 @@ export function pickNextEntranceNode(
   cooldownUntil: Record<string, number>,
   nowMs: number,
   ignoreCooldownOnForce: boolean,
+  bypassCooldownCompletely = false,
 ): { nodeId: number; ip: string; name: string } | null {
   if (entranceNodeIds.length <= 1) return null;
   const pausedMap = loadNodePauseMap(db);
@@ -592,6 +604,9 @@ export function pickNextEntranceNode(
     const ip = node.serverIp.trim();
     if (!isValidIpv4(ip)) continue;
 
+    if (bypassCooldownCompletely) {
+      return { nodeId: nid, ip, name: node.name };
+    }
     const until = cooldownUntil[String(nid)] ?? 0;
     if (until <= nowMs) {
       return { nodeId: nid, ip, name: node.name };
@@ -740,6 +755,7 @@ export async function applyTunnelDnsPolicyOnSave(
     peakDurationSec: input.peakDurationSec ?? prev?.peakDurationSec ?? DEFAULT_PEAK_DURATION_SEC,
     trafficLimitMb: input.trafficLimitMb ?? prev?.trafficLimitMb ?? 0,
     cooldownSec: input.cooldownSec ?? prev?.cooldownSec ?? DEFAULT_COOLDOWN_SEC,
+    deferOnLargeDownload: input.deferOnLargeDownload ?? prev?.deferOnLargeDownload ?? true,
     activeNodeId: chosenNodeId,
     activeIp: targetIp,
     activeSinceMs: sameActiveNode ? prev.activeSinceMs || now : now,
@@ -747,6 +763,8 @@ export async function applyTunnelDnsPolicyOnSave(
     lastSampleUpBytes: sameActiveNode ? prev.lastSampleUpBytes : snap?.uploadTraffic ?? 0,
     lastSampleDownBytes: sameActiveNode ? prev.lastSampleDownBytes : snap?.downloadTraffic ?? 0,
     highBwSinceMs: sameActiveNode ? prev.highBwSinceMs : 0,
+    sustainedTransferSinceMs: sameActiveNode ? prev.sustainedTransferSinceMs : 0,
+    pendingSwitchReason: sameActiveNode ? prev.pendingSwitchReason : "",
     currentBandwidthMbps: sameActiveNode ? prev.currentBandwidthMbps : 0,
     cooldownUntil: prev?.cooldownUntil ?? {},
     lastSwitchAt: sameActiveNode ? prev.lastSwitchAt : now,
@@ -888,7 +906,20 @@ export class StrategyDnsEngine {
         if (until <= nowMs) delete pol.cooldownUntil[k];
       }
 
-      let triggerReason = "";
+      // 跟踪是否正处于持续大文件传输（连续 ≥20s 速率 ≥16 Mbps；回落 <8 Mbps 视为传输结束）
+      if (bwMbps >= LARGE_DL_ACTIVE_MBPS) {
+        if (pol.sustainedTransferSinceMs === 0) {
+          pol.sustainedTransferSinceMs = nowMs;
+        }
+      } else if (bwMbps < LARGE_DL_IDLE_MBPS) {
+        pol.sustainedTransferSinceMs = 0;
+      }
+      const isLargeTransferActive =
+        pol.deferOnLargeDownload &&
+        pol.sustainedTransferSinceMs > 0 &&
+        nowMs - pol.sustainedTransferSinceMs >= LARGE_DL_SUSTAINED_MS;
+
+      let triggerReason = pol.pendingSwitchReason || "";
 
       // 1. 峰值带宽持续达标检测
       if (pol.peakBandwidthMbps > 0) {
@@ -897,7 +928,7 @@ export class StrategyDnsEngine {
             pol.highBwSinceMs = nowMs;
           }
           const sustainedMs = nowMs - pol.highBwSinceMs;
-          if (sustainedMs >= pol.peakDurationSec * 1000) {
+          if (!triggerReason && sustainedMs >= pol.peakDurationSec * 1000) {
             triggerReason = `峰值带宽持续 ${Math.max(1, Math.round(sustainedMs / 1000))}s 达标 (${bwMbps.toFixed(1)} ≥ ${pol.peakBandwidthMbps} Mbps)`;
           }
         } else {
@@ -917,9 +948,16 @@ export class StrategyDnsEngine {
       }
 
       if (triggerReason) {
-        await this.performSwitch(host, tunnelId, triggerReason, undefined, false, nowMs);
+        if (isLargeTransferActive) {
+          // 大文件持续下载保护：暂不改 DNS，记录待切换原因，待传输回落空闲后立即无缝切换
+          pol.pendingSwitchReason = triggerReason;
+          this.persist(host.db, true);
+        } else {
+          await this.performSwitch(host, tunnelId, triggerReason, undefined, false, nowMs, false);
+        }
       } else {
-        this.persist(host.db, false);
+        // 高带宽或大文件传输计时中立即落盘，防止 CF Durable Object 休眠丢失计时起点
+        this.persist(host.db, pol.highBwSinceMs > 0 || pol.sustainedTransferSinceMs > 0);
       }
     }
   }
@@ -965,6 +1003,7 @@ export class StrategyDnsEngine {
     targetNodeId?: number,
     forceIgnoreCooldown = false,
     nowMs = Date.now(),
+    isManual = false,
   ): Promise<{ ok: true; policy: TunnelDnsPolicy } | { ok: false; msg: string }> {
     if (this.switching.has(tunnelId)) {
       return { ok: false, msg: "该隧道正在切换入口，请稍候" };
@@ -984,6 +1023,9 @@ export class StrategyDnsEngine {
       if (!entranceNodeIds.includes(targetNodeId)) {
         return { ok: false, msg: "目标节点不是该隧道的入口节点" };
       }
+      if (targetNodeId === pol.activeNodeId) {
+        return { ok: false, msg: "目标节点已是当前入口" };
+      }
       const n = host.db.getNode(targetNodeId);
       if (!n || !isValidIpv4(n.serverIp)) {
         return { ok: false, msg: "目标入口节点不存在或 IPv4 无效" };
@@ -997,6 +1039,7 @@ export class StrategyDnsEngine {
         pol.cooldownUntil,
         nowMs,
         forceIgnoreCooldown,
+        isManual,
       );
     }
 
@@ -1019,9 +1062,13 @@ export class StrategyDnsEngine {
       );
 
       const oldNodeId = pol.activeNodeId;
-      if (oldNodeId > 0 && oldNodeId !== nextTarget.nodeId && pol.cooldownSec > 0) {
+      const oldNodeName = oldNodeId > 0 ? host.db.getNode(oldNodeId)?.name || `#${oldNodeId}` : "";
+      // 仅自动切换施加冷却期；手动切换不受冷却限制，也不给切出入口加冷却
+      if (!isManual && oldNodeId > 0 && oldNodeId !== nextTarget.nodeId && pol.cooldownSec > 0) {
         pol.cooldownUntil[String(oldNodeId)] = nowMs + pol.cooldownSec * 1000;
       }
+      // 被切换为当前活跃入口的节点清除冷却标记，避免同时显示为当前入口又在冷却中
+      delete pol.cooldownUntil[String(nextTarget.nodeId)];
       // 清理过期冷却
       for (const [k, until] of Object.entries(pol.cooldownUntil)) {
         if (until <= nowMs) delete pol.cooldownUntil[k];
@@ -1036,9 +1083,13 @@ export class StrategyDnsEngine {
       pol.lastSampleUpBytes = nextSnap?.uploadTraffic ?? 0;
       pol.lastSampleDownBytes = nextSnap?.downloadTraffic ?? 0;
       pol.highBwSinceMs = 0;
+      pol.sustainedTransferSinceMs = 0;
+      pol.pendingSwitchReason = "";
       pol.currentBandwidthMbps = 0;
       pol.lastSwitchAt = nowMs;
-      pol.lastSwitchReason = `${reason} → ${nextTarget.name}`;
+      pol.lastSwitchReason = oldNodeName
+        ? `${reason}：${oldNodeName} → ${nextTarget.name}`
+        : `${reason} → ${nextTarget.name}`;
       pol.lastError = "";
 
       this.persist(host.db, true);

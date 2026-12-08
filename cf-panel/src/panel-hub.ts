@@ -455,7 +455,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       let downloadSpeed = 0;
       if (prev && prev.uptime > 0) {
         const timeDiff = currentUptime - prev.uptime;
-        if (timeDiff > 0 && timeDiff <= 30) {
+        if (timeDiff > 0 && timeDiff <= 120) {
           if (currentUpload >= prev.uploadTraffic) {
             uploadSpeed = (currentUpload - prev.uploadTraffic) / timeDiff;
           }
@@ -480,7 +480,8 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       map.set(nodeId, snap);
       this.telemetryDirty = true;
       const now = Date.now();
-      if (!prev || now - this.lastTelemetryPersistMs >= 60_000) {
+      const persistInterval = getActiveStrategyDnsNodeIds(this.db).has(nodeId) ? 20_000 : 60_000;
+      if (!prev || now - this.lastTelemetryPersistMs >= persistInterval) {
         saveNodeTelemetryMap(this.db, map);
         this.telemetryDirty = false;
         this.lastTelemetryPersistMs = now;
@@ -1133,6 +1134,8 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
             tunnelId,
             "手动切换入口",
             targetNodeId,
+            true,
+            Date.now(),
             true,
           );
           return res.ok ? ok(res.policy) : failCode(-1, res.msg);

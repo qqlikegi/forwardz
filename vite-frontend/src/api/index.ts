@@ -156,11 +156,14 @@ export interface TunnelDnsPolicy {
   peakDurationSec: number;
   trafficLimitMb: number;
   cooldownSec: number;
+  deferOnLargeDownload?: boolean;
   activeNodeId: number;
   activeIp: string;
   activeSinceMs: number;
   activeTrafficBytes: number;
   highBwSinceMs: number;
+  sustainedTransferSinceMs?: number;
+  pendingSwitchReason?: string;
   currentBandwidthMbps: number;
   cooldownUntil: Record<string, number>;
   lastSwitchAt: number;

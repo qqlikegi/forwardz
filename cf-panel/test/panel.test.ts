@@ -1320,52 +1320,104 @@ describe("ForwardZ CF Panel End-to-End", () => {
     );
     expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(1);
 
-    // 持续到达 30s：无缝切换到入口 B (2.2.2.20)，入口 A 冷却 180 秒
+    // 持续到达 30s（120 Mbps 持续传输 >= 20s）：大文件下载保护生效，暂缓切换并标记 pendingSwitchReason
     await engine.onTelemetrySample(
       host,
       1,
       { cpuUsage: 25, memoryUsage: 31, uploadTraffic: 300_000_000, downloadTraffic: 300_000_000, uploadSpeed: 15_000_000, downloadSpeed: 15_000_000, uptime: 130 },
       t0 + 30_000,
     );
+    const polDeferred = engine.getPolicies(mockDb).get(10)!;
+    expect(polDeferred.activeNodeId).toBe(1);
+    expect(polDeferred.pendingSwitchReason).toContain("峰值带宽持续");
+    expect(cfRecords[0].content).toBe("1.1.1.10");
+
+    // 仍在持续下载（40 Mbps >= 8 Mbps）：继续保护不中断
+    await engine.onTelemetrySample(
+      host,
+      1,
+      { cpuUsage: 22, memoryUsage: 31, uploadTraffic: 350_000_000, downloadTraffic: 350_000_000, uploadSpeed: 5_000_000, downloadSpeed: 5_000_000, uptime: 140 },
+      t0 + 40_000,
+    );
+    expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(1);
+
+    // 大文件下载结束，速率回落到 0.8 Mbps (< 8 Mbps)：立即完成无缝切换到入口 B (2.2.2.20)，入口 A 冷却 180 秒
+    await engine.onTelemetrySample(
+      host,
+      1,
+      { cpuUsage: 10, memoryUsage: 25, uploadTraffic: 351_000_000, downloadTraffic: 351_000_000, uploadSpeed: 100_000, downloadSpeed: 100_000, uptime: 150 },
+      t0 + 50_000,
+    );
     const polAfterBw = engine.getPolicies(mockDb).get(10)!;
     expect(polAfterBw.activeNodeId).toBe(2);
     expect(polAfterBw.activeIp).toBe("2.2.2.20");
-    expect(polAfterBw.cooldownUntil["1"]).toBe(t0 + 30_000 + 180_000);
+    expect(polAfterBw.pendingSwitchReason).toBe("");
+    expect(polAfterBw.cooldownUntil["1"]).toBe(t0 + 50_000 + 180_000);
     expect(cfRecords[0].content).toBe("2.2.2.20");
     expect(switchNotifyCount).toBe(1);
 
     // 5. 累计流量达标切换 + 3 分钟冷却保护：
-    // 入口 B 在入口 A 仍在冷却期（+60s）时累计流量超过 500MB -> 不提前切回正在冷却的入口 A
+    // 入口 B 在入口 A 仍在冷却期（+80s）时累计流量超过 500MB（速率低于大文件阈值）-> 不提前切回正在冷却的入口 A
     await engine.onTelemetrySample(
       host,
       2,
-      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 10_000_000, downloadTraffic: 10_000_000, uploadSpeed: 5_000_000, downloadSpeed: 5_000_000, uptime: 200 },
-      t0 + 40_000,
+      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 10_000_000, downloadTraffic: 10_000_000, uploadSpeed: 500_000, downloadSpeed: 500_000, uptime: 200 },
+      t0 + 60_000,
     );
     await engine.onTelemetrySample(
       host,
       2,
-      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 310_000_000, downloadTraffic: 310_000_000, uploadSpeed: 5_000_000, downloadSpeed: 5_000_000, uptime: 220 },
-      t0 + 60_000,
+      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 310_000_000, downloadTraffic: 310_000_000, uploadSpeed: 500_000, downloadSpeed: 500_000, uptime: 220 },
+      t0 + 80_000,
     );
     expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(2);
 
-    // 3 分钟冷却结束后（t0 + 220s）再收到帧：立即循环切回入口 A (1.1.1.10)，入口 B 进入 3 分钟冷却
+    // 3 分钟冷却结束后（t0 + 240s）再收到帧：立即循环切回入口 A (1.1.1.10)，入口 B 进入 3 分钟冷却
     await engine.onTelemetrySample(
       host,
       2,
-      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 320_000_000, downloadTraffic: 320_000_000, uploadSpeed: 5_000_000, downloadSpeed: 5_000_000, uptime: 230 },
-      t0 + 220_000,
+      { cpuUsage: 10, memoryUsage: 20, uploadTraffic: 320_000_000, downloadTraffic: 320_000_000, uploadSpeed: 500_000, downloadSpeed: 500_000, uptime: 230 },
+      t0 + 240_000,
     );
     const polCycleBack = engine.getPolicies(mockDb).get(10)!;
     expect(polCycleBack.activeNodeId).toBe(1);
     expect(polCycleBack.activeIp).toBe("1.1.1.10");
-    expect(polCycleBack.cooldownUntil["2"]).toBe(t0 + 220_000 + 180_000);
+    expect(polCycleBack.cooldownUntil["2"]).toBe(t0 + 240_000 + 180_000);
     expect(cfRecords[0].content).toBe("1.1.1.10");
+
+    // 5.5 手动切换不受冷却时间限制，且不施加冷却：入口 B 仍在冷却期时手动切入口应立即切过去，且入口 A 不会被加冷却
+    const manualRes = await engine.performSwitch(
+      host,
+      10,
+      "手动切换入口",
+      undefined,
+      true,
+      t0 + 250_000,
+      true,
+    );
+    expect(manualRes.ok).toBe(true);
+    const polAfterManual = engine.getPolicies(mockDb).get(10)!;
+    expect(polAfterManual.activeNodeId).toBe(2);
+    expect(polAfterManual.cooldownUntil["1"]).toBeUndefined();
+    expect(polAfterManual.cooldownUntil["2"]).toBeUndefined();
+    expect(polAfterManual.lastSwitchReason).toBe("手动切换入口：入口A → 入口B");
+
+    // 再手动切回入口 A 验证来回自由无冷却阻塞
+    const manualBack = await engine.performSwitch(
+      host,
+      10,
+      "手动切换入口",
+      undefined,
+      true,
+      t0 + 251_000,
+      true,
+    );
+    expect(manualBack.ok).toBe(true);
+    expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(1);
 
     // 6. 活跃入口离线时故障转移（即使备用入口处于冷却期也优先保障业务可用）
     mockNodes.get(1)!.status = 0;
-    await engine.checkHealthAndFailover(host, 1, t0 + 250_000);
+    await engine.checkHealthAndFailover(host, 1, t0 + 260_000);
     expect(engine.getPolicies(mockDb).get(10)?.activeNodeId).toBe(2);
     expect(cfRecords[0].content).toBe("2.2.2.20");
 

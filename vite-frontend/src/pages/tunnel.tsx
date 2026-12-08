@@ -69,6 +69,7 @@ interface DnsPolicyForm {
   peakDurationSec: number;
   trafficLimitMb: number;
   cooldownMin: number;
+  deferOnLargeDownload: boolean;
   syncInIp: boolean;
 }
 
@@ -80,6 +81,7 @@ const defaultDnsPolicyForm = (): DnsPolicyForm => ({
   peakDurationSec: 30,
   trafficLimitMb: 0,
   cooldownMin: 3,
+  deferOnLargeDownload: true,
   syncInIp: true,
 });
 
@@ -144,6 +146,7 @@ export default function TunnelPage() {
   const [cfZones, setCfZones] = useState<CfZoneItem[]>([]);
   const [cfConfigured, setCfConfigured] = useState(false);
   const [switchingDnsIds, setSwitchingDnsIds] = useState<Set<number>>(new Set());
+  const [nowTick, setNowTick] = useState(() => Date.now());
   
   // 模态框状态
   const [modalOpen, setModalOpen] = useState(false);
@@ -182,6 +185,19 @@ export default function TunnelPage() {
   useEffect(() => {
     loadData();
   }, []);
+
+  // 有入口处于冷却倒计时时每秒刷新一次显示，倒计时结束后自动停止
+  useEffect(() => {
+    const hasActiveCooldown = tunnels.some((t) => {
+      const cool = t.dnsPolicy?.cooldownUntil;
+      if (!cool) return false;
+      const now = Date.now();
+      return Object.values(cool).some((until) => until > now);
+    });
+    if (!hasActiveCooldown) return;
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [tunnels]);
 
   // 加载所有数据
   const loadData = async () => {
@@ -349,6 +365,7 @@ export default function TunnelPage() {
             peakDurationSec: dp.peakDurationSec ?? 30,
             trafficLimitMb: dp.trafficLimitMb ?? 0,
             cooldownMin: Math.round(((dp.cooldownSec ?? 180) / 60) * 10) / 10,
+            deferOnLargeDownload: dp.deferOnLargeDownload !== false,
             syncInIp: dp.syncInIp !== false,
           }
         : defaultDnsPolicyForm()
@@ -531,6 +548,7 @@ export default function TunnelPage() {
           peakDurationSec: Math.max(5, Math.round(Number(form.dnsPolicy.peakDurationSec) || 30)),
           trafficLimitMb: Number(form.dnsPolicy.trafficLimitMb) || 0,
           cooldownSec: Math.max(0, Math.round((Number(form.dnsPolicy.cooldownMin) || 0) * 60)),
+          deferOnLargeDownload: form.dnsPolicy.deferOnLargeDownload,
           ttl: 60,
           syncInIp: form.dnsPolicy.syncInIp,
         }
@@ -645,14 +663,21 @@ export default function TunnelPage() {
   };
 
 
-  // 立即手动切换隧道策略 DNS 到下一个可用入口
-  const handleSwitchDns = async (tunnel: Tunnel) => {
+  // 立即手动切换隧道策略 DNS（不受冷却时间限制，支持循环切或点击指定入口）
+  const handleSwitchDns = async (tunnel: Tunnel, targetNodeId?: number) => {
+    if (switchingDnsIds.has(tunnel.id)) return;
+    const prevNode = nodes.find((n) => n.id === tunnel.dnsPolicy?.activeNodeId);
     setSwitchingDnsIds((prev) => new Set(prev).add(tunnel.id));
     try {
-      const res = await switchTunnelDns({ tunnelId: tunnel.id });
+      const res = await switchTunnelDns(
+        targetNodeId ? { tunnelId: tunnel.id, targetNodeId } : { tunnelId: tunnel.id },
+      );
       if (res.code === 0 && res.data) {
         const nextNode = nodes.find((n) => n.id === res.data.activeNodeId);
-        toast.success(`已切换 ${res.data.domain} → ${nextNode?.name || res.data.activeIp}`);
+        const fromLabel = prevNode?.name ? `${prevNode.name} → ` : '';
+        toast.success(
+          `已切换 ${res.data.domain}：${fromLabel}${nextNode?.name || res.data.activeIp} (${res.data.activeIp})`,
+        );
         setTunnels((prev) =>
           prev.map((item) =>
             item.id === tunnel.id ? { ...item, dnsPolicy: res.data } : item,
@@ -987,85 +1012,251 @@ export default function TunnelPage() {
                       {/* 策略 DNS 实时状态块 */}
                       {tunnel.dnsPolicy?.enabled && (() => {
                         const dp = tunnel.dnsPolicy;
-                        const activeNode = nodes.find((n) => n.id === dp.activeNodeId);
                         const usedMb = (dp.activeTrafficBytes || 0) / (1024 * 1024);
-                        const nowMs = Date.now();
-                        const coolingList = Object.entries(dp.cooldownUntil || {})
-                          .filter(([, until]) => until > nowMs)
-                          .map(([nid, until]) => {
-                            const n = nodes.find((item) => item.id === Number(nid));
-                            const remainSec = Math.max(1, Math.ceil((until - nowMs) / 1000));
-                            const m = Math.floor(remainSec / 60);
-                            const s = remainSec % 60;
-                            return `${n?.name || `#${nid}`} ${m > 0 ? `${m}m${s}s` : `${s}s`}`;
-                          });
-                        const ruleParts: string[] = [];
-                        if (dp.peakBandwidthMbps > 0) {
-                          ruleParts.push(`峰值 ${dp.currentBandwidthMbps.toFixed(1)}/${dp.peakBandwidthMbps}Mbps(${dp.peakDurationSec}s)`);
-                        }
-                        if (dp.trafficLimitMb > 0) {
-                          ruleParts.push(`累计 ${usedMb.toFixed(1)}/${dp.trafficLimitMb}MB`);
-                        }
-                        if (dp.cooldownSec > 0) {
-                          ruleParts.push(`冷却 ${Math.round((dp.cooldownSec / 60) * 10) / 10}m`);
-                        }
+                        const nowMs = nowTick;
+
+                        const fmtTrafficMb = (mb: number) => {
+                          if (mb >= 1024) {
+                            const gb = mb / 1024;
+                            return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+                          }
+                          if (mb === 0) return '0 MB';
+                          return `${mb >= 10 ? Math.round(mb) : mb.toFixed(1)} MB`;
+                        };
+                        const fmtRemain = (until: number) => {
+                          const remainSec = Math.max(1, Math.ceil((until - nowMs) / 1000));
+                          const m = Math.floor(remainSec / 60);
+                          const s = remainSec % 60;
+                          return m > 0 ? `${m}m${s}s` : `${s}s`;
+                        };
+                        const pctOf = (cur: number, limit: number) =>
+                          limit > 0 ? Math.min(100, Math.max(0, (cur / limit) * 100)) : 0;
+                        const barTone = (pct: number) =>
+                          pct >= 85 ? 'bg-danger' : pct >= 60 ? 'bg-warning' : 'bg-primary';
+
+                        const hasBw = dp.peakBandwidthMbps > 0;
+                        const hasTraffic = dp.trafficLimitMb > 0;
+                        const bwPct = pctOf(dp.currentBandwidthMbps, dp.peakBandwidthMbps);
+                        const trafficPct = pctOf(usedMb, dp.trafficLimitMb);
+                        const cooldownLabel =
+                          dp.cooldownSec > 0
+                            ? `冷却 ${Math.round((dp.cooldownSec / 60) * 10) / 10} 分钟`
+                            : '无冷却';
+                        const showReason =
+                          Boolean(dp.lastSwitchReason) && !dp.lastSwitchReason.startsWith('初始化指向');
+                        const entries = tunnel.inNodeId || [];
+                        const isSwitching = switchingDnsIds.has(tunnel.id);
+
                         return (
-                          <div className="fz-cell p-2.5 space-y-1.5 text-left">
+                          <div className="fz-cell p-2.5 space-y-2 text-left">
+                            {/* 顶行：状态圆点 + 域名（点击复制） + 切换入口按钮 */}
                             <div className="flex items-center justify-between gap-2 min-w-0">
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <Chip size="sm" variant="flat" color="primary" className="text-[10px] h-5 flex-shrink-0">
-                                  策略 DNS
-                                </Chip>
+                              <button
+                                type="button"
+                                title={`点击复制策略域名：${dp.domain}`}
+                                onClick={() => {
+                                  navigator.clipboard?.writeText(dp.domain);
+                                  toast.success(`已复制 ${dp.domain}`);
+                                }}
+                                className="group flex items-center gap-1.5 min-w-0 text-left cursor-pointer"
+                              >
                                 <span
-                                  className="text-xs font-mono font-semibold text-foreground truncate"
-                                  title={dp.domain}
-                                >
+                                  className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                                    dp.lastError
+                                      ? 'bg-danger'
+                                      : dp.pendingSwitchReason
+                                        ? 'bg-warning'
+                                        : 'bg-success'
+                                  }`}
+                                />
+                                <span className="text-xs font-mono font-semibold text-foreground truncate group-hover:text-primary transition-colors">
                                   {dp.domain}
                                 </span>
-                              </div>
-                              {isAdmin && (tunnel.inNodeId?.length || 0) >= 2 && (
-                                <Button
-                                  size="sm"
-                                  variant="flat"
-                                  color="secondary"
-                                  isLoading={switchingDnsIds.has(tunnel.id)}
-                                  onPress={() => handleSwitchDns(tunnel)}
-                                  className="h-6 min-h-6 min-w-0 px-2 text-[11px] flex-shrink-0"
+                              </button>
+
+                              {isAdmin && entries.length >= 2 ? (
+                                <button
+                                  type="button"
+                                  disabled={isSwitching}
+                                  onClick={() => handleSwitchDns(tunnel)}
+                                  title="手动切到下一个入口（不受冷却限制）"
+                                  className="inline-flex items-center gap-1 h-6 px-2 rounded-[6px] bg-[var(--fz-surface)] border border-[var(--fz-hairline)] text-[11px] font-medium text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors cursor-pointer disabled:opacity-50 flex-shrink-0 whitespace-nowrap"
                                 >
-                                  切入口
-                                </Button>
+                                  <svg
+                                    className={`w-3 h-3 flex-shrink-0 ${isSwitching ? 'animate-spin' : ''}`}
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth={1.9}
+                                    viewBox="0 0 24 24"
+                                  >
+                                    <path strokeLinecap="round" strokeLinejoin="round" d="M7 16V4m0 0L3 8m4-4l4 4m6 0v12m0 0l4-4m-4 4l-4-4" />
+                                  </svg>
+                                  <span>{isSwitching ? '切换中' : '切入口'}</span>
+                                </button>
+                              ) : (
+                                <span className="text-[10.5px] font-medium text-primary bg-primary/10 px-1.5 py-0.5 rounded-[5px] flex-shrink-0">
+                                  策略 DNS
+                                </span>
                               )}
                             </div>
 
-                            <div className="flex items-center justify-between gap-2 text-[11px] text-default-600">
-                              <span className="truncate">
-                                当前入口：
-                                <span className="font-medium text-foreground">
-                                  {activeNode?.name || `#${dp.activeNodeId}`}
-                                </span>
-                              </span>
-                              <span className="font-mono text-default-500 flex-shrink-0">{dp.activeIp}</span>
+                            {/* 入口节点列表：并排清晰展示当前入口与备选/冷却状态，点击备选入口可直接切换 */}
+                            <div className="pt-2 border-t border-[var(--fz-hairline)] space-y-1">
+                              {entries.map((ct) => {
+                                const n = nodes.find((item) => item.id === ct.nodeId);
+                                const isActive = ct.nodeId === dp.activeNodeId;
+                                const coolUntil = dp.cooldownUntil?.[String(ct.nodeId)] ?? 0;
+                                const isCooling = !isActive && coolUntil > nowMs;
+                                const isOffline = Boolean(n && n.status !== 1);
+                                const isPausedNode = Boolean(n?.paused);
+                                const ipText = isActive ? dp.activeIp : (n?.serverIp || '');
+                                const canDirectSwitch =
+                                  isAdmin && !isActive && !isOffline && !isPausedNode && !isSwitching;
+
+                                return (
+                                  <div
+                                    key={ct.nodeId}
+                                    onClick={
+                                      canDirectSwitch
+                                        ? () => handleSwitchDns(tunnel, ct.nodeId)
+                                        : undefined
+                                    }
+                                    title={
+                                      isActive
+                                        ? `当前生效入口：${n?.name || `#${ct.nodeId}`} (${ipText})`
+                                        : canDirectSwitch
+                                          ? `点击直接手动切换至 ${n?.name || `#${ct.nodeId}`}（不受冷却限制）`
+                                          : undefined
+                                    }
+                                    className={`flex items-center justify-between gap-2 px-2 py-1 rounded-[6px] border transition-colors ${
+                                      isActive
+                                        ? 'bg-[var(--fz-surface)] border-success/40'
+                                        : canDirectSwitch
+                                          ? 'bg-transparent border-[var(--fz-hairline)] hover:bg-[var(--fz-surface)] hover:border-primary/40 cursor-pointer'
+                                          : 'bg-transparent border-transparent opacity-65'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-1.5 min-w-0">
+                                      <span
+                                        className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                                          isActive
+                                            ? 'bg-success'
+                                            : isOffline || isPausedNode
+                                              ? 'bg-default-400'
+                                              : isCooling
+                                                ? 'bg-warning'
+                                                : 'bg-default-300'
+                                        }`}
+                                      />
+                                      <span
+                                        className={`text-[11.5px] truncate ${
+                                          isActive
+                                            ? 'font-semibold text-foreground'
+                                            : 'font-medium text-default-600'
+                                        }`}
+                                      >
+                                        {n?.name || `#${ct.nodeId}`}
+                                      </span>
+                                      {isActive ? (
+                                        <span className="text-[10px] font-medium text-success bg-success/10 px-1 py-0.5 rounded-[4px] leading-none flex-shrink-0">
+                                          使用中
+                                        </span>
+                                      ) : isOffline ? (
+                                        <span className="text-[10px] text-danger bg-danger/10 px-1 py-0.5 rounded-[4px] leading-none flex-shrink-0">
+                                          离线
+                                        </span>
+                                      ) : isPausedNode ? (
+                                        <span className="text-[10px] text-warning-700 dark:text-warning-300 bg-warning/10 px-1 py-0.5 rounded-[4px] leading-none flex-shrink-0">
+                                          暂停
+                                        </span>
+                                      ) : isCooling ? (
+                                        <span className="text-[10px] text-warning-700 dark:text-warning-300 bg-warning/10 px-1 py-0.5 rounded-[4px] leading-none flex-shrink-0 tabular-nums">
+                                          自动冷却 {fmtRemain(coolUntil)}
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <span className="text-[11px] font-mono text-default-500 flex-shrink-0 tabular-nums">
+                                      {ipText}
+                                    </span>
+                                  </div>
+                                );
+                              })}
                             </div>
 
-                            {ruleParts.length > 0 && (
-                              <div className="text-[11px] text-default-500 font-mono truncate" title={ruleParts.join(' · ')}>
-                                {ruleParts.join(' · ')}
+                            {/* 指标双格：峰值带宽 + 累计流量（带细腻微进度条） */}
+                            {(hasBw || hasTraffic) && (
+                              <div className={`grid gap-1.5 ${hasBw && hasTraffic ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                                {hasBw && (
+                                  <div className="rounded-[6px] bg-[var(--fz-surface)] border border-[var(--fz-hairline)] px-2 py-1.5 space-y-1">
+                                    <div className="flex items-center justify-between gap-1 text-[10.5px] leading-none">
+                                      <span className="text-default-500">峰值带宽</span>
+                                      <span className="text-default-400 tabular-nums">
+                                        {hasTraffic ? `持续 ${dp.peakDurationSec}s` : `${dp.peakDurationSec}s · ${cooldownLabel}`}
+                                      </span>
+                                    </div>
+                                    <div className="font-mono leading-tight tabular-nums truncate">
+                                      <span className="text-xs font-semibold text-foreground">
+                                        {dp.currentBandwidthMbps.toFixed(1)}
+                                      </span>
+                                      <span className="text-[10.5px] text-default-400">
+                                        {' '}/ {dp.peakBandwidthMbps} Mbps
+                                      </span>
+                                    </div>
+                                    <div className="h-1 w-full rounded-full bg-[var(--fz-fill)] overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full transition-all duration-300 ${barTone(bwPct)}`}
+                                        style={{ width: `${bwPct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+
+                                {hasTraffic && (
+                                  <div className="rounded-[6px] bg-[var(--fz-surface)] border border-[var(--fz-hairline)] px-2 py-1.5 space-y-1">
+                                    <div className="flex items-center justify-between gap-1 text-[10.5px] leading-none">
+                                      <span className="text-default-500">累计流量</span>
+                                      <span className="text-default-400 tabular-nums">{cooldownLabel}</span>
+                                    </div>
+                                    <div className="font-mono leading-tight tabular-nums truncate">
+                                      <span className="text-xs font-semibold text-foreground">
+                                        {fmtTrafficMb(usedMb)}
+                                      </span>
+                                      <span className="text-[10.5px] text-default-400">
+                                        {' '}/ {fmtTrafficMb(dp.trafficLimitMb)}
+                                      </span>
+                                    </div>
+                                    <div className="h-1 w-full rounded-full bg-[var(--fz-fill)] overflow-hidden">
+                                      <div
+                                        className={`h-full rounded-full transition-all duration-300 ${barTone(trafficPct)}`}
+                                        style={{ width: `${trafficPct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             )}
 
-                            {coolingList.length > 0 && (
-                              <div className="text-[11px] text-warning-600 dark:text-warning-400 truncate">
-                                冷却中：{coolingList.join('、')}
-                              </div>
-                            )}
-
+                            {/* 状态提示条：仅在异常 / 大文件传输保护暂缓 / 发生过真实切换时显示 */}
                             {dp.lastError ? (
-                              <div className="text-[11px] text-danger truncate" title={dp.lastError}>
+                              <div
+                                className="rounded-[5px] bg-danger/10 text-danger px-2 py-1 text-[11px] truncate"
+                                title={dp.lastError}
+                              >
                                 异常：{dp.lastError}
                               </div>
-                            ) : dp.lastSwitchReason ? (
-                              <div className="text-[11px] text-default-400 truncate" title={dp.lastSwitchReason}>
-                                最近：{dp.lastSwitchReason}
+                            ) : dp.pendingSwitchReason ? (
+                              <div
+                                className="rounded-[5px] bg-warning/10 text-warning-700 dark:text-warning-300 px-2 py-1 text-[11px] truncate"
+                                title={dp.pendingSwitchReason}
+                              >
+                                大文件传输保护中：待速率回落后自动切入口
+                              </div>
+                            ) : showReason ? (
+                              <div
+                                className="text-[11px] text-default-500 truncate pt-0.5"
+                                title={dp.lastSwitchReason}
+                              >
+                                上次切换：{dp.lastSwitchReason}
                               </div>
                             ) : null}
                           </div>
@@ -1557,26 +1748,45 @@ export default function TunnelPage() {
                                 errorMessage={errors.dnsCooldown}
                                 variant="bordered"
                                 size="sm"
-                                description="切出后的入口机冷却时间内不会被切回（默认 3 分钟）"
+                                description="仅自动切换生效，手动切入口不受限制（默认 3 分钟）"
                                 endContent={<span className="text-default-400 text-xs">分钟</span>}
                               />
                             </div>
 
-                            <div className="flex items-center justify-between gap-2 pt-1">
-                              <span className="text-xs text-default-600">
-                                自动将隧道「入口IP」同步为该策略域名（推荐，转发管理直接显示域名）
-                              </span>
-                              <Switch
-                                size="sm"
-                                isSelected={form.dnsPolicy.syncInIp}
-                                onValueChange={(v) =>
-                                  setForm((prev) => ({
-                                    ...prev,
-                                    dnsPolicy: { ...prev.dnsPolicy, syncInIp: v },
-                                  }))
-                                }
-                                aria-label="同步入口IP为策略域名"
-                              />
+                            <div className="space-y-2 pt-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs text-default-600">
+                                  大文件持续下载保护（持续 ≥20s 高速传输时暂缓切换，待回落空闲后再切，避免下载失败）
+                                </span>
+                                <Switch
+                                  size="sm"
+                                  isSelected={form.dnsPolicy.deferOnLargeDownload}
+                                  onValueChange={(v) =>
+                                    setForm((prev) => ({
+                                      ...prev,
+                                      dnsPolicy: { ...prev.dnsPolicy, deferOnLargeDownload: v },
+                                    }))
+                                  }
+                                  aria-label="大文件持续下载保护"
+                                />
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs text-default-600">
+                                  自动将隧道「入口IP」同步为该策略域名（推荐，转发管理直接显示域名）
+                                </span>
+                                <Switch
+                                  size="sm"
+                                  isSelected={form.dnsPolicy.syncInIp}
+                                  onValueChange={(v) =>
+                                    setForm((prev) => ({
+                                      ...prev,
+                                      dnsPolicy: { ...prev.dnsPolicy, syncInIp: v },
+                                    }))
+                                  }
+                                  aria-label="同步入口IP为策略域名"
+                                />
+                              </div>
                             </div>
                           </div>
                         );
