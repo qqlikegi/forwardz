@@ -30,6 +30,7 @@ import {
   useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
+import { CompactSearchInput } from '@/components/compact-search-input';
 
 
 import { 
@@ -1181,6 +1182,25 @@ export default function ForwardPage() {
     return { all: baseScopedForwards.length, running, paused };
   }, [baseScopedForwards]);
 
+  const forwardFilterTabs = useMemo(() => {
+    const tabs: Array<{ key: 'all' | 'running' | 'paused'; label: string }> = [
+      { key: 'all', label: `全部 ${forwardCounts.all}` },
+    ];
+    if (forwardCounts.running > 0 && forwardCounts.running < forwardCounts.all) {
+      tabs.push({ key: 'running', label: `运行 ${forwardCounts.running}` });
+    }
+    if (forwardCounts.paused > 0) {
+      tabs.push({ key: 'paused', label: `暂停 ${forwardCounts.paused}` });
+    }
+    return tabs;
+  }, [forwardCounts]);
+
+  useEffect(() => {
+    if (statusFilter !== 'all' && !forwardFilterTabs.some((t) => t.key === statusFilter)) {
+      setStatusFilter('all');
+    }
+  }, [statusFilter, forwardFilterTabs]);
+
   // 根据排序与筛选条件获取转发列表
   const getSortedForwards = (applyFilter = true): Forward[] => {
     if (!baseScopedForwards || baseScopedForwards.length === 0) {
@@ -1457,16 +1477,10 @@ export default function ForwardPage() {
   return (
     <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
       {/* 紧凑工作栏：状态筛选 + 搜索 + 视图切换/导入/导出/新增 */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5">
+      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <div className="fz-segment flex-shrink-0" role="group" aria-label="转发状态筛选">
-            {(
-              [
-                { key: 'all', label: `全部 ${forwardCounts.all}` },
-                { key: 'running', label: `运行 ${forwardCounts.running}` },
-                ...(forwardCounts.paused > 0 ? [{ key: 'paused', label: `暂停 ${forwardCounts.paused}` }] : []),
-              ] as Array<{ key: 'all' | 'running' | 'paused'; label: string }>
-            ).map((tab) => {
+            {forwardFilterTabs.map((tab) => {
               const active = statusFilter === tab.key;
               return (
                 <button
@@ -1482,22 +1496,10 @@ export default function ForwardPage() {
               );
             })}
           </div>
-          <Input
-            size="sm"
-            isClearable
+          <CompactSearchInput
             value={searchQuery}
-            onValueChange={setSearchQuery}
-            onClear={() => setSearchQuery('')}
-            placeholder="搜索名称 / 端口 / 隧道 / 地址..."
-            aria-label="搜索转发"
-            className="w-full sm:w-60"
-            classNames={{ inputWrapper: "h-8 min-h-8" }}
-            startContent={
-              <svg className="w-3.5 h-3.5 text-default-400 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-                <circle cx="11" cy="11" r="7" />
-                <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-              </svg>
-            }
+            onChange={setSearchQuery}
+            ariaLabel="搜索转发"
           />
         </div>
 

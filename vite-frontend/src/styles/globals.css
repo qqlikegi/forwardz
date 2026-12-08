@@ -575,6 +575,25 @@ html[data-fz-theme="amber"] .fz-avatar-solid {
   box-shadow: var(--fz-selected-shadow);
 }
 
+/* 紧凑搜索框（与 .fz-segment / 下拉框严格等高 32px，桌面端与手机端统一） */
+.fz-search {
+  border-radius: var(--fz-r-input);
+  background-color: var(--fz-fill-2);
+  border: 1px solid var(--fz-hairline);
+  cursor: text;
+  transition: width 0.2s ease-out, border-color 0.15s ease, background-color 0.15s ease;
+}
+.fz-search:hover {
+  border-color: var(--fz-hairline-strong);
+}
+.fz-search:focus-within {
+  border-color: var(--fz-accent);
+  background-color: var(--fz-surface);
+}
+.fz-search-input:focus-visible {
+  outline: none;
+}
+
 /* 弹出层同心圆角 */
 [data-slot="content"] {
   --fz-pop-pad: 4px;

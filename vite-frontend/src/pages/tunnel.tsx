@@ -815,7 +815,7 @@ export default function TunnelPage() {
   return (
     <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
       {/* 紧凑工作栏：类型与暂停状态筛选 + 新增隧道 */}
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-2 flex-wrap min-w-0">
           <div className="fz-segment flex-shrink-0" role="group" aria-label="隧道类型筛选">
             {tunnelFilterTabs.map((tab) => {
@@ -841,7 +841,7 @@ export default function TunnelPage() {
             size="sm"
             color="primary"
             onPress={handleAdd}
-            className="self-end sm:self-auto flex-shrink-0 font-medium"
+            className="flex-shrink-0 font-medium"
             startContent={
               <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
                 <path d="M12 5v14M5 12h14" strokeLinecap="round" />

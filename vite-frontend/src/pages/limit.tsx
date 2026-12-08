@@ -222,23 +222,29 @@ export default function LimitPage() {
   }
 
   return (
-    
-      <div className="px-3 lg:px-6 py-8">
-        {/* 页面头部 */}
-        <div className="flex items-center justify-between mb-6">
-        <div className="flex-1">
+    <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
+      {/* 紧凑工作栏：限速统计 + 新增限速 */}
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="fz-segment flex-shrink-0" role="group" aria-label="限速规则统计">
+          <button type="button" data-active="true" className="cursor-default whitespace-nowrap">
+            全部 {rules.length}
+          </button>
         </div>
 
         <Button
-              size="sm"
-              variant="flat"
-              color="primary"
-              onPress={handleAdd}
-             
-            >
-              新增
-            </Button>
-        </div>
+          size="sm"
+          color="primary"
+          onPress={handleAdd}
+          className="flex-shrink-0 font-medium"
+          startContent={
+            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+              <path d="M12 5v14M5 12h14" strokeLinecap="round" />
+            </svg>
+          }
+        >
+          新增限速
+        </Button>
+      </div>
 
         {/* 统一卡片网格 */}
         {rules.length > 0 ? (

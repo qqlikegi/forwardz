@@ -45,7 +45,7 @@ export function UserFilter({
   return (
     <div className="flex items-center gap-2 flex-shrink-0">
       <div
-        className="transition-[width] duration-200 ease-out"
+        className="transition-[width] duration-200 ease-out max-w-[168px] sm:max-w-none"
         style={{ width: `calc(${chars}ch + 2.55rem)` }}
       >
         <Select
