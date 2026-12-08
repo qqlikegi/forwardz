@@ -176,6 +176,7 @@ export default function ForwardPage() {
   const [addressModalOpen, setAddressModalOpen] = useState(false);
   const [diagnosisModalOpen, setDiagnosisModalOpen] = useState(false);
   const [isEdit, setIsEdit] = useState(false);
+  const [originalTunnelId, setOriginalTunnelId] = useState<number | null>(null);
   const [submitLoading, setSubmitLoading] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [diagnosisLoading, setDiagnosisLoading] = useState(false);
@@ -492,6 +493,7 @@ export default function ForwardPage() {
   // 新增转发
   const handleAdd = () => {
     setIsEdit(false);
+    setOriginalTunnelId(null);
     setForm({
       name: '',
       tunnelId: null,
@@ -507,6 +509,7 @@ export default function ForwardPage() {
   // 编辑转发
   const handleEdit = (forward: Forward) => {
     setIsEdit(true);
+    setOriginalTunnelId(forward.tunnelId);
     setForm({
       id: forward.id,
       userId: forward.userId,
@@ -1764,8 +1767,13 @@ export default function ForwardPage() {
                       isInvalid={!!errors.tunnelId}
                       errorMessage={errors.tunnelId}
                       variant="bordered"
-                      isDisabled={isEdit}
-                      description={isEdit ? "编辑时无法修改关联隧道" : undefined}
+                      description={
+                        isEdit && originalTunnelId && form.tunnelId && form.tunnelId !== originalTunnelId
+                          ? "切换隧道后将自动迁移节点转发规则；若原端口在新隧道不可用，可清空下方入口端口自动分配"
+                          : isEdit
+                            ? "可直接更换关联隧道，保存后自动迁移到新隧道节点"
+                            : undefined
+                      }
                     >
                       {tunnels.map((tunnel) => (
                         <SelectItem key={tunnel.id} >

@@ -333,13 +333,30 @@ export async function applyForwardUpdate(
   f: ForwardRow,
   a: Actor,
   inPort: number | null,
+  targetTunnelId?: number | null,
 ): Promise<string> {
-  const tunnel = deps.db.getTunnel(f.tunnelId);
+  const oldForward: ForwardRow = { ...f };
+  const oldTunnelId = f.tunnelId;
+  const nextTunnelId =
+    targetTunnelId !== undefined && targetTunnelId !== null && targetTunnelId > 0
+      ? targetTunnelId
+      : oldTunnelId;
+  const tunnelChanged = nextTunnelId !== oldTunnelId;
+
+  const tunnel = deps.db.getTunnel(nextTunnelId);
   if (!tunnel) return "隧道不存在";
+  if (tunnelChanged && tunnel.status !== 1) return "目标隧道已禁用，无法切换";
+
   const perm = checkPermission(deps.db, a, tunnel, f.id);
   if (perm.errMsg) return perm.errMsg;
   const ut = deps.db.getUserTunnel(f.userId, tunnel.id);
   if (a.roleId !== 0 && !ut) return "你没有该隧道权限";
+  if (tunnelChanged) {
+    const owner = deps.db.getUser(f.userId);
+    if (owner && owner.roleId !== 0 && !ut) {
+      return "该转发所属用户没有目标隧道权限，请先在用户管理中分配隧道";
+    }
+  }
   const limiter = ut ? ut.speedId : null;
   const svcName = serviceName(f.id, f.userId, ut);
   const chains = deps.db.entryChains(tunnel.id);
@@ -349,12 +366,24 @@ export async function applyForwardUpdate(
   const byNode = new Map<number, (typeof existing)[number]>();
   for (const p of existing) byNode.set(p.nodeId, p);
   const current = existing.length > 0 ? existing[0].port : null;
-  const unchanged = inPort === null || (current !== null && inPort === current);
-  const allHave = chains.every((ct) => byNode.has(ct.nodeId));
-  if (unchanged && allHave) {
-    for (const ct of chains) ct.port = byNode.get(ct.nodeId)!.port;
+
+  if (!tunnelChanged) {
+    const unchanged = inPort === null || (current !== null && inPort === current);
+    const allHave = chains.every((ct) => byNode.has(ct.nodeId));
+    if (unchanged && allHave) {
+      for (const ct of chains) ct.port = byNode.get(ct.nodeId)!.port;
+    } else {
+      pickPorts(deps.db, chains, inPort, f.id);
+    }
   } else {
-    pickPorts(deps.db, chains, inPort, f.id);
+    try {
+      pickPorts(deps.db, chains, inPort, f.id);
+    } catch (e) {
+      if (e instanceof BizError && inPort !== null) {
+        throwBiz(`${e.message}，可清空入口端口以自动分配`);
+      }
+      throw e;
+    }
   }
 
   const nodes = new Map<number, NodeRow>();
@@ -366,32 +395,140 @@ export async function applyForwardUpdate(
 
   const wasPaused = f.status === 0;
   if (!f.strategy) f.strategy = "fifo";
-  deps.db.sql.exec(
-    "UPDATE forward SET name = ?, remote_addr = ?, strategy = ?, updated_time = ? WHERE id = ?",
-    f.name,
-    f.remoteAddr,
-    f.strategy,
-    Date.now(),
-    f.id,
-  );
-
   const entryRetries = tunnelEntryRetries(deps.db, tunnel);
-  for (const ct of chains) {
+
+  if (!tunnelChanged) {
+    deps.db.sql.exec(
+      "UPDATE forward SET name = ?, remote_addr = ?, strategy = ?, updated_time = ? WHERE id = ?",
+      f.name,
+      f.remoteAddr,
+      f.strategy,
+      Date.now(),
+      f.id,
+    );
+
+    for (const ct of chains) {
+      const node = nodes.get(ct.nodeId)!;
+      const p = ct.port ?? 0;
+      let r = await agentAddOrUpdateService(
+        deps.messenger,
+        svcName,
+        limiter,
+        node,
+        f,
+        p,
+        tunnel,
+        "UpdateService",
+        entryRetries,
+      );
+      if (r.msg.includes("not found")) {
+        r = await agentAddOrUpdateService(
+          deps.messenger,
+          svcName,
+          limiter,
+          node,
+          f,
+          p,
+          tunnel,
+          "AddService",
+          entryRetries,
+        );
+      }
+      if (!resultOk(r)) return r.msg;
+      const fp = byNode.get(node.id);
+      if (fp) {
+        deps.db.sql.exec("UPDATE forward_port SET port = ? WHERE id = ?", p, fp.id);
+      } else {
+        deps.db.sql.exec(
+          "INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)",
+          f.id,
+          node.id,
+          p,
+        );
+      }
+      const pausedMap = loadNodePauseMap(deps.db);
+      const pauseNow = Date.now();
+      if (wasPaused || isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)) {
+        await agentPauseResume(deps.messenger, node.id, svcName, "PauseService");
+      }
+    }
+    return "";
+  }
+
+  // 跨隧道迁移：先部署非重叠的新入口节点，再更新/替换共享入口节点；任何新节点失败均完整回滚
+  const oldTunnel = deps.db.getTunnel(oldTunnelId);
+  const oldUt = deps.db.getUserTunnel(f.userId, oldTunnelId);
+  const oldSvcName = serviceName(f.id, f.userId, oldUt);
+  const oldLimiter = oldUt ? oldUt.speedId : null;
+  const oldEntryRetries = oldTunnel ? tunnelEntryRetries(deps.db, oldTunnel) : 0;
+
+  const oldNodeIds: number[] = [];
+  const oldNodeSet = new Set<number>();
+  for (const p of existing) {
+    if (!oldNodeSet.has(p.nodeId)) {
+      oldNodeSet.add(p.nodeId);
+      oldNodeIds.push(p.nodeId);
+    }
+  }
+  if (oldNodeIds.length === 0) {
+    for (const ct of deps.db.entryChains(oldTunnelId)) {
+      if (!oldNodeSet.has(ct.nodeId)) {
+        oldNodeSet.add(ct.nodeId);
+        oldNodeIds.push(ct.nodeId);
+      }
+    }
+  }
+
+  const newNodeSet = new Set(chains.map((ct) => ct.nodeId));
+  const orderedChains = [
+    ...chains.filter((ct) => !oldNodeSet.has(ct.nodeId)),
+    ...chains.filter((ct) => oldNodeSet.has(ct.nodeId)),
+  ];
+
+  f.tunnelId = nextTunnelId;
+  const sameSvc = oldSvcName === svcName;
+  const addedNewOnlyNodes: number[] = [];
+  const touchedSharedNodes: Array<{ node: NodeRow; oldPort: number; replacedDiffSvc: boolean }> = [];
+
+  const rollbackMigration = async () => {
+    for (const nid of addedNewOnlyNodes) {
+      await agentDeleteService(deps.messenger, nid, forwardServiceNames(svcName));
+    }
+    for (const item of touchedSharedNodes) {
+      if (item.replacedDiffSvc) {
+        await agentDeleteService(deps.messenger, item.node.id, forwardServiceNames(svcName));
+      }
+      if (oldTunnel && item.oldPort > 0) {
+        const method = item.replacedDiffSvc ? "AddService" : "UpdateService";
+        const r = await agentAddOrUpdateService(
+          deps.messenger,
+          oldSvcName,
+          oldLimiter,
+          item.node,
+          oldForward,
+          item.oldPort,
+          oldTunnel,
+          method,
+          oldEntryRetries,
+        );
+        if (resultOk(r) && wasPaused) {
+          await agentPauseResume(deps.messenger, item.node.id, oldSvcName, "PauseService");
+        }
+      }
+    }
+    f.tunnelId = oldTunnelId;
+  };
+
+  for (const ct of orderedChains) {
     const node = nodes.get(ct.nodeId)!;
     const p = ct.port ?? 0;
-    let r = await agentAddOrUpdateService(
-      deps.messenger,
-      svcName,
-      limiter,
-      node,
-      f,
-      p,
-      tunnel,
-      "UpdateService",
-      entryRetries,
-    );
-    if (r.msg.includes("not found")) {
-      r = await agentAddOrUpdateService(
+    const isShared = oldNodeSet.has(node.id);
+    const oldPort = byNode.get(node.id)?.port ?? 0;
+
+    if (isShared && !sameSvc) {
+      // 共享节点但新旧 user_tunnel 不同导致 serviceName 不同：先删旧服务释放端口，再创建新服务
+      await agentDeleteService(deps.messenger, node.id, forwardServiceNames(oldSvcName));
+      const r = await agentAddOrUpdateService(
         deps.messenger,
         svcName,
         limiter,
@@ -402,25 +539,98 @@ export async function applyForwardUpdate(
         "AddService",
         entryRetries,
       );
-    }
-    if (!resultOk(r)) return r.msg;
-    const fp = byNode.get(node.id);
-    if (fp) {
-      deps.db.sql.exec("UPDATE forward_port SET port = ? WHERE id = ?", p, fp.id);
-    } else {
-      deps.db.sql.exec(
-        "INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)",
-        f.id,
-        node.id,
+      if (!resultOk(r)) {
+        touchedSharedNodes.push({ node, oldPort, replacedDiffSvc: true });
+        await rollbackMigration();
+        return r.msg;
+      }
+      touchedSharedNodes.push({ node, oldPort, replacedDiffSvc: true });
+    } else if (isShared && sameSvc) {
+      let r = await agentAddOrUpdateService(
+        deps.messenger,
+        svcName,
+        limiter,
+        node,
+        f,
         p,
+        tunnel,
+        "UpdateService",
+        entryRetries,
       );
-    }
-    const pausedMap = loadNodePauseMap(deps.db);
-    const pauseNow = Date.now();
-    if (wasPaused || isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)) {
-      await agentPauseResume(deps.messenger, node.id, svcName, "PauseService");
+      if (r.msg.includes("not found")) {
+        r = await agentAddOrUpdateService(
+          deps.messenger,
+          svcName,
+          limiter,
+          node,
+          f,
+          p,
+          tunnel,
+          "AddService",
+          entryRetries,
+        );
+      }
+      if (!resultOk(r)) {
+        await rollbackMigration();
+        return r.msg;
+      }
+      touchedSharedNodes.push({ node, oldPort, replacedDiffSvc: false });
+    } else {
+      const r = await agentAddOrUpdateService(
+        deps.messenger,
+        svcName,
+        limiter,
+        node,
+        f,
+        p,
+        tunnel,
+        "AddService",
+        entryRetries,
+      );
+      if (!resultOk(r)) {
+        await rollbackMigration();
+        return r.msg;
+      }
+      addedNewOnlyNodes.push(node.id);
     }
   }
+
+  const pausedMap = loadNodePauseMap(deps.db);
+  const pauseNow = Date.now();
+  if (wasPaused || isTunnelBlockedByPause(deps.db, tunnel, pausedMap, pauseNow)) {
+    for (const ct of chains) {
+      await agentPauseResume(deps.messenger, ct.nodeId, svcName, "PauseService");
+    }
+  }
+
+  deps.db.sql.exec(
+    "UPDATE forward SET name = ?, tunnel_id = ?, remote_addr = ?, strategy = ?, updated_time = ? WHERE id = ?",
+    f.name,
+    nextTunnelId,
+    f.remoteAddr,
+    f.strategy,
+    Date.now(),
+    f.id,
+  );
+  deps.db.sql.exec("DELETE FROM forward_port WHERE forward_id = ?", f.id);
+  for (const ct of chains) {
+    deps.db.sql.exec(
+      "INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)",
+      f.id,
+      ct.nodeId,
+      ct.port ?? 0,
+    );
+  }
+  deps.db.sql.exec("DELETE FROM forward_latency WHERE forward_id = ?", f.id);
+  purgeLatencyKey(deps.db, `f:${f.id}`);
+
+  // 尽力清理已离开的旧入口节点上的残留服务（旧节点离线时不阻断迁移）
+  for (const oldNodeId of oldNodeIds) {
+    if (!newNodeSet.has(oldNodeId)) {
+      await agentDeleteService(deps.messenger, oldNodeId, forwardServiceNames(oldSvcName));
+    }
+  }
+
   return "";
 }
 
@@ -447,6 +657,7 @@ export async function handleForwardUpdate(
   const id = parseNum(body.id);
   const userId = parseNum(body.userId);
   const name = parseStr(body.name);
+  const tunnelId = parseNum(body.tunnelId);
   const remoteAddr = parseStr(body.remoteAddr);
   const strategy = parseStr(body.strategy);
   const inPort = parseNum(body.inPort);
@@ -463,7 +674,7 @@ export async function handleForwardUpdate(
     f.name = name.v;
     f.remoteAddr = remoteAddr.v;
     if (strategy.valid) f.strategy = strategy.v;
-    const msg = await applyForwardUpdate(deps, f, a, numPtr(inPort));
+    const msg = await applyForwardUpdate(deps, f, a, numPtr(inPort), numPtr(tunnelId));
     if (msg) return fail(msg);
     return ok();
   });

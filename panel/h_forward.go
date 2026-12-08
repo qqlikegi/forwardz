@@ -340,7 +340,7 @@ func forwardUpdate(c *Ctx) any {
 	if d.Strategy.Valid {
 		f.Strategy = d.Strategy.V
 	}
-	if msg := applyForwardUpdate(f, a, d.InPort.Ptr()); msg != "" {
+	if msg := applyForwardUpdate(f, a, d.InPort.Ptr(), d.TunnelID.Ptr()); msg != "" {
 		return fail(msg)
 	}
 	return ok()
@@ -359,14 +359,25 @@ func syncForward(f *Forward, inPort *int64) (errMsg string) {
 			panic(e)
 		}
 	}()
-	return applyForwardUpdate(f, adminActor, inPort)
+	return applyForwardUpdate(f, adminActor, inPort, nil)
 }
 
-// applyForwardUpdate 保存转发修改并下发到各入口节点。f 中的名称/目标地址/策略为新值
-func applyForwardUpdate(f *Forward, a actor, inPort *int64) string {
-	tunnel := getTunnel(f.TunnelID)
+// applyForwardUpdate 保存转发修改并下发到各入口节点；支持修改关联隧道并自动迁移节点服务
+func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int64) string {
+	oldForward := *f
+	oldTunnelID := f.TunnelID
+	nextTunnelID := oldTunnelID
+	if targetTunnelID != nil && *targetTunnelID > 0 {
+		nextTunnelID = *targetTunnelID
+	}
+	tunnelChanged := nextTunnelID != oldTunnelID
+
+	tunnel := getTunnel(nextTunnelID)
 	if tunnel == nil {
 		return "隧道不存在"
+	}
+	if tunnelChanged && tunnel.Status != 1 {
+		return "目标隧道已禁用，无法切换"
 	}
 	if _, _, msg := checkPermission(a, tunnel, f.ID); msg != "" {
 		return msg
@@ -374,6 +385,12 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64) string {
 	ut := getUserTunnel(f.UserID, tunnel.ID)
 	if a.roleID != 0 && ut == nil {
 		return "你没有该隧道权限"
+	}
+	if tunnelChanged {
+		owner := getUser(f.UserID)
+		if owner != nil && owner.RoleID != 0 && ut == nil {
+			return "该转发所属用户没有目标隧道权限，请先在用户管理中分配隧道"
+		}
 	}
 	var limiter *int64
 	if ut != nil {
@@ -394,20 +411,42 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64) string {
 	if len(existing) > 0 {
 		current = &existing[0].Port
 	}
-	unchanged := inPort == nil || (current != nil && *inPort == *current)
-	allHave := true
-	for _, ct := range chains {
-		if byNode[ct.NodeID] == nil {
-			allHave = false
-		}
-	}
-	if unchanged && allHave {
+	if !tunnelChanged {
+		unchanged := inPort == nil || (current != nil && *inPort == *current)
+		allHave := true
 		for _, ct := range chains {
-			p := byNode[ct.NodeID].Port
-			ct.Port = &p
+			if byNode[ct.NodeID] == nil {
+				allHave = false
+			}
+		}
+		if unchanged && allHave {
+			for _, ct := range chains {
+				p := byNode[ct.NodeID].Port
+				ct.Port = &p
+			}
+		} else {
+			pickPorts(chains, inPort, f.ID)
 		}
 	} else {
-		pickPorts(chains, inPort, f.ID)
+		var pickErr string
+		func() {
+			defer func() {
+				if e := recover(); e != nil {
+					if be, isBiz := e.(bizErr); isBiz {
+						pickErr = string(be)
+						return
+					}
+					panic(e)
+				}
+			}()
+			pickPorts(chains, inPort, f.ID)
+		}()
+		if pickErr != "" {
+			if inPort != nil {
+				return pickErr + "，可清空入口端口以自动分配"
+			}
+			return pickErr
+		}
 	}
 	nodes := map[int64]*Node{}
 	for _, ct := range chains {
@@ -422,27 +461,162 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64) string {
 	if f.Strategy == "" {
 		f.Strategy = "fifo"
 	}
-	mustExec("UPDATE forward SET name = ?, remote_addr = ?, strategy = ?, updated_time = ? WHERE id = ?", f.Name, f.RemoteAddr, f.Strategy, nowMs(), f.ID)
-
 	entryRetries := tunnelEntryRetries(tunnel)
+
+	if !tunnelChanged {
+		mustExec("UPDATE forward SET name = ?, remote_addr = ?, strategy = ?, updated_time = ? WHERE id = ?", f.Name, f.RemoteAddr, f.Strategy, nowMs(), f.ID)
+
+		for _, ct := range chains {
+			node := nodes[ct.NodeID]
+			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
+			if strings.Contains(r.Msg, "not found") {
+				r = agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+			}
+			if !r.ok() {
+				return r.Msg
+			}
+			if fp := byNode[node.ID]; fp != nil {
+				mustExec("UPDATE forward_port SET port = ? WHERE id = ?", ct.port(), fp.ID)
+			} else {
+				mustExec("INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)", f.ID, node.ID, ct.port())
+			}
+			pausedMap := loadNodePauseMap()
+			pauseNow := nowMs()
+			if wasPaused || isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
+				agentPauseResume(node.ID, name, "PauseService")
+			}
+		}
+		return ""
+	}
+
+	// 跨隧道迁移：先部署非重叠的新入口节点，再更新/替换共享入口节点；任何新节点失败均完整回滚
+	oldTunnel := getTunnel(oldTunnelID)
+	oldUt := getUserTunnel(f.UserID, oldTunnelID)
+	oldSvcName := serviceName(f.ID, f.UserID, oldUt)
+	var oldLimiter *int64
+	if oldUt != nil {
+		oldLimiter = oldUt.SpeedID
+	}
+	oldEntryRetries := tunnelEntryRetries(oldTunnel)
+
+	var oldNodeIDs []int64
+	oldNodeSet := map[int64]bool{}
+	for _, p := range existing {
+		if !oldNodeSet[p.NodeID] {
+			oldNodeSet[p.NodeID] = true
+			oldNodeIDs = append(oldNodeIDs, p.NodeID)
+		}
+	}
+	if len(oldNodeIDs) == 0 {
+		for _, ct := range entryChains(oldTunnelID) {
+			if !oldNodeSet[ct.NodeID] {
+				oldNodeSet[ct.NodeID] = true
+				oldNodeIDs = append(oldNodeIDs, ct.NodeID)
+			}
+		}
+	}
+
+	newNodeSet := map[int64]bool{}
+	var orderedChains []*ChainTunnel
 	for _, ct := range chains {
+		newNodeSet[ct.NodeID] = true
+		if !oldNodeSet[ct.NodeID] {
+			orderedChains = append(orderedChains, ct)
+		}
+	}
+	for _, ct := range chains {
+		if oldNodeSet[ct.NodeID] {
+			orderedChains = append(orderedChains, ct)
+		}
+	}
+
+	f.TunnelID = nextTunnelID
+	sameSvc := oldSvcName == name
+	var addedNewOnlyNodes []int64
+	type touchedShared struct {
+		node            *Node
+		oldPort         int64
+		replacedDiffSvc bool
+	}
+	var touchedSharedNodes []touchedShared
+
+	rollbackMigration := func() {
+		for _, nid := range addedNewOnlyNodes {
+			agentDeleteService(nid, forwardServiceNames(name))
+		}
+		for _, item := range touchedSharedNodes {
+			if item.replacedDiffSvc {
+				agentDeleteService(item.node.ID, forwardServiceNames(name))
+			}
+			if oldTunnel != nil && item.oldPort > 0 {
+				method := "UpdateService"
+				if item.replacedDiffSvc {
+					method = "AddService"
+				}
+				r := agentAddOrUpdateService(oldSvcName, oldLimiter, item.node, &oldForward, item.oldPort, oldTunnel, method, oldEntryRetries)
+				if r.ok() && wasPaused {
+					agentPauseResume(item.node.ID, oldSvcName, "PauseService")
+				}
+			}
+		}
+		f.TunnelID = oldTunnelID
+	}
+
+	for _, ct := range orderedChains {
 		node := nodes[ct.NodeID]
-		r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
-		if strings.Contains(r.Msg, "not found") {
-			r = agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
-		}
-		if !r.ok() {
-			return r.Msg
-		}
+		isShared := oldNodeSet[node.ID]
+		var oldPort int64
 		if fp := byNode[node.ID]; fp != nil {
-			mustExec("UPDATE forward_port SET port = ? WHERE id = ?", ct.port(), fp.ID)
-		} else {
-			mustExec("INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)", f.ID, node.ID, ct.port())
+			oldPort = fp.Port
 		}
-		pausedMap := loadNodePauseMap()
-		pauseNow := nowMs()
-		if wasPaused || isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
-			agentPauseResume(node.ID, name, "PauseService")
+		if isShared && !sameSvc {
+			agentDeleteService(node.ID, forwardServiceNames(oldSvcName))
+			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+			if !r.ok() {
+				touchedSharedNodes = append(touchedSharedNodes, touchedShared{node: node, oldPort: oldPort, replacedDiffSvc: true})
+				rollbackMigration()
+				return r.Msg
+			}
+			touchedSharedNodes = append(touchedSharedNodes, touchedShared{node: node, oldPort: oldPort, replacedDiffSvc: true})
+		} else if isShared && sameSvc {
+			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
+			if strings.Contains(r.Msg, "not found") {
+				r = agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+			}
+			if !r.ok() {
+				rollbackMigration()
+				return r.Msg
+			}
+			touchedSharedNodes = append(touchedSharedNodes, touchedShared{node: node, oldPort: oldPort, replacedDiffSvc: false})
+		} else {
+			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+			if !r.ok() {
+				rollbackMigration()
+				return r.Msg
+			}
+			addedNewOnlyNodes = append(addedNewOnlyNodes, node.ID)
+		}
+	}
+
+	pausedMap := loadNodePauseMap()
+	pauseNow := nowMs()
+	if wasPaused || isTunnelBlockedByPause(tunnel, pausedMap, pauseNow) {
+		for _, ct := range chains {
+			agentPauseResume(ct.NodeID, name, "PauseService")
+		}
+	}
+
+	mustExec("UPDATE forward SET name = ?, tunnel_id = ?, remote_addr = ?, strategy = ?, updated_time = ? WHERE id = ?", f.Name, nextTunnelID, f.RemoteAddr, f.Strategy, nowMs(), f.ID)
+	mustExec("DELETE FROM forward_port WHERE forward_id = ?", f.ID)
+	for _, ct := range chains {
+		mustExec("INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)", f.ID, ct.NodeID, ct.port())
+	}
+	mustExec("DELETE FROM forward_latency WHERE forward_id = ?", f.ID)
+	purgeLatencyKey(fmt.Sprintf("f:%d", f.ID))
+
+	for _, oldNodeID := range oldNodeIDs {
+		if !newNodeSet[oldNodeID] {
+			agentDeleteService(oldNodeID, forwardServiceNames(oldSvcName))
 		}
 	}
 	return ""

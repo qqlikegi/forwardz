@@ -1926,4 +1926,150 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(polC.lastSwitchReason).toContain("入口B → 入口C");
     expect(cfRecords[0].content).toBe("10.0.0.3");
   });
+
+  it("编辑转发支持修改关联隧道：自动迁移新节点、清理旧节点、端口自动分配与离线回滚", async () => {
+    const login = await apiPost<{ token: string }>("/api/v1/user/login", {
+      username: "dnsadmin",
+      password: "DnsPassword#2026",
+    });
+    const token = login.data.token;
+
+    // 1. 创建两个入口节点（NodeA 端口 31000-31010，NodeB 端口 31000-31005，NodeC 端口 32000-32005）
+    expect(
+      (await apiPost("/api/v1/node/create", { name: "MigNodeA", serverIp: "10.50.0.1", port: "31000-31010" }, token))
+        .code,
+    ).toBe(0);
+    expect(
+      (await apiPost("/api/v1/node/create", { name: "MigNodeB", serverIp: "10.50.0.2", port: "31000-31005" }, token))
+        .code,
+    ).toBe(0);
+    expect(
+      (await apiPost("/api/v1/node/create", { name: "MigNodeC", serverIp: "10.50.0.3", port: "32000-32005" }, token))
+        .code,
+    ).toBe(0);
+    const nList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, token);
+    const nA = nList.data.find((n) => n.name === "MigNodeA")!.id;
+    const nB = nList.data.find((n) => n.name === "MigNodeB")!.id;
+    const nC = nList.data.find((n) => n.name === "MigNodeC")!.id;
+
+    const secA = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: nA }, token)).data)![1];
+    const secB = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: nB }, token)).data)![1];
+    const secC = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: nC }, token)).data)![1];
+    const agA = await connectFakeAgent(secA);
+    const agB = await connectFakeAgent(secB);
+    const agC = await connectFakeAgent(secC);
+    await sleep(40);
+
+    // 2. 创建 3 条端口转发隧道
+    expect(
+      (await apiPost("/api/v1/tunnel/create", { name: "MigTunnelA", type: 1, flow: 1, trafficRatio: 1, inNodeId: [{ nodeId: nA }] }, token)).code,
+    ).toBe(0);
+    expect(
+      (await apiPost("/api/v1/tunnel/create", { name: "MigTunnelB", type: 1, flow: 1, trafficRatio: 1, inNodeId: [{ nodeId: nB }] }, token)).code,
+    ).toBe(0);
+    expect(
+      (await apiPost("/api/v1/tunnel/create", { name: "MigTunnelC", type: 1, flow: 1, trafficRatio: 1, inNodeId: [{ nodeId: nC }] }, token)).code,
+    ).toBe(0);
+    const tList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/tunnel/list", {}, token);
+    const tA = tList.data.find((t) => t.name === "MigTunnelA")!.id;
+    const tB = tList.data.find((t) => t.name === "MigTunnelB")!.id;
+    const tC = tList.data.find((t) => t.name === "MigTunnelC")!.id;
+
+    // 3. 在 MigTunnelA 上新建转发（端口 31002）
+    expect(
+      (
+        await apiPost(
+          "/api/v1/forward/create",
+          { name: "MigFwd", tunnelId: tA, inPort: 31002, remoteAddr: "1.2.3.4:8080", strategy: "fifo" },
+          token,
+        )
+      ).code,
+    ).toBe(0);
+    let fList = await apiPost<Array<{ id: number; userId: number; name: string; tunnelId: number; inIp: string; inPort: number }>>(
+      "/api/v1/forward/list",
+      {},
+      token,
+    );
+    const fwd = fList.data.find((f) => f.name === "MigFwd")!;
+    expect(fwd.tunnelId).toBe(tA);
+    expect(fwd.inPort).toBe(31002);
+    expect(fwd.inIp).toBe("10.50.0.1:31002");
+
+    // 4. 编辑转发切换到 MigTunnelB（保留端口 31002）：NodeB 收到 AddService，NodeA 收到 DeleteService
+    agA.received.length = 0;
+    agB.received.length = 0;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/forward/update",
+          { id: fwd.id, userId: fwd.userId, name: "MigFwd-B", tunnelId: tB, inPort: 31002, remoteAddr: "1.2.3.4:8080", strategy: "fifo" },
+          token,
+        )
+      ).code,
+    ).toBe(0);
+    fList = await apiPost<Array<{ id: number; userId: number; name: string; tunnelId: number; inIp: string; inPort: number }>>(
+      "/api/v1/forward/list",
+      {},
+      token,
+    );
+    const fwdAfterB = fList.data.find((f) => f.id === fwd.id)!;
+    expect(fwdAfterB.tunnelId).toBe(tB);
+    expect(fwdAfterB.inPort).toBe(31002);
+    expect(fwdAfterB.inIp).toBe("10.50.0.2:31002");
+    expect(agB.received.some((m) => m.type === "AddService")).toBe(true);
+    expect(agA.received.some((m) => m.type === "DeleteService")).toBe(true);
+
+    // 5. 切换到端口范围不兼容的 MigTunnelC：保留原端口 31002 应报错并提示可清空入口端口；留空 inPort=null 则自动分配 32000
+    const badPortRes = await apiPost(
+      "/api/v1/forward/update",
+      { id: fwd.id, userId: fwd.userId, name: "MigFwd-C", tunnelId: tC, inPort: 31002, remoteAddr: "1.2.3.4:8080", strategy: "fifo" },
+      token,
+    );
+    expect(badPortRes.code).not.toBe(0);
+    expect(badPortRes.msg).toContain("可清空入口端口以自动分配");
+
+    agB.received.length = 0;
+    agC.received.length = 0;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/forward/update",
+          { id: fwd.id, userId: fwd.userId, name: "MigFwd-C", tunnelId: tC, inPort: null, remoteAddr: "1.2.3.4:8080", strategy: "fifo" },
+          token,
+        )
+      ).code,
+    ).toBe(0);
+    fList = await apiPost<Array<{ id: number; userId: number; name: string; tunnelId: number; inIp: string; inPort: number }>>(
+      "/api/v1/forward/list",
+      {},
+      token,
+    );
+    const fwdAfterC = fList.data.find((f) => f.id === fwd.id)!;
+    expect(fwdAfterC.tunnelId).toBe(tC);
+    expect(fwdAfterC.inPort).toBe(32000);
+    expect(fwdAfterC.inIp).toBe("10.50.0.3:32000");
+    expect(agC.received.some((m) => m.type === "AddService")).toBe(true);
+    expect(agB.received.some((m) => m.type === "DeleteService")).toBe(true);
+
+    // 6. 目标节点离线时切换失败且不破坏当前隧道与端口
+    agA.ws.close(1000, "offline");
+    await sleep(40);
+    const offlineRes = await apiPost(
+      "/api/v1/forward/update",
+      { id: fwd.id, userId: fwd.userId, name: "MigFwd-BackA", tunnelId: tA, inPort: null, remoteAddr: "1.2.3.4:8080", strategy: "fifo" },
+      token,
+    );
+    expect(offlineRes.code).not.toBe(0);
+    fList = await apiPost<Array<{ id: number; userId: number; name: string; tunnelId: number; inIp: string; inPort: number }>>(
+      "/api/v1/forward/list",
+      {},
+      token,
+    );
+    const fwdIntact = fList.data.find((f) => f.id === fwd.id)!;
+    expect(fwdIntact.tunnelId).toBe(tC);
+    expect(fwdIntact.inPort).toBe(32000);
+
+    agB.ws.close(1000, "done");
+    agC.ws.close(1000, "done");
+  });
 });
