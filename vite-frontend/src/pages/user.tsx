@@ -119,7 +119,9 @@ export default function UserPage() {
 
   // 用户表单相关状态
   const { isOpen: isUserModalOpen, onOpen: onUserModalOpen, onClose: onUserModalClose } = useDisclosure();
+  const { isOpen: isSyncExpModalOpen, onOpen: onSyncExpModalOpen, onClose: onSyncExpModalClose } = useDisclosure();
   const [isEdit, setIsEdit] = useState(false);
+  const [originalExpTime, setOriginalExpTime] = useState<number | null>(null);
   const [userForm, setUserForm] = useState<UserForm>({
     user: '',
     pwd: '',
@@ -248,6 +250,7 @@ export default function UserPage() {
   // 用户管理操作
   const handleAdd = () => {
     setIsEdit(false);
+    setOriginalExpTime(null);
     setUserForm({
       user: '',
       pwd: '',
@@ -262,6 +265,7 @@ export default function UserPage() {
 
   const handleEdit = (user: User) => {
     setIsEdit(true);
+    setOriginalExpTime(user.expTime || null);
     setUserForm({
       id: user.id,
       name: user.name,
@@ -299,7 +303,7 @@ export default function UserPage() {
     }
   };
 
-  const handleSubmitUser = async () => {
+  const executeSubmitUser = async (syncTunnelExpTime: boolean, expChanged = false) => {
     if (!userForm.user || (!userForm.pwd && !isEdit) || !userForm.expTime) {
       toast.error('请填写完整信息');
       return;
@@ -309,7 +313,8 @@ export default function UserPage() {
     try {
       const submitData: any = {
         ...userForm,
-        expTime: userForm.expTime.getTime()
+        expTime: userForm.expTime.getTime(),
+        ...(isEdit ? { syncTunnelExpTime } : {}),
       };
 
       if (isEdit && !submitData.pwd) {
@@ -319,7 +324,12 @@ export default function UserPage() {
       const response = isEdit ? await updateUser(submitData) : await createUser(submitData);
       
       if (response.code === 0) {
-        toast.success(isEdit ? '更新成功' : '创建成功');
+        if (isEdit && expChanged) {
+          toast.success(syncTunnelExpTime ? '已更新用户并同步隧道到期时间' : '已仅更新用户到期时间');
+        } else {
+          toast.success(isEdit ? '更新成功' : '创建成功');
+        }
+        onSyncExpModalClose();
         onUserModalClose();
         loadUsers();
       } else {
@@ -330,6 +340,22 @@ export default function UserPage() {
     } finally {
       setUserFormLoading(false);
     }
+  };
+
+  const handleSubmitUser = async () => {
+    if (!userForm.user || (!userForm.pwd && !isEdit) || !userForm.expTime) {
+      toast.error('请填写完整信息');
+      return;
+    }
+
+    const expChanged =
+      isEdit && originalExpTime !== null && userForm.expTime.getTime() !== originalExpTime;
+    if (expChanged) {
+      onSyncExpModalOpen();
+      return;
+    }
+
+    await executeSubmitUser(false, false);
   };
 
   // 隧道权限管理操作
@@ -804,7 +830,7 @@ export default function UserPage() {
                 isRequired
                 showMonthAndYearPickers
                 className="cursor-pointer"
-                description={isEdit ? "修改后会同步为该用户全部隧道的到期时间" : undefined}
+                description={isEdit ? "修改到期时间后保存时将弹窗询问是否同步至隧道" : undefined}
               />
             </div>
             
@@ -829,6 +855,64 @@ export default function UserPage() {
               isDisabled={!isValidNumber(userForm.flow, 1, 99999) || !isValidNumber(userForm.num, 1, 99999)}
             >
               确定
+            </Button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
+
+      {/* 修改用户到期时间：询问是否同步至隧道权限 */}
+      <Modal
+        isOpen={isSyncExpModalOpen}
+        onClose={onSyncExpModalClose}
+        size="md"
+        backdrop="blur"
+        placement="center"
+      >
+        <ModalContent>
+          <ModalHeader className="flex flex-col gap-1">
+            是否同步更新隧道到期时间？
+          </ModalHeader>
+          <ModalBody>
+            <div className="space-y-2.5 text-sm">
+              <p className="text-foreground">
+                检测到用户 <span className="font-semibold">{userForm.user}</span> 的到期时间已修改：
+              </p>
+              <div className="fz-cell p-2.5 flex items-center justify-between gap-2 text-xs font-mono">
+                <span className="text-default-500">
+                  {originalExpTime ? formatDate(originalExpTime) : '-'}
+                </span>
+                <span className="text-default-400">→</span>
+                <span className="font-semibold text-primary">
+                  {userForm.expTime ? formatDate(userForm.expTime.getTime()) : '-'}
+                </span>
+              </div>
+              <p className="text-xs text-default-500 leading-relaxed">
+                点击「同步至隧道」将同时更新该用户下所有已分配隧道权限的到期时间；点击「仅更新用户」则只保存用户到期时间，不改动隧道时间。
+              </p>
+            </div>
+          </ModalBody>
+          <ModalFooter>
+            <Button
+              variant="light"
+              onPress={onSyncExpModalClose}
+              isDisabled={userFormLoading}
+            >
+              取消
+            </Button>
+            <Button
+              variant="flat"
+              color="default"
+              onPress={() => executeSubmitUser(false, true)}
+              isLoading={userFormLoading}
+            >
+              仅更新用户
+            </Button>
+            <Button
+              color="primary"
+              onPress={() => executeSubmitUser(true, true)}
+              isLoading={userFormLoading}
+            >
+              同步至隧道
             </Button>
           </ModalFooter>
         </ModalContent>

@@ -1622,4 +1622,107 @@ describe("ForwardZ CF Panel End-to-End", () => {
       fetchSpy.mockRestore();
     }
   });
+
+  it("用户编辑到期时间：默认不同步隧道，仅显式 syncTunnelExpTime=true 时同步至隧道权限", async () => {
+    const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+    let token = "";
+    if (st.data?.needSetup) {
+      const init = await apiPost<{ token: string }>("/api/v1/setup/init", {
+        username: "expadmin",
+        password: "ExpPassword#2026",
+      });
+      token = init.data.token;
+    } else {
+      const login = await apiPost<{ token: string }>("/api/v1/user/login", {
+        username: "dnsadmin",
+        password: "DnsPassword#2026",
+      });
+      token = login.data.token;
+    }
+
+    const baseExp = Date.now() + 30 * 86400_000;
+    const tunExp = Date.now() + 20 * 86400_000;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/user/create",
+          { user: "sync_exp_u1", pwd: "UserPass123", flow: 100, num: 10, expTime: baseExp, flowResetTime: 0 },
+          token,
+        )
+      ).code,
+    ).toBe(0);
+    const uList = await apiPost<Array<{ id: number; user: string; expTime: number }>>("/api/v1/user/list", {}, token);
+    const u1 = uList.data.find((u) => u.user === "sync_exp_u1")!;
+
+    // 建一个节点+端口转发隧道并分配给该用户
+    expect(
+      (await apiPost("/api/v1/node/create", { name: "ExpNode", serverIp: "10.30.40.1", port: "25000-25010" }, token))
+        .code,
+    ).toBe(0);
+    const nList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, token);
+    const nid = nList.data.find((n) => n.name === "ExpNode")!.id;
+    const nSec = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: nid }, token)).data)![1];
+    const ag = await connectFakeAgent(nSec);
+    await sleep(40);
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/tunnel/create",
+          { name: "ExpTunnel", type: 1, flow: 1, trafficRatio: 1, inNodeId: [{ nodeId: nid }] },
+          token,
+        )
+      ).code,
+    ).toBe(0);
+    const tList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/tunnel/list", {}, token);
+    const tid = tList.data.find((t) => t.name === "ExpTunnel")!.id;
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/tunnel/user/assign",
+          { userId: u1.id, tunnelId: tid, flow: 50, num: 5, expTime: tunExp, flowResetTime: 0 },
+          token,
+        )
+      ).code,
+    ).toBe(0);
+
+    // 1. 仅更新用户到期时间（syncTunnelExpTime=false）-> 隧道到期时间保持 tunExp 不变
+    const expOnlyUser = Date.now() + 60 * 86400_000;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/user/update",
+          { id: u1.id, user: "sync_exp_u1", flow: 100, num: 10, expTime: expOnlyUser, flowResetTime: 0, status: 1, syncTunnelExpTime: false },
+          token,
+        )
+      ).code,
+    ).toBe(0);
+    const utAfterNoSync = await apiPost<Array<{ tunnelId: number; expTime: number }>>(
+      "/api/v1/tunnel/user/list",
+      { userId: u1.id },
+      token,
+    );
+    expect(utAfterNoSync.data.find((r) => r.tunnelId === tid)?.expTime).toBe(tunExp);
+
+    // 2. 显式 syncTunnelExpTime=true -> 同步更新隧道到期时间为 expWithSync
+    const expWithSync = Date.now() + 90 * 86400_000;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/user/update",
+          { id: u1.id, user: "sync_exp_u1", flow: 100, num: 10, expTime: expWithSync, flowResetTime: 0, status: 1, syncTunnelExpTime: true },
+          token,
+        )
+      ).code,
+    ).toBe(0);
+    const utAfterSync = await apiPost<Array<{ tunnelId: number; expTime: number }>>(
+      "/api/v1/tunnel/user/list",
+      { userId: u1.id },
+      token,
+    );
+    expect(utAfterSync.data.find((r) => r.tunnelId === tid)?.expTime).toBe(expWithSync);
+
+    ag.ws.close(1000, "done");
+  });
 });

@@ -193,7 +193,8 @@ export function handleUserUpdate(db: PanelDB, body: Record<string, unknown>): R 
   args.push(uid);
   db.sql.exec(`UPDATE user SET ${sets.join(", ")} WHERE id = ?`, ...args);
 
-  if (numInt(d.expTime) !== u.expTime) {
+  const syncTunnelExpTime = body.syncTunnelExpTime === true;
+  if (syncTunnelExpTime && numInt(d.expTime) !== u.expTime) {
     db.sql.exec("UPDATE user_tunnel SET exp_time = ? WHERE user_id = ?", numInt(d.expTime), u.id);
   }
   return ok();

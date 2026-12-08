@@ -47,9 +47,10 @@ type userForm struct {
 	Pwd           Str `json:"pwd"`
 	Flow          Num `json:"flow"`
 	Num           Num `json:"num"`
-	ExpTime       Num `json:"expTime"`
-	FlowResetTime Num `json:"flowResetTime"`
-	Status        Num `json:"status"`
+	ExpTime           Num  `json:"expTime"`
+	FlowResetTime     Num  `json:"flowResetTime"`
+	Status            Num  `json:"status"`
+	SyncTunnelExpTime bool `json:"syncTunnelExpTime"`
 }
 
 func (d *userForm) validate(update bool) {
@@ -114,8 +115,8 @@ func userUpdate(c *Ctx) any {
 	}
 	args = append(args, d.ID.Int())
 	mustExec("UPDATE user SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
-	// 修改了账号到期时间：同步到该用户已有的全部隧道权限（单独改某个隧道的到期时间请在“用户隧道”里编辑）
-	if d.ExpTime.Int() != u.ExpTime {
+	// 仅当管理员显式确认同步时，才将修改后的账号到期时间同步到该用户已有的全部隧道权限
+	if d.SyncTunnelExpTime && d.ExpTime.Int() != u.ExpTime {
 		mustExec("UPDATE user_tunnel SET exp_time = ? WHERE user_id = ?", d.ExpTime.Int(), u.ID)
 	}
 	return ok()
