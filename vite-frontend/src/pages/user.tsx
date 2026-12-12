@@ -608,7 +608,10 @@ export default function UserPage() {
             const userStatus = getUserStatus(user);
             const expStatus = user.expTime ? getExpireStatus(user.expTime) : null;
             const usedFlow = calculateUserTotalUsedFlow(user);
-            const flowPercent = user.flow > 0 ? Math.min((usedFlow / (user.flow * 1024 * 1024 * 1024)) * 100, 100) : 0;
+            const isUnlimitedFlow = !user.flow || user.flow === 99999;
+            const flowPercent = isUnlimitedFlow
+              ? 100
+              : Math.min((usedFlow / (user.flow * 1024 * 1024 * 1024)) * 100, 100);
             
             return (
               <Card 
@@ -651,9 +654,9 @@ export default function UserPage() {
                       <Progress 
                         size="sm" 
                         value={flowPercent}
-                        color={flowPercent > 90 ? 'danger' : flowPercent > 70 ? 'warning' : 'success'}
+                        color={isUnlimitedFlow ? 'success' : flowPercent > 90 ? 'danger' : flowPercent > 70 ? 'warning' : 'success'}
                         className="mt-1"
-                        aria-label={`流量使用 ${flowPercent.toFixed(1)}%`}
+                        aria-label={isUnlimitedFlow ? '无限制流量' : `流量使用 ${flowPercent.toFixed(1)}%`}
                       />
                     </div>
 

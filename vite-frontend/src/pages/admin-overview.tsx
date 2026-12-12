@@ -445,8 +445,6 @@ export default function AdminOverview() {
                     const limitBytes = isUnlimited ? 0 : u.flow * BYTES_PER_GB;
                     const remainBytes = isUnlimited ? 0 : Math.max(0, limitBytes - u.usedFlow);
                     const usedPct = isUnlimited || limitBytes <= 0 ? 0 : Math.min((u.usedFlow / limitBytes) * 100, 100);
-                    const sharePct =
-                      activeMetricTotal > 0 ? Math.round(((u[sortKey] || 0) / activeMetricTotal) * 100) : 0;
 
                     const remainColor = isUnlimited
                       ? "text-emerald-600 dark:text-emerald-400"
@@ -457,7 +455,7 @@ export default function AdminOverview() {
                           : "text-foreground";
 
                     const barColor = isUnlimited
-                      ? "var(--fz-accent)"
+                      ? "var(--fz-green)"
                       : usedPct >= 90
                         ? "var(--fz-red)"
                         : usedPct >= 75
@@ -561,14 +559,16 @@ export default function AdminOverview() {
                               <div
                                 className="h-full rounded-full transition-all duration-300"
                                 style={{
-                                  width: `${isUnlimited ? sharePct : usedPct}%`,
+                                  width: `${isUnlimited ? 100 : usedPct}%`,
                                   background: barColor,
                                 }}
                               />
                             </div>
-                            <span className="text-[11px] text-default-500 tabular-nums whitespace-nowrap">
-                              {isUnlimited ? `${activeTabLabel}占比 ${sharePct}%` : `已用 ${Math.round(usedPct)}%`}
-                            </span>
+                            {!isUnlimited && (
+                              <span className="text-[11px] text-default-500 tabular-nums whitespace-nowrap">
+                                已用 {Math.round(usedPct)}%
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
