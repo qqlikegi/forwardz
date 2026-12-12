@@ -573,7 +573,7 @@ export default function UserPage() {
             </svg>
           }
         >
-          新增用户
+          新增
         </Button>
       </div>
 

@@ -1547,7 +1547,7 @@ export default function ForwardPage() {
               </svg>
             }
           >
-            新增转发
+            新增
           </Button>
         </div>
       </div>

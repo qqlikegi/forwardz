@@ -242,7 +242,7 @@ export default function LimitPage() {
             </svg>
           }
         >
-          新增限速
+          新增
         </Button>
       </div>
 

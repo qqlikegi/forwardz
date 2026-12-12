@@ -848,7 +848,7 @@ export default function TunnelPage() {
               </svg>
             }
           >
-            新增隧道
+            新增
           </Button>
         )}
       </div>

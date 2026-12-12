@@ -946,7 +946,7 @@ export default function NodePage() {
             </svg>
           }
         >
-          新增节点
+          新增
         </Button>
       </div>
 
