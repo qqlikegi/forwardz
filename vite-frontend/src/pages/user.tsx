@@ -54,9 +54,13 @@ import { UserFilter } from '@/components/user-filter';
 import { parseDate } from "@internationalized/date";
 
 
+const UNLIMITED_FLOW_GB = 99000; // ≥ 99T（含系统默认 99999 GB）视为无限制
+
 // 工具函数
 const formatFlow = (value: number, unit: string = 'bytes'): string => {
   if (unit === 'gb') {
+    if (!value || value >= UNLIMITED_FLOW_GB) return '无限制';
+    if (value >= 1024 && value % 1024 === 0) return `${value / 1024} TB`;
     return `${value} GB`;
   } else {
     if (value === 0) return '0 B';
@@ -608,7 +612,7 @@ export default function UserPage() {
             const userStatus = getUserStatus(user);
             const expStatus = user.expTime ? getExpireStatus(user.expTime) : null;
             const usedFlow = calculateUserTotalUsedFlow(user);
-            const isUnlimitedFlow = !user.flow || user.flow === 99999;
+            const isUnlimitedFlow = !user.flow || user.flow >= UNLIMITED_FLOW_GB;
             const flowPercent = isUnlimitedFlow
               ? 100
               : Math.min((usedFlow / (user.flow * 1024 * 1024 * 1024)) * 100, 100);
@@ -787,7 +791,7 @@ export default function UserPage() {
                 value={userForm.flow}
                 onValueChange={(value) => setUserForm(prev => ({ ...prev, flow: value }))}
                 min={1}
-                max={99999}
+                max={999999}
                 isRequired
               />
               <NumberInput
@@ -853,7 +857,7 @@ export default function UserPage() {
               color="primary"
               onPress={handleSubmitUser}
               isLoading={userFormLoading}
-              isDisabled={!isValidNumber(userForm.flow, 1, 99999) || !isValidNumber(userForm.num, 1, 99999)}
+              isDisabled={!isValidNumber(userForm.flow, 1, 999999) || !isValidNumber(userForm.num, 1, 99999)}
             >
               确定
             </Button>
@@ -982,7 +986,7 @@ export default function UserPage() {
                       value={tunnelForm.flow}
                       onValueChange={(value) => setTunnelForm(prev => ({ ...prev, flow: value }))}
                       min={1}
-                      max={99999}
+                      max={999999}
                     />
 
                     <NumberInput
@@ -1033,7 +1037,7 @@ export default function UserPage() {
                     color="primary"
                     onPress={handleAssignTunnel}
                     isLoading={assignLoading}
-                    isDisabled={!isValidNumber(tunnelForm.flow, 1, 99999) || !isValidNumber(tunnelForm.num, 1, 99999)}
+                    isDisabled={!isValidNumber(tunnelForm.flow, 1, 999999) || !isValidNumber(tunnelForm.num, 1, 99999)}
                   >
                     分配权限
                   </Button>
@@ -1176,7 +1180,7 @@ export default function UserPage() {
                     value={editTunnelForm.flow}
                     onValueChange={(value) => setEditTunnelForm(prev => prev ? { ...prev, flow: value } : null)}
                     min={1}
-                    max={99999}
+                    max={999999}
                   />
 
                   <NumberInput
@@ -1263,7 +1267,7 @@ export default function UserPage() {
               color="primary"
               onPress={handleUpdateTunnel}
               isLoading={editTunnelLoading}
-              isDisabled={!editTunnelForm || !isValidNumber(editTunnelForm.flow, 1, 99999) || !isValidNumber(editTunnelForm.num, 1, 99999)}
+              isDisabled={!editTunnelForm || !isValidNumber(editTunnelForm.flow, 1, 999999) || !isValidNumber(editTunnelForm.num, 1, 99999)}
             >
               确定
             </Button>

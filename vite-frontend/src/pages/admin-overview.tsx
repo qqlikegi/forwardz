@@ -37,6 +37,16 @@ type SortKey = "todayFlow" | "monthFlow" | "usedFlow";
 
 const DEFAULT_TOP_USERS = 4;
 const BYTES_PER_GB = 1024 ** 3;
+const UNLIMITED_FLOW_GB = 99000; // ≥ 99T（含系统默认 99999 GB）一律视为无限制
+
+const isUnlimitedFlow = (gb?: number | null) => !gb || gb >= UNLIMITED_FLOW_GB;
+
+const formatUsedPct = (pct: number) => {
+  if (pct <= 0) return "0%";
+  if (pct < 0.01) return "<0.01%";
+  if (pct >= 100) return "100%";
+  return pct < 1 ? `${pct.toFixed(2)}%` : `${pct.toFixed(1)}%`;
+};
 
 const formatFlow = (v: number) => {
   if (!v || v <= 0) return "0 B";
@@ -48,7 +58,7 @@ const formatFlow = (v: number) => {
 };
 
 const formatQuotaGB = (gb: number) => {
-  if (!gb || gb === 99999) return "无限制";
+  if (isUnlimitedFlow(gb)) return "无限制";
   if (gb >= 1024 && gb % 1024 === 0) return `${gb / 1024} TB`;
   return `${gb} GB`;
 };
@@ -382,16 +392,18 @@ export default function AdminOverview() {
         <Card className="fz-card xl:col-span-7 flex flex-col">
           <CardHeader className="px-4 py-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 w-full">
-              <div className="flex items-center gap-2 flex-wrap min-w-0">
-                <h2 className="text-[15px] font-semibold text-foreground">用户流量</h2>
-                <span className="fz-cell px-2 py-0.5 text-default-600 text-[11px] font-semibold tabular-nums">
-                  {picked.size > 0
-                    ? `${visibleUsers.length} / ${allUsers.length}`
-                    : hiddenCount > 0
-                      ? `Top ${visibleUsers.length} / ${sortedUsers.length}`
-                      : sortedUsers.length}
-                </span>
-                <span className="text-xs text-default-500 tabular-nums whitespace-nowrap">
+              <div className="flex items-center justify-between sm:justify-start gap-2 w-full sm:w-auto min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <h2 className="text-[15px] font-semibold text-foreground whitespace-nowrap">用户流量</h2>
+                  <span className="fz-cell px-2 py-0.5 text-default-600 text-[11px] font-semibold tabular-nums whitespace-nowrap">
+                    {picked.size > 0
+                      ? `${visibleUsers.length} / ${allUsers.length}`
+                      : hiddenCount > 0
+                        ? `Top ${visibleUsers.length} / ${sortedUsers.length}`
+                        : sortedUsers.length}
+                  </span>
+                </div>
+                <span className="text-xs text-default-500 tabular-nums whitespace-nowrap flex-shrink-0 text-right">
                   {activeTabLabel}合计{" "}
                   <strong className="font-semibold text-foreground">{formatFlow(activeMetricTotal)}</strong>
                 </span>
@@ -439,7 +451,7 @@ export default function AdminOverview() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {visibleUsers.map((u) => {
                     const badge = expBadge(u);
-                    const isUnlimited = !u.flow || u.flow === 99999;
+                    const isUnlimited = isUnlimitedFlow(u.flow);
                     const isMonthlyReset = Boolean(u.flowResetTime && u.flowResetTime > 0);
                     const remainLabel = isMonthlyReset ? "本月剩余" : "流量剩余";
                     const limitBytes = isUnlimited ? 0 : u.flow * BYTES_PER_GB;
@@ -566,7 +578,7 @@ export default function AdminOverview() {
                             </div>
                             {!isUnlimited && (
                               <span className="text-[11px] text-default-500 tabular-nums whitespace-nowrap">
-                                已用 {Math.round(usedPct)}%
+                                已用 {formatUsedPct(usedPct)}
                               </span>
                             )}
                           </div>

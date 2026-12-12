@@ -125,9 +125,6 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
                   />
                 )}
               </div>
-              <span className="text-[10.5px] text-default-500 mt-0.5 truncate w-full">
-                {t.desc}
-              </span>
             </button>
           );
         })}
@@ -169,7 +166,6 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
           {FZ_THEMES.map((t) => (
             <DropdownItem
               key={t.id}
-              description={t.desc}
               startContent={<ThemeBadgeIcon theme={t} />}
             >
               {t.name}
@@ -195,7 +191,7 @@ export const ThemeSwitcher: React.FC<ThemeSwitcherProps> = ({
             type="button"
             role="radio"
             aria-checked={active}
-            title={`${t.name} · ${t.desc}`}
+            title={t.name}
             data-active={active}
             onClick={() => setFzTheme(t.id)}
             className="fz-theme-seg-btn inline-flex items-center gap-1.5 px-2.5 h-7 text-xs font-medium transition-all cursor-pointer"

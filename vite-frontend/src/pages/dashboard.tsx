@@ -205,8 +205,20 @@ function UserDashboard() {
     }
   };
 
+  const UNLIMITED_FLOW_GB = 99000;
+  const isUnlimitedFlow = (gb?: number) => !gb || gb >= UNLIMITED_FLOW_GB;
+  const formatUsedPct = (pct: number): string => {
+    if (pct <= 0) return '0%';
+    if (pct < 0.01) return '<0.01%';
+    if (pct >= 100) return '100%';
+    return pct < 1 ? `${pct.toFixed(2)}%` : `${pct.toFixed(1)}%`;
+  };
+
   const formatFlow = (value: number, unit: string = 'bytes'): string => {
-    // 99999 表示无限制
+    // ≥ 99T（含 99999 GB）表示无限制
+    if (unit === 'gb' && isUnlimitedFlow(value)) {
+      return '无限制';
+    }
     if (value === 99999) {
       return '无限制';
     }
@@ -317,7 +329,7 @@ function UserDashboard() {
       const totalUsed = calculateUserTotalUsedFlow();
       const totalLimit = (userInfo.flow || 0) * 1024 * 1024 * 1024;
       // 无限制时返回0%
-      if (userInfo.flow === 99999) return 0;
+      if (isUnlimitedFlow(userInfo.flow)) return 0;
       return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
     } else if (type === 'forwards') {
       const totalUsed = forwardList.length;
@@ -372,7 +384,7 @@ function UserDashboard() {
     const totalUsed = calculateTunnelUsedFlow(tunnel);
     const totalLimit = (tunnel.flow || 0) * 1024 * 1024 * 1024;
     // 无限制时返回0%
-    if (tunnel.flow === 99999) return 0;
+    if (isUnlimitedFlow(tunnel.flow)) return 0;
     return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
   };
 
@@ -656,11 +668,13 @@ function UserDashboard() {
                  </div>
                  <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatFlow(calculateUserTotalUsedFlow())}</p>
                  <div className="mt-1">
-                   {renderProgressBar(calculateUsagePercentage('flow'), 'sm', userInfo.flow === 99999)}
+                   {renderProgressBar(calculateUsagePercentage('flow'), 'sm', isUnlimitedFlow(userInfo.flow))}
                    <div className="flex items-center justify-between mt-1">
-                     <p className="text-xs text-default-500 truncate">
-                       {userInfo.flow === 99999 ? '无限制' : `${calculateUsagePercentage('flow').toFixed(1)}%`}
-                     </p>
+                     {!isUnlimitedFlow(userInfo.flow) ? (
+                       <p className="text-xs text-default-500 truncate">
+                         {formatUsedPct(calculateUsagePercentage('flow'))}
+                       </p>
+                     ) : <span />}
                      {(userInfo.flowResetTime !== undefined && userInfo.flowResetTime !== null) && (
                        <div className="text-xs text-default-500 flex items-center gap-1">
                          <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
@@ -846,7 +860,7 @@ function UserDashboard() {
                            <p className="text-sm text-default-600 mb-1">已用流量</p>
                            <p className="font-semibold text-foreground">{formatFlow(calculateTunnelUsedFlow(tunnel))}</p>
                            <div className="mt-1">
-                             {renderProgressBar(calculateTunnelFlowPercentage(tunnel), 'sm', tunnel.flow === 99999)}
+                             {renderProgressBar(calculateTunnelFlowPercentage(tunnel), 'sm', isUnlimitedFlow(tunnel.flow))}
                            </div>
                          </div>
                          <div>
