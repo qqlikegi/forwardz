@@ -1301,7 +1301,7 @@ export default function ForwardPage() {
     
     return (
       <Card key={forward.id} className="fz-card group">
-        <CardHeader className="pb-2">
+        <CardHeader className="px-2.5 sm:px-3 pb-2">
           <div className="flex justify-between items-start w-full">
             <div className="flex-1 min-w-0">
               <h3 className="font-semibold text-foreground truncate text-sm">{forward.name}</h3>
@@ -1342,12 +1342,12 @@ export default function ForwardPage() {
           </div>
         </CardHeader>
         
-        <CardBody className="pt-0 pb-3">
+        <CardBody className="px-2.5 sm:px-3 pt-0 pb-3">
           <div className="space-y-2">
             {/* 地址信息 */}
             <div className="space-y-1">
               <div 
-                className={`cursor-pointer px-3 py-1.5 fz-cell transition-colors duration-200 ${
+                className={`cursor-pointer px-2.5 sm:px-3 py-1.5 fz-cell transition-colors duration-200 ${
                   hasMultipleAddresses(forward.inIp) ? 'hover:bg-default-100 dark:hover:bg-default-200/50' : ''
                 }`}
                 onClick={() => showAddressModal(forward.inIp, forward.inPort, '入口端口')}
@@ -1369,7 +1369,7 @@ export default function ForwardPage() {
               </div>
               
               <div 
-                className={`cursor-pointer px-3 py-1.5 fz-cell transition-colors duration-200 ${
+                className={`cursor-pointer px-2.5 sm:px-3 py-1.5 fz-cell transition-colors duration-200 ${
                   hasMultipleAddresses(forward.remoteAddr) ? 'hover:bg-default-100 dark:hover:bg-default-200/50' : ''
                 }`}
                 onClick={() => showAddressModal(forward.remoteAddr, null, '目标地址')}
@@ -1391,27 +1391,33 @@ export default function ForwardPage() {
               </div>
             </div>
 
-            {/* 统计信息：策略与上下行流量收敛到统一中性信息格 */}
-            <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-divider text-center">
-              <div className="fz-cell px-1.5 py-1.5 min-w-0">
+            {/* 统计信息：策略列紧凑、上下行流量加宽，确保移动端完整显示 XX.XX GB */}
+            <div className="grid grid-cols-[minmax(48px,0.72fr)_minmax(0,1.14fr)_minmax(0,1.14fr)] gap-1.5 pt-2 border-t border-divider text-center">
+              <div className="fz-cell px-1 sm:px-1.5 py-1.5 min-w-0">
                 <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">策略</div>
                 <div className="text-xs font-semibold text-foreground mt-0.5 leading-tight truncate">
                   {strategyDisplay.text}
                 </div>
               </div>
-              <div className="fz-cell px-1.5 py-1.5 min-w-0">
+              <div className="fz-cell px-1 sm:px-1.5 py-1.5 min-w-0">
                 <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">
                   <span className="text-primary font-semibold">↑</span> 上行
                 </div>
-                <div className="text-xs font-semibold font-mono text-foreground mt-0.5 leading-tight truncate tabular-nums">
+                <div
+                  className="text-xs font-semibold font-mono text-foreground mt-0.5 leading-tight whitespace-nowrap tabular-nums"
+                  title={formatFlow(forward.inFlow || 0)}
+                >
                   {formatFlow(forward.inFlow || 0)}
                 </div>
               </div>
-              <div className="fz-cell px-1.5 py-1.5 min-w-0">
+              <div className="fz-cell px-1 sm:px-1.5 py-1.5 min-w-0">
                 <div className="text-[11px] text-default-500 leading-tight whitespace-nowrap">
                   <span className="text-success font-semibold">↓</span> 下行
                 </div>
-                <div className="text-xs font-semibold font-mono text-foreground mt-0.5 leading-tight truncate tabular-nums">
+                <div
+                  className="text-xs font-semibold font-mono text-foreground mt-0.5 leading-tight whitespace-nowrap tabular-nums"
+                  title={formatFlow(forward.outFlow || 0)}
+                >
                   {formatFlow(forward.outFlow || 0)}
                 </div>
               </div>
@@ -1559,7 +1565,7 @@ export default function ForwardPage() {
             <div className="space-y-6">
               {userGroups.map((userGroup) => (
                 <Card key={userGroup.userId || 'unknown'} className="fz-card w-full overflow-hidden">
-                  <CardHeader className="pb-3">
+                  <CardHeader className="px-3 sm:px-4 pb-3">
                     <div className="flex items-center justify-between w-full min-w-0">
                       <div className="flex items-center gap-3 min-w-0 flex-1">
                         <div className="fz-avatar w-10 h-10">
@@ -1581,22 +1587,22 @@ export default function ForwardPage() {
                     </div>
                   </CardHeader>
                   
-                  <CardBody className="pt-0">
+                  <CardBody className="pt-0 px-1.5 sm:px-3 pb-2.5 sm:pb-3">
                     <Accordion variant="splitted" className="px-0">
                       {userGroup.tunnelGroups.map((tunnelGroup) => (
                         <AccordionItem
                           key={tunnelGroup.tunnelId}
                           aria-label={tunnelGroup.tunnelName}
                           title={
-                            <div className="flex items-center justify-between w-full min-w-0 pr-4">
-                              <div className="flex items-center gap-3 min-w-0 flex-1">
+                            <div className="flex items-center justify-between w-full min-w-0 pr-2 sm:pr-4">
+                              <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
                                 <div className="w-8 h-8 fz-cell flex items-center justify-center flex-shrink-0">
                                   <svg className="w-4 h-4 text-primary" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 10V3L4 14h7v7l9-11h-7z" />
                                   </svg>
                                 </div>
                                 <div className="min-w-0 flex-1">
-                                  <h3 className="text-sm font-medium text-foreground truncate max-w-[120px] sm:max-w-[200px] md:max-w-[300px] lg:max-w-[400px]">{tunnelGroup.tunnelName}</h3>
+                                  <h3 className="text-sm font-medium text-foreground truncate max-w-[140px] sm:max-w-[200px] md:max-w-[300px] lg:max-w-[400px]">{tunnelGroup.tunnelName}</h3>
                                 </div>
                               </div>
                               <div className="flex items-center gap-2 flex-shrink-0 ml-2">
@@ -1606,9 +1612,12 @@ export default function ForwardPage() {
                               </div>
                             </div>
                           }
-                          className="shadow-none border border-divider"
+                          classNames={{
+                            base: "shadow-none border border-divider !px-2 sm:!px-4",
+                            content: "pt-1 pb-2.5 sm:pb-3",
+                          }}
                         >
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4 p-4">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-3 sm:gap-4 px-0 py-1 sm:p-2">
                             {tunnelGroup.forwards.map((forward) => renderForwardCard(forward, undefined))}
                           </div>
                         </AccordionItem>
