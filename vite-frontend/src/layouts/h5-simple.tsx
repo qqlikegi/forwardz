@@ -22,6 +22,7 @@ export default function H5SimpleLayout({
   const navigate = useNavigate();
   const location = useLocation();
   const pageTitle = H5_SIMPLE_TITLES[location.pathname] || siteConfig.name;
+  const showThemeSwitcher = location.pathname === '/config' || location.pathname === '/settings';
   
   // 路由切换时回到顶部，避免上一页滚动位置保留
   React.useEffect(() => {
@@ -66,9 +67,11 @@ export default function H5SimpleLayout({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <ThemeSwitcher variant="dropdown" />
-        </div>
+        {showThemeSwitcher && (
+          <div className="flex items-center gap-2">
+            <ThemeSwitcher variant="dropdown" />
+          </div>
+        )}
       </header>
 
       {/* 主内容区域 */}

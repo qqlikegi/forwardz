@@ -2,7 +2,6 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 
 import { Logo } from '@/components/icons';
-import { ThemeSwitcher } from '@/components/theme-switcher';
 import { siteConfig } from '@/config/site';
 
 interface TabItem {
@@ -138,10 +137,6 @@ export default function H5Layout({
               <span className="text-[11px] text-default-500 truncate hidden xs:inline">{siteConfig.name}</span>
             )}
           </div>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <ThemeSwitcher variant="dropdown" />
         </div>
       </header>
 
