@@ -352,6 +352,7 @@ export default function AdminLayout({
     .flatMap((group) => group.items)
     .find((item) => item.path === location.pathname);
   const pageTitle = currentItem?.label || '';
+  const showThemeSwitcher = location.pathname === '/config' || location.pathname === '/settings';
 
   // 移动端抽屉始终展开显示文字
   const isCollapsed = collapsed && !isMobile;
@@ -455,9 +456,13 @@ export default function AdminLayout({
             </div>
 
             <div className="flex items-center gap-2.5">
-              {/* 全用户可用：三套主题秒切 */}
-              <ThemeSwitcher variant="segment" className="hidden md:inline-flex" />
-              <ThemeSwitcher variant="dropdown" className="md:hidden" />
+              {/* 桌面端主题切换仅保留在系统配置/设置页 */}
+              {showThemeSwitcher && (
+                <>
+                  <ThemeSwitcher variant="segment" className="hidden md:inline-flex" />
+                  <ThemeSwitcher variant="dropdown" className="md:hidden" />
+                </>
+              )}
 
               {/* 用户菜单：与触发按钮同一锚点容器，上下左右边缘像素级完全对齐 */}
               <div ref={userMenuRef} className="relative">
