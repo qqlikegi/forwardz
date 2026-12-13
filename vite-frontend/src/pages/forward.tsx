@@ -107,6 +107,7 @@ interface DiagnosisResult {
     description: string;
     nodeName: string;
     nodeId: string;
+    sourceIp?: string;
     targetIp: string;
     targetPort?: number;
     message?: string;
@@ -2323,6 +2324,10 @@ export default function ForwardPage() {
                                     {results.map((result, index) => {
                               const quality = getQualityDisplay(result.averageTime, result.packetLoss);
                               const targetLabel = result.targetPort ? `${result.targetIp}:${result.targetPort}` : result.targetIp;
+                              const pathLabel =
+                                result.sourceIp && targetLabel && result.sourceIp !== result.targetIp
+                                  ? `${result.sourceIp} → ${targetLabel}`
+                                  : targetLabel;
                               
                               return (
                                 <tr key={index} className={`hover:bg-default-50 dark:hover:bg-gray-700/50 ${
@@ -2349,8 +2354,8 @@ export default function ForwardPage() {
                                           result.paused ? 'text-warning-700 dark:text-warning-300' : 'text-default-500'
                                         }`}>
                                           {result.paused
-                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停'}`
-                                            : targetLabel}
+                                            ? `${pathLabel ? `${pathLabel} · ` : ''}${result.message || '节点已暂停'}`
+                                            : pathLabel}
                                         </div>
                                       </div>
                                     </div>
@@ -2477,6 +2482,10 @@ export default function ForwardPage() {
                                 {results.map((result, index) => {
                                   const quality = getQualityDisplay(result.averageTime, result.packetLoss);
                                   const targetLabel = result.targetPort ? `${result.targetIp}:${result.targetPort}` : result.targetIp;
+                                  const pathLabel =
+                                    result.sourceIp && targetLabel && result.sourceIp !== result.targetIp
+                                      ? `${result.sourceIp} → ${targetLabel}`
+                                      : targetLabel;
                                   
                                   return (
                                     <div key={index} className={`border rounded-lg p-3 ${
@@ -2501,7 +2510,7 @@ export default function ForwardPage() {
                                             {result.description}
                                           </div>
                                           <div className="text-xs text-default-500 mt-0.5 break-all">
-                                            {targetLabel}
+                                            {pathLabel}
                                           </div>
                                         </div>
                                         <Chip 

@@ -226,17 +226,27 @@ func tunnelUpdate(c *Ctx) any {
 		}
 	}
 
-	// 入口 IP：原来是自动生成的（或留空），跟随新的入口节点；手动填写的保持手动值
+	// 入口 IP：原来是自动生成的（或留空，或由策略 DNS 自动同步且本次关闭同步），跟随新的入口节点；手动填写的保持手动值
 	var ips []string
 	for _, ct := range inNodes {
 		ips = append(ips, nodes[ct.NodeID].ServerIP)
 	}
 	autoIP := strings.Join(ips, ",")
-	oldAuto := t.inIP() == "" || t.inIP() == entryIPs(id)
+	prevDNS := loadTunnelDNSPoliciesMap()[id]
+	prevDNSDomain := ""
+	if prevDNS != nil && prevDNS.Enabled && strings.TrimSpace(prevDNS.Domain) != "" {
+		prevDNSDomain = normalizeDNSDomain(prevDNS.Domain)
+	}
+	curInIP := strings.TrimSpace(t.inIP())
+	oldAuto := curInIP == "" || curInIP == entryIPs(id)
+	wasDNSSynced := prevDNSDomain != "" && normalizeDNSDomain(curInIP) == prevDNSDomain
+	disablingDNSSync := d.DNSPolicy != nil && (!d.DNSPolicy.Enabled || (d.DNSPolicy.SyncInIP != nil && !*d.DNSPolicy.SyncInIP))
 	inIP := strings.TrimSpace(d.InIP.V)
 	if d.DNSPolicy != nil && d.DNSPolicy.Enabled && (d.DNSPolicy.SyncInIP == nil || *d.DNSPolicy.SyncInIP) && strings.TrimSpace(d.DNSPolicy.Domain) != "" {
 		inIP = normalizeDNSDomain(d.DNSPolicy.Domain)
-	} else if inIP == "" || (oldAuto && inIP == t.inIP()) {
+	} else if d.DNSPolicy == nil && prevDNS != nil && prevDNS.Enabled && prevDNS.SyncInIP && prevDNSDomain != "" && inIP == "" {
+		inIP = prevDNSDomain
+	} else if inIP == "" || (oldAuto && inIP == curInIP) || (disablingDNSSync && wasDNSSynced && (inIP == curInIP || normalizeDNSDomain(inIP) == prevDNSDomain)) {
 		inIP = autoIP
 	}
 
@@ -290,7 +300,17 @@ func tunnelUpdate(c *Ctx) any {
 	log.Printf("隧道 %d 已修改：节点 %d 个，迁移转发端口 新增 %d / 删除 %d", id, len(newChains), len(adds), len(dels))
 
 	// ---------- 实时下发 ----------
-	errs := pushChanges(before, desiredStates(affected))
+	after := desiredStates(affected)
+	errs, touched := pushChangesTracked(before, after)
+	tunnelNodeIDs := make([]int64, 0, len(newChains))
+	for _, ct := range newChains {
+		tunnelNodeIDs = append(tunnelNodeIDs, ct.NodeID)
+	}
+	tunnelForwardIDs := make(map[int64]bool, len(forwards))
+	for _, f := range forwards {
+		tunnelForwardIDs[f.ID] = true
+	}
+	errs = append(errs, ensureTunnelSynced(id, tunnelNodeIDs, tunnelForwardIDs, after, touched)...)
 	if d.DNSPolicy != nil {
 		inIDs := make([]int64, 0, len(inNodes))
 		for _, ct := range inNodes {

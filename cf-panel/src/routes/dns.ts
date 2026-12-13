@@ -577,8 +577,11 @@ export function parseTunnelDnsPolicyInput(raw: unknown): TunnelDnsPolicyInput | 
 }
 
 function getEntranceNodeIds(db: PanelDB, tunnelId: number): number[] {
+  if (typeof db.entryChains === "function") {
+    return db.entryChains(tunnelId).map((c) => c.nodeId);
+  }
   return db
-    .listChains("WHERE tunnel_id = ? AND chain_type = '1' ORDER BY id", tunnelId)
+    .listChains("WHERE tunnel_id = ? AND CAST(chain_type AS INTEGER) = 1 ORDER BY id", tunnelId)
     .map((c) => c.nodeId);
 }
 

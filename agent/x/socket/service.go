@@ -151,11 +151,17 @@ func updateServices(req updateServicesRequest) error {
 	// 第三阶段：更新配置
 	config.OnUpdate(func(c *config.Config) error {
 		for _, serviceConfig := range req.Data {
+			sc := serviceConfig
+			found := false
 			for i := range c.Services {
-				if c.Services[i].Name == serviceConfig.Name {
-					c.Services[i] = &serviceConfig
+				if c.Services[i].Name == sc.Name {
+					c.Services[i] = &sc
+					found = true
 					break
 				}
+			}
+			if !found {
+				c.Services = append(c.Services, &sc)
 			}
 		}
 		return nil

@@ -118,6 +118,7 @@ interface DiagnosisResult {
     description: string;
     nodeName: string;
     nodeId: string;
+    sourceIp?: string;
     targetIp: string;
     targetPort?: number;
     message?: string;
@@ -155,6 +156,7 @@ export default function TunnelPage() {
   const [isEdit, setIsEdit] = useState(false);
   // 编辑前隧道里已有的节点：这些节点离线时也允许保存（上线后自动同步），新加入的节点必须在线
   const [originalNodeIds, setOriginalNodeIds] = useState<number[]>([]);
+  const [originalDnsDomain, setOriginalDnsDomain] = useState('');
   const [submitLoading, setSubmitLoading] = useState(false);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [diagnosisLoading, setDiagnosisLoading] = useState(false);
@@ -320,6 +322,8 @@ export default function TunnelPage() {
   // 新增隧道
   const handleAdd = () => {
     setIsEdit(false);
+    setOriginalNodeIds([]);
+    setOriginalDnsDomain('');
     setForm({
       name: '',
       type: 1,
@@ -346,6 +350,7 @@ export default function TunnelPage() {
     ]);
     
     const dp = tunnel.dnsPolicy;
+    setOriginalDnsDomain(dp?.enabled && dp.domain ? dp.domain.trim().toLowerCase().replace(/\.+$/, '') : '');
     // 直接使用列表数据，getAllTunnels 已经包含完整的节点信息
     setForm({
       id: tunnel.id,
@@ -504,6 +509,18 @@ export default function TunnelPage() {
   // 获取转发链分组（已经是二维数组）
   const getChainGroups = (): ChainTunnel[][] => {
     return form.chainNodes || [];
+  };
+
+  // 关闭策略 DNS 或关闭自动同步入口 IP 时，若当前入口 IP 仍是策略域名，则自动回填当前所选入口节点 IP
+  const restoreInIpFromEntrance = (prev: TunnelForm): string => {
+    const curNorm = prev.inIp.trim().toLowerCase().replace(/\.+$/, '');
+    const policyNorm = prev.dnsPolicy.domain.trim().toLowerCase().replace(/\.+$/, '');
+    const matchesDns = Boolean(curNorm && (curNorm === originalDnsDomain || (policyNorm && curNorm === policyNorm)));
+    if (!matchesDns) return prev.inIp;
+    const ips = prev.inNodeId
+      .map((ct) => nodes.find((n) => n.id === ct.nodeId)?.serverIp?.trim() || '')
+      .filter(Boolean);
+    return ips.join('\n');
   };
 
   // 提交表单
@@ -1457,7 +1474,10 @@ export default function TunnelPage() {
                            ...getSelectedChainNodeIds().map(id => id.toString())
                          ]}
                          onSelectionChange={(keys) => {
-                           const selectedIds = Array.from(keys).map(key => parseInt(key as string));
+                           if (keys === 'all') return;
+                           const selectedIds = Array.from(keys)
+                             .map(key => parseInt(key as string, 10))
+                             .filter(id => !Number.isNaN(id));
                            const newInNodeId: ChainTunnel[] = selectedIds.map(nodeId => {
                              // 保留已有的端口配置
                              const existing = form.inNodeId.find(ct => ct.nodeId === nodeId);
@@ -1523,6 +1543,7 @@ export default function TunnelPage() {
                           onValueChange={(v) =>
                             setForm((prev) => ({
                               ...prev,
+                              inIp: !v ? restoreInIpFromEntrance(prev) : prev.inIp,
                               dnsPolicy: { ...prev.dnsPolicy, enabled: v },
                             }))
                           }
@@ -1785,6 +1806,7 @@ export default function TunnelPage() {
                                   onValueChange={(v) =>
                                     setForm((prev) => ({
                                       ...prev,
+                                      inIp: !v ? restoreInIpFromEntrance(prev) : prev.inIp,
                                       dnsPolicy: { ...prev.dnsPolicy, syncInIp: v },
                                     }))
                                   }
@@ -1871,7 +1893,10 @@ export default function TunnelPage() {
                                             .map(id => id.toString())
                                         ]}
                                         onSelectionChange={(keys) => {
-                                          const selectedIds = Array.from(keys).map(key => parseInt(key as string));
+                                          if (keys === 'all') return;
+                                          const selectedIds = Array.from(keys)
+                                            .map(key => parseInt(key as string, 10))
+                                            .filter(id => !Number.isNaN(id));
                                           const currentNodes = groupNodes.filter(ct => ct.nodeId !== -1);
                                           
                                           // 找出新增的节点
@@ -2057,7 +2082,10 @@ export default function TunnelPage() {
                                 ...getSelectedChainNodeIds().map(id => id.toString())
                               ]}
                               onSelectionChange={(keys) => {
-                                const selectedIds = Array.from(keys).map(key => parseInt(key as string));
+                                if (keys === 'all') return;
+                                const selectedIds = Array.from(keys)
+                                  .map(key => parseInt(key as string, 10))
+                                  .filter(id => !Number.isNaN(id));
                                 const currentOutNodes = form.outNodeId || [];
                                 
                                 let protocol = 'tls';
@@ -2440,6 +2468,10 @@ export default function TunnelPage() {
                                     {results.map((result, index) => {
                               const quality = getQualityDisplay(result.averageTime, result.packetLoss);
                               const targetLabel = result.targetPort ? `${result.targetIp}:${result.targetPort}` : result.targetIp;
+                              const pathLabel =
+                                result.sourceIp && targetLabel && result.sourceIp !== result.targetIp
+                                  ? `${result.sourceIp} → ${targetLabel}`
+                                  : targetLabel;
                               
                               return (
                                 <tr key={index} className={`hover:bg-default-50 dark:hover:bg-gray-700/50 ${
@@ -2466,8 +2498,8 @@ export default function TunnelPage() {
                                           result.paused ? 'text-warning-700 dark:text-warning-300' : 'text-default-500'
                                         }`}>
                                           {result.paused
-                                            ? `${targetLabel ? `${targetLabel} · ` : ''}${result.message || '节点已暂停'}`
-                                            : targetLabel}
+                                            ? `${pathLabel ? `${pathLabel} · ` : ''}${result.message || '节点已暂停'}`
+                                            : pathLabel}
                                         </div>
                                       </div>
                                     </div>
@@ -2594,6 +2626,10 @@ export default function TunnelPage() {
                                 {results.map((result, index) => {
                           const quality = getQualityDisplay(result.averageTime, result.packetLoss);
                           const targetLabel = result.targetPort ? `${result.targetIp}:${result.targetPort}` : result.targetIp;
+                          const pathLabel =
+                            result.sourceIp && targetLabel && result.sourceIp !== result.targetIp
+                              ? `${result.sourceIp} → ${targetLabel}`
+                              : targetLabel;
                           
                           return (
                             <div key={index} className={`border rounded-lg p-3 ${
@@ -2618,7 +2654,7 @@ export default function TunnelPage() {
                                     {result.description}
                                   </div>
                                   <div className="text-xs text-default-500 mt-0.5 break-all">
-                                    {targetLabel}
+                                    {pathLabel}
                                   </div>
                                 </div>
                                 <Chip 

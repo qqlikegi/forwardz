@@ -2072,4 +2072,240 @@ describe("ForwardZ CF Panel End-to-End", () => {
     agB.ws.close(1000, "done");
     agC.ws.close(1000, "done");
   });
+
+  it("关闭策略 DNS 自动恢复入口 IP、触发零中断自愈校验且多入口诊断展示来源 IP", async () => {
+    const liveRecords: Array<{
+      id: string;
+      name: string;
+      type: string;
+      content: string;
+      ttl: number;
+      proxied: boolean;
+    }> = [];
+    let nextRecId = 100;
+    const origFetch = globalThis.fetch.bind(globalThis);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (!urlStr.startsWith("https://api.cloudflare.com/client/v4")) {
+        return origFetch(input as any, init);
+      }
+      const u = new URL(urlStr);
+      const method = (init?.method || "GET").toUpperCase();
+      if (method === "GET" && u.pathname === "/client/v4/zones") {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [{ id: "z-heal", name: "heal.test", status: "active" }],
+            result_info: { page: 1, per_page: 50, total_count: 1, total_pages: 1 },
+          }),
+        );
+      }
+      if (method === "GET" && u.pathname === "/client/v4/zones/z-heal/dns_records") {
+        const nameFilter = u.searchParams.get("name");
+        const matched = nameFilter
+          ? liveRecords.filter((r) => r.name.toLowerCase() === nameFilter.toLowerCase())
+          : liveRecords;
+        return new Response(JSON.stringify({ success: true, result: matched }));
+      }
+      if (method === "DELETE" && u.pathname.startsWith("/client/v4/zones/z-heal/dns_records/")) {
+        const id = u.pathname.split("/").pop()!;
+        const idx = liveRecords.findIndex((r) => r.id === id);
+        if (idx >= 0) liveRecords.splice(idx, 1);
+        return new Response(JSON.stringify({ success: true, result: { id } }));
+      }
+      if (method === "POST" && u.pathname === "/client/v4/zones/z-heal/dns_records") {
+        const b = JSON.parse(String(init?.body || "{}"));
+        const rec = {
+          id: `heal-${nextRecId++}`,
+          name: b.name,
+          type: b.type,
+          content: b.content,
+          ttl: b.ttl,
+          proxied: Boolean(b.proxied),
+        };
+        liveRecords.push(rec);
+        return new Response(JSON.stringify({ success: true, result: rec }));
+      }
+      return new Response(JSON.stringify({ success: false, errors: [{ message: "unexpected cf call" }] }), {
+        status: 404,
+      });
+    });
+
+    try {
+      const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+      let token = "";
+      if (st.data?.needSetup) {
+        const init = await apiPost<{ token: string }>("/api/v1/setup/init", {
+          username: "dnsadmin",
+          password: "DnsPassword#2026",
+        });
+        token = init.data.token;
+      } else {
+        const login = await apiPost<{ token: string }>("/api/v1/user/login", {
+          username: "dnsadmin",
+          password: "DnsPassword#2026",
+        });
+        token = login.data.token;
+      }
+
+      // 配置 CF 域名 heal.test
+      expect(
+        (
+          await apiPost(
+            "/api/v1/dns/config/save",
+            { authMode: "token", apiKey: "heal-cf-token-1234567890", syncZones: true },
+            token,
+          )
+        ).code,
+      ).toBe(0);
+
+      // 创建 2 个入口节点 + 1 个出口节点
+      for (const item of [
+        { name: "HealIn1", serverIp: "10.60.0.1", port: "33000-33020" },
+        { name: "HealIn2", serverIp: "10.60.0.2", port: "33000-33020" },
+        { name: "HealOut", serverIp: "10.60.0.9", port: "33000-33020" },
+      ]) {
+        expect((await apiPost("/api/v1/node/create", item, token)).code).toBe(0);
+      }
+      const nList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, token);
+      const in1 = nList.data.find((n) => n.name === "HealIn1")!.id;
+      const in2 = nList.data.find((n) => n.name === "HealIn2")!.id;
+      const out1 = nList.data.find((n) => n.name === "HealOut")!.id;
+
+      const secIn1 = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: in1 }, token)).data)![1];
+      const secIn2 = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: in2 }, token)).data)![1];
+      const secOut = /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id: out1 }, token)).data)![1];
+      const agIn1 = await connectFakeAgent(secIn1);
+      const agIn2 = await connectFakeAgent(secIn2);
+      const agOut = await connectFakeAgent(secOut);
+      await sleep(50);
+
+      // 1. 创建双入口隧道转发并启用策略 DNS（syncInIp=true）
+      expect(
+        (
+          await apiPost(
+            "/api/v1/tunnel/create",
+            {
+              name: "HealDnsTunnel",
+              type: 2,
+              flow: 2,
+              trafficRatio: 1,
+              inNodeId: [{ nodeId: in1 }, { nodeId: in2 }],
+              chainNodes: [],
+              outNodeId: [{ nodeId: out1, chainType: 3, protocol: "tls", strategy: "round" }],
+              dnsPolicy: {
+                enabled: true,
+                domain: "entry.heal.test",
+                preferredNodeId: in1,
+                peakBandwidthMbps: 100,
+                peakDurationSec: 30,
+                trafficLimitMb: 2048,
+                cooldownSec: 180,
+                syncInIp: true,
+              },
+            },
+            token,
+          )
+        ).code,
+      ).toBe(0);
+      const tList1 = await apiPost<Array<{ id: number; name: string; inIp: string }>>(
+        "/api/v1/tunnel/list",
+        {},
+        token,
+      );
+      const tun = tList1.data.find((t) => t.name === "HealDnsTunnel")!;
+      expect(tun.inIp).toBe("entry.heal.test");
+      expect(liveRecords).toHaveLength(1);
+      expect(liveRecords[0].content).toBe("10.60.0.1");
+
+      // 在该隧道下建一条转发
+      expect(
+        (
+          await apiPost(
+            "/api/v1/forward/create",
+            { name: "HealFwd", tunnelId: tun.id, inPort: 33005, remoteAddr: "1.1.1.1:443", strategy: "fifo" },
+            token,
+          )
+        ).code,
+      ).toBe(0);
+      let fList = await apiPost<Array<{ id: number; name: string; inIp: string }>>(
+        "/api/v1/forward/list",
+        {},
+        token,
+      );
+      expect(fList.data.find((f) => f.name === "HealFwd")!.inIp).toBe("entry.heal.test:33005");
+
+      // 2. 模拟编辑关闭策略 DNS（即使前端仍把旧策略域名 entry.heal.test 放在 inIp 提交，且节点列表未变更）
+      agIn1.received.length = 0;
+      agIn2.received.length = 0;
+      agOut.received.length = 0;
+      expect(
+        (
+          await apiPost(
+            "/api/v1/tunnel/update",
+            {
+              id: tun.id,
+              name: "HealDnsTunnel",
+              type: 2,
+              flow: 2,
+              trafficRatio: 1,
+              inIp: "entry.heal.test",
+              inNodeId: [{ nodeId: in1 }, { nodeId: in2 }],
+              chainNodes: [],
+              outNodeId: [{ nodeId: out1, chainType: 3, protocol: "tls", strategy: "round" }],
+              dnsPolicy: {
+                enabled: false,
+                domain: "entry.heal.test",
+                syncInIp: true,
+              },
+            },
+            token,
+          )
+        ).code,
+      ).toBe(0);
+
+      // 2a. 策略域名 CF A 记录已清理，tunnel.inIp 与 forward.inIp 均自动恢复为两个入口节点真实 IP
+      expect(liveRecords).toHaveLength(0);
+      const tList2 = await apiPost<Array<{ id: number; name: string; inIp: string; dnsPolicy?: any }>>(
+        "/api/v1/tunnel/list",
+        {},
+        token,
+      );
+      const tunAfter = tList2.data.find((t) => t.id === tun.id)!;
+      expect(tunAfter.inIp).toBe("10.60.0.1,10.60.0.2");
+      expect(tunAfter.dnsPolicy ?? null).toBeNull();
+
+      fList = await apiPost<Array<{ id: number; name: string; inIp: string }>>(
+        "/api/v1/forward/list",
+        {},
+        token,
+      );
+      expect(fList.data.find((f) => f.name === "HealFwd")!.inIp).toBe("10.60.0.1:33005,10.60.0.2:33005");
+
+      // 2b. 零中断自愈校验已自动同步在线节点：出口补齐 _tls，双入口热更新 chains_{id} 并校验转发服务，且不触发断流 UpdateService/PauseService
+      expect(agOut.received.some((m) => m.type === "AddService")).toBe(true);
+      expect(agOut.received.some((m) => m.type === "UpdateService" || m.type === "PauseService")).toBe(false);
+      for (const ag of [agIn1, agIn2]) {
+        expect(ag.received.some((m) => m.type === "UpdateChains")).toBe(true);
+        expect(ag.received.some((m) => m.type === "AddService")).toBe(true);
+        expect(ag.received.some((m) => m.type === "UpdateService" || m.type === "PauseService")).toBe(false);
+      }
+
+      // 3. 隧道诊断返回每条入口探测各自的 sourceIp，避免双入口只显示相同出口 IP 产生混淆
+      const diagRes = await apiPost<{
+        results: Array<{ nodeId: number; sourceIp?: string; targetIp: string; fromChainType: number }>;
+      }>("/api/v1/tunnel/diagnose", { tunnelId: tun.id }, token);
+      expect(diagRes.code).toBe(0);
+      const entryDiags = diagRes.data.results.filter((r) => r.fromChainType === 1);
+      expect(entryDiags).toHaveLength(2);
+      expect(entryDiags.map((r) => r.sourceIp).sort()).toEqual(["10.60.0.1", "10.60.0.2"]);
+      expect(entryDiags.every((r) => r.targetIp === "10.60.0.9")).toBe(true);
+
+      agIn1.ws.close(1000, "done");
+      agIn2.ws.close(1000, "done");
+      agOut.ws.close(1000, "done");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

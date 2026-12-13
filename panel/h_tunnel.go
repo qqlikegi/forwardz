@@ -395,6 +395,7 @@ func tunnelForUser(c *Ctx) any {
 type diagResult struct {
 	NodeID        int64   `json:"nodeId"`
 	NodeName      string  `json:"nodeName"`
+	SourceIP      string  `json:"sourceIp,omitempty"`
 	TargetIP      string  `json:"targetIp"`
 	TargetPort    int64   `json:"targetPort"`
 	Description   string  `json:"description"`
@@ -413,7 +414,7 @@ type diagResult struct {
 func i64(v int64) *int64 { return &v }
 
 func tcpPing(node *Node, ip string, port int64, desc string) *diagResult {
-	res := &diagResult{NodeID: node.ID, NodeName: node.Name, TargetIP: ip, TargetPort: port, Description: desc, Timestamp: nowMs()}
+	res := &diagResult{NodeID: node.ID, NodeName: node.Name, SourceIP: node.ServerIP, TargetIP: ip, TargetPort: port, Description: desc, Timestamp: nowMs()}
 	r := sendMsg(node.ID, map[string]any{"ip": ip, "port": port, "count": 4, "timeout": 5000}, "TcpPing")
 	if r.ok() {
 		if r.Data != nil {
@@ -445,7 +446,7 @@ func diagnoseChain(tunnel *Tunnel, chains []*ChainTunnel, endpoints func(n *Node
 	isPaused := func(nid int64) bool { return isNodePaused(pausedMap, nid, now) }
 	pausedDiag := func(n *Node, targetIP string, targetPort int64, fromType int64, fromInx *int64, toType *int64, toInx *int64, desc string) *diagResult {
 		return &diagResult{
-			NodeID: n.ID, NodeName: n.Name, TargetIP: targetIP, TargetPort: targetPort,
+			NodeID: n.ID, NodeName: n.Name, SourceIP: n.ServerIP, TargetIP: targetIP, TargetPort: targetPort,
 			Description: desc, Success: false, Paused: true,
 			Message: "节点已暂停",
 			AverageTime: -1, PacketLoss: 0, Timestamp: now,

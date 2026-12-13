@@ -8,7 +8,7 @@ import {
   resultOk,
 } from "../agent/commands";
 import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
-import { desiredStates, pushChanges } from "../agent/reconcile";
+import { desiredStates, ensureTunnelSynced, newPushTouched, pushChanges } from "../agent/reconcile";
 import type { Claims } from "../crypto";
 import {
   type ChainTunnelRow,
@@ -523,13 +523,23 @@ export async function handleTunnelUpdate(
     }
 
     const dnsInput = body.dnsPolicy !== undefined ? parseTunnelDnsPolicyInput(body.dnsPolicy) : null;
+    const prevDns = loadTunnelDnsPolicies(deps.db).get(id);
+    const prevDnsDomain = prevDns?.enabled && prevDns.domain ? normalizeDomain(prevDns.domain) : "";
     const autoIP = inNodes.map((ct) => nodes.get(ct.nodeId)!.serverIp).join(",");
-    const curInIp = t.inIp ?? "";
+    const curInIp = (t.inIp ?? "").trim();
     const oldAuto = curInIp === "" || curInIp === deps.db.entryIPs(id);
+    const wasDnsSynced = Boolean(prevDnsDomain && normalizeDomain(curInIp) === prevDnsDomain);
+    const disablingDnsSync = Boolean(dnsInput && (!dnsInput.enabled || dnsInput.syncInIp === false));
     let inIP = inIpParam.v.trim();
     if (dnsInput?.enabled && dnsInput.syncInIp !== false && dnsInput.domain?.trim()) {
       inIP = normalizeDomain(dnsInput.domain);
-    } else if (inIP === "" || (oldAuto && inIP === curInIp)) {
+    } else if (!dnsInput && prevDns?.enabled && prevDns.syncInIp !== false && prevDnsDomain && inIP === "") {
+      inIP = prevDnsDomain;
+    } else if (
+      inIP === "" ||
+      (oldAuto && inIP === curInIp) ||
+      (disablingDnsSync && wasDnsSynced && (inIP === curInIp || normalizeDomain(inIP) === prevDnsDomain))
+    ) {
       inIP = autoIP;
     }
 
@@ -573,7 +583,21 @@ export async function handleTunnelUpdate(
       );
     }
 
-    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, affected));
+    const after = desiredStates(deps.db, affected);
+    const touched = newPushTouched();
+    const errs = await pushChanges(deps.messenger, before, after, touched);
+    const tunnelNodeIds = Array.from(new Set(newChains.map((ct) => ct.nodeId)));
+    const tunnelForwardIds = new Set(forwards.map((f) => f.id));
+    errs.push(
+      ...(await ensureTunnelSynced(
+        deps.messenger,
+        id,
+        tunnelNodeIds,
+        tunnelForwardIds,
+        after,
+        touched,
+      )),
+    );
 
     if (dnsInput) {
       const dnsRes = await applyTunnelDnsPolicyOnSave(
@@ -656,6 +680,7 @@ export function handleTunnelForUser(db: PanelDB, claims: Claims): R {
 export interface DiagResult {
   nodeId: number;
   nodeName: string;
+  sourceIp: string;
   targetIp: string;
   targetPort: number;
   description: string;
@@ -685,6 +710,7 @@ export async function tcpPing(
   const res: DiagResult = {
     nodeId: node.id,
     nodeName: node.name,
+    sourceIp: node.serverIp,
     targetIp: ip,
     targetPort: port,
     description: desc,
@@ -747,6 +773,7 @@ export async function diagnoseChain(
   ): DiagResult => ({
     nodeId: node.id,
     nodeName: node.name,
+    sourceIp: node.serverIp,
     targetIp,
     targetPort,
     description: desc,

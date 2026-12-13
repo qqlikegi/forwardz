@@ -694,7 +694,7 @@ func (e *StrategyDNSEngine) persistLocked(force bool) {
 }
 
 func entranceNodeIDsForTunnel(tunnelID int64) []int64 {
-	chains := listChains("WHERE tunnel_id = ? AND chain_type = '1' ORDER BY id", tunnelID)
+	chains := entryChains(tunnelID)
 	ids := make([]int64, 0, len(chains))
 	for _, c := range chains {
 		ids = append(ids, c.NodeID)

@@ -61,11 +61,16 @@ func updateChain(req updateChainRequest) error {
 	}
 
 	config.OnUpdate(func(c *config.Config) error {
+		found := false
 		for i := range c.Chains {
 			if c.Chains[i].Name == name {
 				c.Chains[i] = &req.Data
+				found = true
 				break
 			}
+		}
+		if !found {
+			c.Chains = append(c.Chains, &req.Data)
 		}
 		return nil
 	})
