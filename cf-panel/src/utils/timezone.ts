@@ -31,6 +31,16 @@ export function formatLocalMonth(ms: number, offsetMin: number): string {
   return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}`;
 }
 
+/** 返回目标时区所在自然周的周一日期 YYYY-MM-DD（周一为一周起点） */
+export function formatLocalWeekStart(ms: number, offsetMin: number): string {
+  const d = shiftedDate(ms, offsetMin);
+  const daysSinceMonday = (d.getUTCDay() + 6) % 7;
+  const monday = new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysSinceMonday),
+  );
+  return `${monday.getUTCFullYear()}-${pad2(monday.getUTCMonth() + 1)}-${pad2(monday.getUTCDate())}`;
+}
+
 /** HH:00 */
 export function formatLocalHour(ms: number, offsetMin: number): string {
   const d = shiftedDate(ms, offsetMin);

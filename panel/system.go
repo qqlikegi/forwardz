@@ -111,6 +111,43 @@ func setupInit(c *Ctx) any {
 	})
 }
 
+// ---------- 用户周期流量统计（今日 / 本周 / 本月） ----------
+
+func computeUserFlowSummary(u *User, now time.Time) (todayFlow, weekFlow, monthFlow int64) {
+	today := now.Format("2006-01-02")
+	monthStart := now.Format("2006-01") + "-01"
+	daysSinceMonday := (int(now.Weekday()) + 6) % 7
+	weekStart := time.Date(now.Year(), now.Month(), now.Day()-daysSinceMonday, 0, 0, 0, 0, now.Location()).Format("2006-01-02")
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).UnixMilli()
+
+	var todayStats, todayDaily, weekPrev, monthPrev int64
+	_ = db.QueryRow("SELECT COALESCE(SUM(flow), 0) FROM statistics_flow WHERE user_id = ? AND created_time >= ?", u.ID, dayStart+60000).Scan(&todayStats)
+	_ = db.QueryRow("SELECT COALESCE(SUM(flow), 0) FROM user_flow_daily WHERE user_id = ? AND day = ?", u.ID, today).Scan(&todayDaily)
+	todayDone := todayStats
+	if todayDaily > todayDone {
+		todayDone = todayDaily
+	}
+
+	_ = db.QueryRow("SELECT COALESCE(SUM(flow), 0) FROM user_flow_daily WHERE user_id = ? AND day >= ? AND day < ?", u.ID, weekStart, today).Scan(&weekPrev)
+	_ = db.QueryRow("SELECT COALESCE(SUM(flow), 0) FROM user_flow_daily WHERE user_id = ? AND day >= ? AND day < ?", u.ID, monthStart, today).Scan(&monthPrev)
+
+	used := u.InFlow + u.OutFlow
+	var pending, last int64
+	if err := db.QueryRow("SELECT total_flow FROM statistics_flow WHERE user_id = ? ORDER BY id DESC LIMIT 1", u.ID).Scan(&last); err == nil {
+		pending = used - last
+		if pending < 0 {
+			pending = used
+		}
+	} else if u.CreatedTime >= dayStart {
+		pending = used
+	}
+
+	todayFlow = todayDone + pending
+	weekFlow = weekPrev + todayFlow
+	monthFlow = monthPrev + todayFlow
+	return
+}
+
 // ---------- 数据总览（管理员首页） ----------
 
 func dashboardOverview(c *Ctx) any {
@@ -121,14 +158,24 @@ func dashboardOverview(c *Ctx) any {
 	var nodeTotal, nodeOnline int64
 	must(db.QueryRow("SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 1 THEN 1 ELSE 0 END), 0) FROM node").Scan(&nodeTotal, &nodeOnline))
 
-	// 今日：今天各整点统计之和（00:00 那条统计的是昨天最后一小时，不算）
+	// 今日：今天各整点统计之和（00:00 那条统计的是昨天最后一小时，不算），并与 user_flow_daily 今日记录取较大值
 	todayMap, monthMap := map[int64]int64{}, map[int64]int64{}
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	rows, err := db.Query("SELECT user_id, COALESCE(SUM(flow), 0) FROM statistics_flow WHERE created_time >= ? GROUP BY user_id", dayStart.UnixMilli()+60000)
+	dayStartMs := dayStart.UnixMilli()
+	rows, err := db.Query("SELECT user_id, COALESCE(SUM(flow), 0) FROM statistics_flow WHERE created_time >= ? GROUP BY user_id", dayStartMs+60000)
 	must(err)
 	for rows.Next() {
 		var uid, t int64
 		if rows.Scan(&uid, &t) == nil {
+			todayMap[uid] = t
+		}
+	}
+	rows.Close()
+	rows, err = db.Query("SELECT user_id, COALESCE(SUM(flow), 0) FROM user_flow_daily WHERE day = ? GROUP BY user_id", today)
+	must(err)
+	for rows.Next() {
+		var uid, t int64
+		if rows.Scan(&uid, &t) == nil && t > todayMap[uid] {
 			todayMap[uid] = t
 		}
 	}
@@ -180,6 +227,8 @@ func dashboardOverview(c *Ctx) any {
 			if pending < 0 { // 刚重置过流量
 				pending = used
 			}
+		} else if u.CreatedTime >= dayStartMs {
+			pending = used
 		}
 		t, m := todayMap[u.ID]+pending, monthMap[u.ID]+pending
 		totalUsed += used

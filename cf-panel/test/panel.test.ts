@@ -9,6 +9,8 @@ import {
   parseToken,
 } from "../src/crypto";
 import { processServerAddress, speedToMBps } from "../src/utils/validation";
+import { formatLocalWeekStart, localDayStartMs } from "../src/utils/timezone";
+import { computeUserFlowSummary } from "../src/routes/flow";
 import { parseReleaseAtom } from "../src/routes/node";
 import { computeToleratedPacketLoss, filterLatencyStats } from "../src/routes/latency";
 import {
@@ -2307,5 +2309,283 @@ describe("ForwardZ CF Panel End-to-End", () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it("普通用户首页周期用量：今日/本周/本月统计（含自然周一边界、跨年跨月、新用户首小时与流量重置）", async () => {
+    // 1. 单元测试：formatLocalWeekStart（UTC+8，周一为一周第一天）
+    const tz = 480;
+    expect(formatLocalWeekStart(Date.parse("2026-12-19T08:00:00+08:00"), tz)).toBe("2026-12-14"); // 周六
+    expect(formatLocalWeekStart(Date.parse("2026-12-20T23:59:59+08:00"), tz)).toBe("2026-12-14"); // 周日
+    expect(formatLocalWeekStart(Date.parse("2026-12-14T00:00:01+08:00"), tz)).toBe("2026-12-14"); // 周一
+    expect(formatLocalWeekStart(Date.parse("2027-01-01T10:00:00+08:00"), tz)).toBe("2026-12-28"); // 跨年周五
+
+    // 2. 单元测试：computeUserFlowSummary 覆盖跨周/跨月/00:00归属昨日/重置流量
+    const makeMockDb = (
+      statsRows: Array<{ user_id: number; flow: number; total_flow: number; created_time: number }>,
+      dailyRows: Array<{ user_id: number; day: string; flow: number }>,
+    ) => {
+      const exec = (sql: string, ...args: unknown[]) => {
+        if (sql.includes("FROM statistics_flow WHERE user_id = ? AND created_time >=")) {
+          const [uid, since] = args as [number, number];
+          const sum = statsRows
+            .filter((r) => r.user_id === uid && r.created_time >= since)
+            .reduce((acc, r) => acc + r.flow, 0);
+          return { one: () => ({ s: sum }), toArray: () => [{ s: sum }] };
+        }
+        if (sql.includes("FROM user_flow_daily WHERE user_id = ? AND day = ?")) {
+          const [uid, day] = args as [number, string];
+          const sum = dailyRows
+            .filter((r) => r.user_id === uid && r.day === day)
+            .reduce((acc, r) => acc + r.flow, 0);
+          return { one: () => ({ s: sum }), toArray: () => [{ s: sum }] };
+        }
+        if (sql.includes("FROM user_flow_daily WHERE user_id = ? AND day >= ? AND day < ?")) {
+          const [uid, from, to] = args as [number, string, string];
+          const sum = dailyRows
+            .filter((r) => r.user_id === uid && r.day >= from && r.day < to)
+            .reduce((acc, r) => acc + r.flow, 0);
+          return { one: () => ({ s: sum }), toArray: () => [{ s: sum }] };
+        }
+        if (sql.includes("SELECT total_flow FROM statistics_flow")) {
+          const [uid] = args as [number];
+          const matched = statsRows.filter((r) => r.user_id === uid);
+          const last = matched.length > 0 ? [{ total_flow: matched[matched.length - 1].total_flow }] : [];
+          return { one: () => last[0], toArray: () => last };
+        }
+        throw new Error(`Unexpected SQL: ${sql}`);
+      };
+      return { sql: { exec } } as unknown as PanelDB;
+    };
+
+    // 2a. 周六 2026-12-19 10:30（同月不同周）
+    const satNow = Date.parse("2026-12-19T10:30:00+08:00");
+    const satDayStart = localDayStartMs(satNow, tz);
+    const mockDb1 = makeMockDb(
+      [
+        // 00:00:05 整点统计属于昨日最后一小时，不计入今日
+        { user_id: 7, flow: 999, total_flow: 5000, created_time: satDayStart + 5_000 },
+        // 今日 09:00 整点入账 300
+        { user_id: 7, flow: 300, total_flow: 5300, created_time: satDayStart + 9 * 3600_000 },
+      ],
+      [
+        { user_id: 7, day: "2026-12-05", flow: 2000 }, // 本月但非本周
+        { user_id: 7, day: "2026-12-14", flow: 1000 }, // 本周一
+        { user_id: 7, day: "2026-12-18", flow: 500 },  // 本周五
+        { user_id: 7, day: "2026-12-19", flow: 300 },  // 今日已入账
+      ],
+    );
+    const baseUser = {
+      id: 7,
+      user: "u7",
+      pwd: "",
+      roleId: 1,
+      expTime: satNow + 86_400_000,
+      flow: 100,
+      inFlow: 3000,
+      outFlow: 2450, // total=5450 => pending = 5450 - 5300 = 150
+      flowResetTime: 1,
+      num: 10,
+      createdTime: satDayStart - 10 * 86_400_000,
+      updatedTime: null,
+      status: 1,
+    };
+    const sum1 = computeUserFlowSummary(mockDb1, baseUser, tz, satNow);
+    expect(sum1.todayFlow).toBe(450);            // 300 + 150（不含 00:00 的 999）
+    expect(sum1.weekFlow).toBe(1000 + 500 + 450); // 1950
+    expect(sum1.monthFlow).toBe(2000 + 1000 + 500 + 450); // 3950
+
+    // 2b. 流量中途被重置（used=80 < lastTotal=5300 => pending=80，今日/本周/本月历史不丢失）
+    const sumReset = computeUserFlowSummary(
+      mockDb1,
+      { ...baseUser, inFlow: 50, outFlow: 30 },
+      tz,
+      satNow,
+    );
+    expect(sumReset.todayFlow).toBe(380);
+    expect(sumReset.weekFlow).toBe(1880);
+    expect(sumReset.monthFlow).toBe(3880);
+
+    // 2c. 跨年跨月周五 2027-01-01 10:30：本周含 2026-12-28..31，本月仅含 2027-01-01
+    const jan1Now = Date.parse("2027-01-01T10:30:00+08:00");
+    const jan1Start = localDayStartMs(jan1Now, tz);
+    const mockDbCross = makeMockDb(
+      [{ user_id: 8, flow: 100, total_flow: 100, created_time: jan1Start + 3600_000 }],
+      [
+        { user_id: 8, day: "2026-12-27", flow: 5000 }, // 上周日（不计入本周/本月）
+        { user_id: 8, day: "2026-12-28", flow: 700 },  // 本周一（计入本周，不计入 1 月）
+        { user_id: 8, day: "2026-12-31", flow: 800 },  // 本周四（计入本周，不计入 1 月）
+      ],
+    );
+    const sumCross = computeUserFlowSummary(
+      mockDbCross,
+      { ...baseUser, id: 8, inFlow: 120, outFlow: 30 }, // total=150 => pending=50
+      tz,
+      jan1Now,
+    );
+    expect(sumCross.todayFlow).toBe(150);
+    expect(sumCross.weekFlow).toBe(700 + 800 + 150);
+    expect(sumCross.monthFlow).toBe(150);
+
+    // 3. 端到端验证：普通用户调用 /api/v1/user/package 实时看到 todayFlow / weekFlow / monthFlow
+    const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+    let adminToken = "";
+    if (st.data?.needSetup) {
+      const init = await apiPost<{ token: string }>("/api/v1/setup/init", {
+        username: "dnsadmin",
+        password: "DnsPassword#2026",
+      });
+      adminToken = init.data.token;
+    } else {
+      const login = await apiPost<{ token: string }>("/api/v1/user/login", {
+        username: "dnsadmin",
+        password: "DnsPassword#2026",
+      });
+      adminToken = login.data.token;
+    }
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/user/create",
+          {
+            user: "flow_pkg_user",
+            pwd: "UserPass#2026",
+            flow: 100,
+            num: 5,
+            expTime: Date.now() + 30 * 86_400_000,
+            flowResetTime: 1,
+          },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const uList = await apiPost<Array<{ id: number; user: string }>>("/api/v1/user/list", {}, adminToken);
+    const normalUser = uList.data.find((u) => u.user === "flow_pkg_user")!;
+    const userLogin = await apiPost<{ token: string }>("/api/v1/user/login", {
+      username: "flow_pkg_user",
+      password: "UserPass#2026",
+    });
+    expect(userLogin.code).toBe(0);
+    const userToken = userLogin.data.token;
+
+    // 初始为 0
+    const pkg0 = await apiPost<{ todayFlow: number; weekFlow: number; monthFlow: number }>(
+      "/api/v1/user/package",
+      {},
+      userToken,
+    );
+    expect(pkg0.code).toBe(0);
+    expect(pkg0.data.todayFlow).toBe(0);
+    expect(pkg0.data.weekFlow).toBe(0);
+    expect(pkg0.data.monthFlow).toBe(0);
+
+    // 建节点 + 隧道 + 分配权限 + 建转发，并上报第一笔流量（尚未跑整点任务时即可实时看到）
+    expect(
+      (await apiPost("/api/v1/node/create", { name: "PkgNode", serverIp: "10.70.0.1", port: "34000-34010" }, adminToken))
+        .code,
+    ).toBe(0);
+    const nList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, adminToken);
+    const pkgNodeId = nList.data.find((n) => n.name === "PkgNode")!.id;
+    const pkgSec = /-s (\S+)/.exec(
+      (await apiPost<string>("/api/v1/node/install", { id: pkgNodeId }, adminToken)).data,
+    )![1];
+    const pkgAg = await connectFakeAgent(pkgSec);
+    await sleep(40);
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/tunnel/create",
+          { name: "PkgTunnel", type: 1, flow: 1, trafficRatio: 1, inNodeId: [{ nodeId: pkgNodeId }] },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const tList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/tunnel/list", {}, adminToken);
+    const pkgTunnelId = tList.data.find((t) => t.name === "PkgTunnel")!.id;
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/tunnel/user/assign",
+          {
+            userId: normalUser.id,
+            tunnelId: pkgTunnelId,
+            flow: 100,
+            num: 5,
+            expTime: Date.now() + 30 * 86_400_000,
+            flowResetTime: 1,
+          },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const utList = await apiPost<Array<{ id: number; tunnelId: number }>>(
+      "/api/v1/tunnel/user/list",
+      { userId: normalUser.id },
+      adminToken,
+    );
+    const pkgUtId = utList.data.find((ut) => ut.tunnelId === pkgTunnelId)!.id;
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/forward/create",
+          { name: "PkgFwd", tunnelId: pkgTunnelId, inPort: 34001, remoteAddr: "1.1.1.1:443", strategy: "fifo" },
+          userToken,
+        )
+      ).code,
+    ).toBe(0);
+    const fList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/forward/list", {}, userToken);
+    const pkgFwdId = fList.data.find((f) => f.name === "PkgFwd")!.id;
+
+    const uploadFlow = async (up: number, down: number) => {
+      const resp = await SELF.fetch(`https://panel.test/flow/upload?secret=${pkgSec}`, {
+        method: "POST",
+        body: encryptForNode(
+          pkgSec,
+          JSON.stringify([{ n: `${pkgFwdId}_${normalUser.id}_${pkgUtId}`, u: up, d: down }]),
+        ),
+      });
+      expect(await resp.text()).toBe("ok");
+    };
+
+    // 首次上报 600KB（尚未触发整点任务，因新用户为今日新建，应实时体现在今日/本周/本月）
+    await uploadFlow(200_000, 400_000);
+    const pkgLive1 = await apiPost<{ todayFlow: number; weekFlow: number; monthFlow: number }>(
+      "/api/v1/user/package",
+      {},
+      userToken,
+    );
+    expect(pkgLive1.data.todayFlow).toBe(600_000);
+    expect(pkgLive1.data.weekFlow).toBe(600_000);
+    expect(pkgLive1.data.monthFlow).toBe(600_000);
+
+    // 触发整点统计后继续上报 250KB -> 合计 850KB
+    const stub = env.PANEL_HUB.getByName("main");
+    await stub.runHourlyStats();
+    await uploadFlow(100_000, 150_000);
+    const pkgLive2 = await apiPost<{ todayFlow: number; weekFlow: number; monthFlow: number }>(
+      "/api/v1/user/package",
+      {},
+      userToken,
+    );
+    expect(pkgLive2.data.todayFlow).toBe(850_000);
+    expect(pkgLive2.data.weekFlow).toBe(850_000);
+    expect(pkgLive2.data.monthFlow).toBe(850_000);
+
+    // 管理员重置用户流量后再上报 100KB -> 已入账 600KB + 重置后新增 100KB = 700KB（不归零丢失）
+    expect((await apiPost("/api/v1/user/reset", { id: normalUser.id, type: 1 }, adminToken)).code).toBe(0);
+    await uploadFlow(40_000, 60_000);
+    const pkgAfterReset = await apiPost<{ todayFlow: number; weekFlow: number; monthFlow: number }>(
+      "/api/v1/user/package",
+      {},
+      userToken,
+    );
+    expect(pkgAfterReset.data.todayFlow).toBe(700_000);
+    expect(pkgAfterReset.data.weekFlow).toBe(700_000);
+    expect(pkgAfterReset.data.monthFlow).toBe(700_000);
+
+    pkgAg.ws.close(1000, "done");
   });
 });

@@ -65,10 +65,12 @@ export default function DashboardPage() {
 
 function UserDashboard() {
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [userInfo, setUserInfo] = useState<UserInfo>({} as UserInfo);
   const [userTunnels, setUserTunnels] = useState<UserTunnel[]>([]);
   const [forwardList, setForwardList] = useState<Forward[]>([]);
   const [statisticsFlows, setStatisticsFlows] = useState<StatisticsFlow[]>([]);
+  const [flowSummary, setFlowSummary] = useState({ todayFlow: 0, weekFlow: 0, monthFlow: 0 });
   const [isAdmin, setIsAdmin] = useState(false);
   
   const [addressModalOpen, setAddressModalOpen] = useState(false);
@@ -172,17 +174,21 @@ function UserDashboard() {
     setUserTunnels([]);
     setForwardList([]);
     setStatisticsFlows([]);
+    setFlowSummary({ todayFlow: 0, weekFlow: 0, monthFlow: 0 });
     
     // 检查用户是否是管理员
     const adminStatus = localStorage.getItem('admin');
     setIsAdmin(adminStatus === 'true');
     
-    loadPackageData();
+    loadPackageData(false);
     localStorage.setItem('e', '/dashboard');
+    const timer = setInterval(() => loadPackageData(true), 60000);
+    return () => clearInterval(timer);
   }, []);
 
-  const loadPackageData = async () => {
-    setLoading(true);
+  const loadPackageData = async (quiet = false) => {
+    if (quiet) setRefreshing(true);
+    else setLoading(true);
     try {
       const res = await getUserPackageInfo();
       if (res.code === 0) {
@@ -191,17 +197,25 @@ function UserDashboard() {
         setUserTunnels(data.tunnelPermissions || []);
         setForwardList(data.forwards || []);
         setStatisticsFlows(data.statisticsFlows || []);
+        setFlowSummary({
+          todayFlow: Number(data.todayFlow) || 0,
+          weekFlow: Number(data.weekFlow) || 0,
+          monthFlow: Number(data.monthFlow) || 0,
+        });
         
         // 检查有效期并显示通知
-        checkExpirationNotifications(data.userInfo, data.tunnelPermissions || []);
-      } else {
+        if (!quiet) {
+          checkExpirationNotifications(data.userInfo, data.tunnelPermissions || []);
+        }
+      } else if (!quiet) {
         toast.error(res.msg || '获取套餐信息失败');
       }
     } catch (error) {
       console.error('获取套餐信息失败:', error);
-      toast.error('获取套餐信息失败');
+      if (!quiet) toast.error('获取套餐信息失败');
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
@@ -216,22 +230,17 @@ function UserDashboard() {
 
   const formatFlow = (value: number, unit: string = 'bytes'): string => {
     // ≥ 99T（含 99999 GB）表示无限制
-    if (unit === 'gb' && isUnlimitedFlow(value)) {
-      return '无限制';
-    }
-    if (value === 99999) {
-      return '无限制';
-    }
-    
     if (unit === 'gb') {
-      return value + ' GB';
-    } else {
-      if (value === 0) return '0 B';
-      if (value < 1024) return value + ' B';
-      if (value < 1024 * 1024) return (value / 1024).toFixed(2) + ' KB';
-      if (value < 1024 * 1024 * 1024) return (value / (1024 * 1024)).toFixed(2) + ' MB';
-      return (value / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+      if (isUnlimitedFlow(value)) return '无限制';
+      if (value >= 1024 && value % 1024 === 0) return `${value / 1024} TB`;
+      return `${value} GB`;
     }
+    if (!value || value <= 0) return '0 B';
+    if (value < 1024) return value + ' B';
+    if (value < 1024 * 1024) return (value / 1024).toFixed(2) + ' KB';
+    if (value < 1024 * 1024 * 1024) return (value / (1024 * 1024)).toFixed(2) + ' MB';
+    if (value < 1024 ** 4) return (value / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    return (value / (1024 ** 4)).toFixed(2) + ' TB';
   };
 
   const formatNumber = (value: number): string => {
@@ -638,7 +647,7 @@ function UserDashboard() {
         <div className="px-3 lg:px-6 py-2 lg:py-4">
 
                           {/* 响应式统计卡片 */}
-         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 lg:gap-4 mb-6 lg:mb-8">
+         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 lg:gap-4 mb-3 lg:mb-4">
            <Card className="fz-card">
              <CardBody className="p-3 lg:p-4">
                <div className="flex flex-col space-y-2">
@@ -728,15 +737,89 @@ function UserDashboard() {
            </Card>
          </div>
 
+         {/* 周期使用流量（今日 / 本周 / 本月） */}
+         <div className="grid grid-cols-3 gap-2 sm:gap-3 lg:gap-4 mb-6 lg:mb-8">
+           {[
+             {
+               key: 'today',
+               label: '今日流量',
+               sub: '今日 00:00 起',
+               value: flowSummary.todayFlow,
+               icon: (
+                 <svg className="w-4 h-4 lg:w-5 lg:h-5" fill="currentColor" viewBox="0 0 20 20">
+                   <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z" clipRule="evenodd" />
+                 </svg>
+               ),
+             },
+             {
+               key: 'week',
+               label: '本周流量',
+               sub: '本周一至今',
+               value: flowSummary.weekFlow,
+               icon: (
+                 <svg className="w-4 h-4 lg:w-5 lg:h-5" fill="currentColor" viewBox="0 0 20 20">
+                   <path d="M2 11a1 1 0 011-1h2a1 1 0 011 1v5a1 1 0 01-1 1H3a1 1 0 01-1-1v-5zM8 7a1 1 0 011-1h2a1 1 0 011 1v9a1 1 0 01-1 1H9a1 1 0 01-1-1V7zM14 4a1 1 0 011-1h2a1 1 0 011 1v12a1 1 0 01-1 1h-2a1 1 0 01-1-1V4z" />
+                 </svg>
+               ),
+             },
+             {
+               key: 'month',
+               label: '本月流量',
+               sub: '本月 1 日至今',
+               value: flowSummary.monthFlow,
+               icon: (
+                 <svg className="w-4 h-4 lg:w-5 lg:h-5" fill="currentColor" viewBox="0 0 20 20">
+                   <path fillRule="evenodd" d="M6 2a1 1 0 00-1 1v1H4a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V6a2 2 0 00-2-2h-1V3a1 1 0 10-2 0v1H7V3a1 1 0 00-1-1zm0 5a1 1 0 000 2h8a1 1 0 100-2H6z" clipRule="evenodd" />
+                 </svg>
+               ),
+             },
+           ].map((item) => (
+             <Card key={item.key} className="fz-card">
+               <CardBody className="p-2.5 sm:p-3 lg:p-4">
+                 <div className="flex flex-col space-y-1.5 sm:space-y-2">
+                   <div className="flex items-center justify-between gap-1.5">
+                     <p className="text-xs lg:text-sm text-default-600 truncate">{item.label}</p>
+                     <div className="hidden sm:flex p-1.5 lg:p-2 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
+                       {item.icon}
+                     </div>
+                   </div>
+                   <div className="flex items-baseline justify-between gap-2 min-w-0">
+                     <p
+                       className="text-sm sm:text-base lg:text-xl font-bold tabular-nums text-foreground truncate"
+                       title={formatFlow(item.value)}
+                     >
+                       {formatFlow(item.value)}
+                     </p>
+                     <span className="hidden sm:inline text-[11px] text-default-400 truncate flex-shrink-0">
+                       {item.sub}
+                     </span>
+                   </div>
+                 </div>
+               </CardBody>
+             </Card>
+           ))}
+         </div>
+
          {/* 24小时流量统计图表 */}
          <Card className="fz-card mb-6 lg:mb-8">
            <CardHeader className="pb-3">
-             <div className="flex items-center gap-2">
-               <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
-                 <path d="M2 10a8 8 0 018-8v8h8a8 8 0 11-16 0z" />
-                 <path d="M12 2.252A8.014 8.014 0 0117.748 8H12V2.252z" />
-               </svg>
-               <h2 className="text-lg lg:text-xl font-semibold text-foreground">24小时流量统计</h2>
+             <div className="flex items-center justify-between gap-2 w-full">
+               <div className="flex items-center gap-2 min-w-0">
+                 <svg className="w-5 h-5 text-primary flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
+                   <path d="M2 10a8 8 0 018-8v8h8a8 8 0 11-16 0z" />
+                   <path d="M12 2.252A8.014 8.014 0 0117.748 8H12V2.252z" />
+                 </svg>
+                 <h2 className="text-lg lg:text-xl font-semibold text-foreground truncate">24小时流量统计</h2>
+               </div>
+               <Button
+                 size="sm"
+                 variant="flat"
+                 className="h-8 min-w-0 px-3 text-xs flex-shrink-0"
+                 onPress={() => loadPackageData(true)}
+                 isLoading={refreshing}
+               >
+                 刷新
+               </Button>
              </div>
            </CardHeader>
            <CardBody className="pt-0">

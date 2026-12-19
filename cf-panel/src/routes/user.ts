@@ -1,6 +1,7 @@
 import { type Claims, generateToken, md5Hex } from "../crypto";
 import { type ForwardRow, type PanelDB, sanitizeUser } from "../db/queries";
 import { SETUP_DONE_KEY } from "../db/schema";
+import { computeUserFlowSummary } from "./flow";
 import {
   fail,
   minVal,
@@ -300,11 +301,16 @@ export function handleUserPackage(deps: UserRouteDeps, claims: Claims): R {
     return item;
   });
 
+  const summary = computeUserFlowSummary(deps.db, u, deps.tzOffsetMin);
+
   return ok({
     userInfo,
     tunnelPermissions: tunnels,
     forwards,
     statisticsFlows: deps.db.last24HoursFlow(u.id, deps.tzOffsetMin),
+    todayFlow: summary.todayFlow,
+    weekFlow: summary.weekFlow,
+    monthFlow: summary.monthFlow,
   });
 }
 

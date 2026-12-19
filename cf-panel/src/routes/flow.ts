@@ -1,11 +1,12 @@
 import { agentPauseResume, type AgentMessenger } from "../agent/commands";
 import { applyDiff, desiredStates, stateFromReport } from "../agent/reconcile";
 import { decryptIfNeeded } from "../crypto";
-import { type ForwardRow, type PanelDB, serviceName } from "../db/queries";
+import { type ForwardRow, type PanelDB, serviceName, type UserRow } from "../db/queries";
 import {
   formatLocalDate,
   formatLocalHour,
   formatLocalMonth,
+  formatLocalWeekStart,
   localCalendarParts,
   localDayStartMs,
 } from "../utils/timezone";
@@ -297,6 +298,87 @@ export async function runResetFlowTask(
   return true;
 }
 
+// ---------- 用户周期流量统计（今日 / 本周 / 本月） ----------
+
+export interface UserFlowSummary {
+  todayFlow: number;
+  weekFlow: number;
+  monthFlow: number;
+}
+
+/**
+ * 计算单个用户今日、本周（自然周周一至今）、本月（1日至今）的总使用流量（字节）：
+ * - 今日已完成整点：statistics_flow 今日 01:00 起累计与 user_flow_daily 今日累计取较大值；
+ * - 本周 / 本月之前各天：来自 user_flow_daily 的 [weekStart, today) 与 [monthStart, today)；
+ * - 当前未入账小时增量 pending：与最近整点快照求差（若流量被重置导致为负，则取当前累计）；
+ *   若尚无整点快照且用户为今日新建，则直接计入当前累计，避免新用户首小时显示 0。
+ */
+export function computeUserFlowSummary(
+  db: PanelDB,
+  u: UserRow,
+  tzOffsetMin: number,
+  nowMs = Date.now(),
+): UserFlowSummary {
+  const today = formatLocalDate(nowMs, tzOffsetMin);
+  const weekStart = formatLocalWeekStart(nowMs, tzOffsetMin);
+  const monthStart = `${formatLocalMonth(nowMs, tzOffsetMin)}-01`;
+  const dayStart = localDayStartMs(nowMs, tzOffsetMin);
+
+  const todayStatsRow = db.sql
+    .exec<{ s: number }>(
+      "SELECT COALESCE(SUM(flow), 0) AS s FROM statistics_flow WHERE user_id = ? AND created_time >= ?",
+      u.id,
+      dayStart + 60_000,
+    )
+    .one();
+  const todayDailyRow = db.sql
+    .exec<{ s: number }>(
+      "SELECT COALESCE(SUM(flow), 0) AS s FROM user_flow_daily WHERE user_id = ? AND day = ?",
+      u.id,
+      today,
+    )
+    .one();
+  const todayDone = Math.max(Number(todayStatsRow.s) || 0, Number(todayDailyRow.s) || 0);
+
+  const weekPrevRow = db.sql
+    .exec<{ s: number }>(
+      "SELECT COALESCE(SUM(flow), 0) AS s FROM user_flow_daily WHERE user_id = ? AND day >= ? AND day < ?",
+      u.id,
+      weekStart,
+      today,
+    )
+    .one();
+  const monthPrevRow = db.sql
+    .exec<{ s: number }>(
+      "SELECT COALESCE(SUM(flow), 0) AS s FROM user_flow_daily WHERE user_id = ? AND day >= ? AND day < ?",
+      u.id,
+      monthStart,
+      today,
+    )
+    .one();
+
+  const lastRow = db.sql
+    .exec<{ total_flow: number }>(
+      "SELECT total_flow FROM statistics_flow WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+      u.id,
+    )
+    .toArray()[0];
+
+  const used = u.inFlow + u.outFlow;
+  let pending = 0;
+  if (lastRow !== undefined) {
+    pending = used - Number(lastRow.total_flow);
+    if (pending < 0) pending = used;
+  } else if (u.createdTime >= dayStart) {
+    pending = used;
+  }
+
+  const todayFlow = todayDone + pending;
+  const weekFlow = (Number(weekPrevRow.s) || 0) + todayFlow;
+  const monthFlow = (Number(monthPrevRow.s) || 0) + todayFlow;
+  return { todayFlow, weekFlow, monthFlow };
+}
+
 // ---------- 管理员首页数据总览 ----------
 
 export function handleDashboardOverview(db: PanelDB, tzOffsetMin: number): R {
@@ -319,6 +401,15 @@ export function handleDashboardOverview(db: PanelDB, tzOffsetMin: number): R {
     )
     .toArray()) {
     todayMap.set(Number(r.user_id), Number(r.s));
+  }
+  for (const r of db.sql
+    .exec<{ user_id: number; s: number }>(
+      "SELECT user_id, COALESCE(SUM(flow), 0) AS s FROM user_flow_daily WHERE day = ? GROUP BY user_id",
+      today,
+    )
+    .toArray()) {
+    const uid = Number(r.user_id);
+    todayMap.set(uid, Math.max(todayMap.get(uid) ?? 0, Number(r.s)));
   }
 
   const monthMap = new Map<number, number>();
@@ -362,6 +453,8 @@ export function handleDashboardOverview(db: PanelDB, tzOffsetMin: number): R {
     if (last !== undefined) {
       pending = used - last;
       if (pending < 0) pending = used;
+    } else if (u.createdTime >= dayStart) {
+      pending = used;
     }
     const t = (todayMap.get(u.id) ?? 0) + pending;
     const m = (monthMap.get(u.id) ?? 0) + pending;

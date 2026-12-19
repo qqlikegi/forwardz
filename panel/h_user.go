@@ -137,6 +137,7 @@ func userDelete(c *Ctx) any {
 	mustExec("DELETE FROM forward WHERE user_id = ?", id)
 	mustExec("DELETE FROM user_tunnel WHERE user_id = ?", id)
 	mustExec("DELETE FROM statistics_flow WHERE user_id = ?", id)
+	mustExec("DELETE FROM user_flow_daily WHERE user_id = ?", id)
 	mustExec("DELETE FROM user WHERE id = ?", id)
 	return ok()
 }
@@ -210,11 +211,16 @@ func userPackage(c *Ctx) any {
 		forwards = append(forwards, f.m)
 	}
 
+	todayFlow, weekFlow, monthFlow := computeUserFlowSummary(u, time.Now())
+
 	return ok(map[string]any{
 		"userInfo":          userInfo,
 		"tunnelPermissions": tunnels,
 		"forwards":          forwards,
 		"statisticsFlows":   last24HoursFlow(u.ID),
+		"todayFlow":         todayFlow,
+		"weekFlow":          weekFlow,
+		"monthFlow":         monthFlow,
 	})
 }
 
