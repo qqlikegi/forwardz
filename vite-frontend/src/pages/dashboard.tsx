@@ -762,10 +762,10 @@ function UserDashboard() {
         </CardBody>
       </Card>
 
-      {/* 下半主区：PC 端左右联动双卡片（左 转发隧道 5/12 + 右 转发配置 7/12），手机端自然堆叠 */}
+      {/* 下半主区：PC 端左右联动双卡片（左 转发隧道 4/12 + 右 转发配置 8/12），手机端自然堆叠 */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
         {/* 左侧卡片：转发隧道（点击隧道卡片即可联动筛选右侧转发配置） */}
-        <Card className="fz-card lg:col-span-5 flex flex-col">
+        <Card className="fz-card lg:col-span-5 xl:col-span-4 flex flex-col">
           <CardHeader className="px-4 py-3">
             <div className="flex items-center justify-between gap-2 w-full">
               <div className="flex items-center gap-2 min-w-0">
@@ -785,7 +785,7 @@ function UserDashboard() {
               ) : (
                 userTunnels.length > 0 && (
                   <span className="hidden sm:inline text-[11px] text-default-400 truncate">
-                    点击隧道可筛选右侧转发
+                    点击筛选
                   </span>
                 )
               )}
@@ -899,7 +899,7 @@ function UserDashboard() {
         </Card>
 
         {/* 右侧卡片：转发配置（与左侧隧道联动筛选，并支持紧凑搜索） */}
-        <Card className="fz-card lg:col-span-7 flex flex-col">
+        <Card className="fz-card lg:col-span-7 xl:col-span-8 flex flex-col">
           <CardHeader className="px-4 py-3">
             <div className="flex items-center justify-between gap-2 w-full">
               <div className="flex items-center gap-2 min-w-0">
@@ -934,7 +934,7 @@ function UserDashboard() {
             </div>
           </CardHeader>
           <Divider />
-          <CardBody className="@container p-2.5 sm:p-3 flex-1 flex flex-col gap-2.5">
+          <CardBody className="p-2.5 sm:p-3 flex-1 flex flex-col gap-2.5">
             {/* 移动端快捷隧道切换条（PC 端左侧已有完整隧道列表，无需重复显示） */}
             {userTunnels.length > 1 && (
               <div className="lg:hidden flex items-center gap-1.5 overflow-x-auto pb-0.5 -mx-0.5 px-0.5">
@@ -1016,92 +1016,84 @@ function UserDashboard() {
                 </Button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 @[460px]:grid-cols-2 gap-2 lg:max-h-[540px] lg:overflow-y-auto lg:pr-1 content-start">
-                {filteredForwards.map(forward => {
-                  const inLabel = formatInAddress(forward.inIp, forward.inPort);
-                  const outLabel = formatRemoteAddress(forward.remoteAddr);
-                  const multiIn = hasMultipleIps(forward.inIp);
-                  const multiOut = hasMultipleRemoteAddresses(forward.remoteAddr);
-                  const upText = formatFlow(forward.inFlow || 0);
-                  const downText = formatFlow(forward.outFlow || 0);
-                  const billText = formatFlow(calculateForwardBillingFlow(forward));
+              <div className="@container w-full lg:max-h-[540px] lg:overflow-y-auto lg:pr-0.5">
+                <div className="grid grid-cols-1 @[420px]:grid-cols-2 @[560px]:grid-cols-3 @[700px]:grid-cols-4 gap-2 content-start">
+                  {filteredForwards.map(forward => {
+                    const inLabel = formatInAddress(forward.inIp, forward.inPort);
+                    const outLabel = formatRemoteAddress(forward.remoteAddr);
+                    const multiIn = hasMultipleIps(forward.inIp);
+                    const multiOut = hasMultipleRemoteAddresses(forward.remoteAddr);
+                    const upText = formatFlow(forward.inFlow || 0);
+                    const downText = formatFlow(forward.outFlow || 0);
+                    const billText = formatFlow(calculateForwardBillingFlow(forward));
 
-                  return (
-                    <div key={forward.id} className="fz-subcard p-2.5 flex flex-col justify-between gap-1.5 min-w-0">
-                      <div className="space-y-1.5 min-w-0">
-                        {/* 标题行：转发名称 + 所属隧道标签 */}
-                        <div className="flex items-center justify-between gap-1.5 min-w-0">
-                          <h4 className="font-semibold text-foreground text-[13px] leading-tight truncate" title={forward.name}>
-                            {forward.name}
-                          </h4>
-                          {effectiveTunnelId === null && forward.tunnelName && (
-                            <span className="fz-cell px-1.5 py-0.5 text-[10px] leading-none text-default-500 truncate max-w-[96px] flex-shrink-0">
-                              {forward.tunnelName}
-                            </span>
-                          )}
+                    return (
+                      <div key={forward.id} className="fz-subcard p-2 flex flex-col justify-between gap-1.5 min-w-0">
+                        <div className="space-y-1 min-w-0">
+                          {/* 标题行：转发名称 + 所属隧道标签 */}
+                          <div className="flex items-center justify-between gap-1 min-w-0">
+                            <h4 className="font-semibold text-foreground text-xs leading-tight truncate" title={forward.name}>
+                              {forward.name}
+                            </h4>
+                            {effectiveTunnelId === null && forward.tunnelName && (
+                              <span className="fz-cell px-1 py-0.5 text-[10px] leading-none text-default-500 truncate max-w-[68px] flex-shrink-0">
+                                {forward.tunnelName}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* 入口 / 目标地址（紧凑无留白，点击即复制或弹窗查看多地址） */}
+                          <div className="space-y-1">
+                            <button
+                              type="button"
+                              onClick={() => showAddressModal(forward.inIp, forward.inPort, '入口地址')}
+                              title={multiIn ? '点击查看全部入口地址' : `点击复制 ${inLabel}`}
+                              className="w-full h-[22px] flex items-center gap-1 px-1.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer text-left min-w-0"
+                            >
+                              <span className="text-[10px] font-semibold leading-none opacity-80 flex-shrink-0">入</span>
+                              <code className="font-mono text-[10.5px] leading-none truncate flex-1 min-w-0">
+                                {inLabel || '-'}
+                              </code>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={() => showRemoteAddressModal(forward.remoteAddr, '目标地址')}
+                              title={multiOut ? '点击查看全部目标地址' : `点击复制 ${outLabel}`}
+                              className="w-full h-[22px] flex items-center gap-1 px-1.5 rounded bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 transition-colors cursor-pointer text-left min-w-0"
+                            >
+                              <span className="text-[10px] font-semibold leading-none opacity-80 flex-shrink-0">出</span>
+                              <code className="font-mono text-[10.5px] leading-none truncate flex-1 min-w-0">
+                                {outLabel || '-'}
+                              </code>
+                            </button>
+                          </div>
                         </div>
 
-                        {/* 入口 / 目标地址（精简高度，点击复制或弹窗查看全部） */}
-                        <div className="space-y-1">
-                          <button
-                            type="button"
-                            onClick={() => showAddressModal(forward.inIp, forward.inPort, '入口地址')}
-                            title={multiIn ? '点击查看全部入口地址' : `点击复制 ${inLabel}`}
-                            className="w-full h-6 flex items-center gap-1.5 px-1.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer text-left min-w-0"
-                          >
-                            <span className="text-[10px] font-semibold leading-none px-1 py-0.5 rounded bg-emerald-500/15 flex-shrink-0">
-                              入
+                        {/* 双行紧凑流量栏：窄卡下也能完整展示 .XX GB 不截断 */}
+                        <div
+                          className="pt-1.5 border-t border-[var(--fz-hairline)] space-y-1 text-[10.5px] leading-none tabular-nums"
+                          title={`上传 ${upText} · 下载 ${downText} · 计费 ${billText}`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                              <span className="text-default-400">↑</span>
+                              <span className="font-semibold text-emerald-600 dark:text-emerald-400">{upText}</span>
                             </span>
-                            <code className="font-mono text-[11px] leading-none truncate flex-1 min-w-0">
-                              {inLabel || '-'}
-                            </code>
-                            <svg className="w-3 h-3 opacity-55 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-                              <rect width="13" height="13" x="9" y="9" rx="2" />
-                              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                            </svg>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => showRemoteAddressModal(forward.remoteAddr, '目标地址')}
-                            title={multiOut ? '点击查看全部目标地址' : `点击复制 ${outLabel}`}
-                            className="w-full h-6 flex items-center gap-1.5 px-1.5 rounded bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 transition-colors cursor-pointer text-left min-w-0"
-                          >
-                            <span className="text-[10px] font-semibold leading-none px-1 py-0.5 rounded bg-blue-500/15 flex-shrink-0">
-                              出
+                            <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                              <span className="text-default-400">↓</span>
+                              <span className="font-semibold text-amber-600 dark:text-amber-400">{downText}</span>
                             </span>
-                            <code className="font-mono text-[11px] leading-none truncate flex-1 min-w-0">
-                              {outLabel || '-'}
-                            </code>
-                            <svg className="w-3 h-3 opacity-55 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-                              <rect width="13" height="13" x="9" y="9" rx="2" />
-                              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                            </svg>
-                          </button>
+                          </div>
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-default-500">计费</span>
+                            <span className="font-semibold text-primary whitespace-nowrap">{billText}</span>
+                          </div>
                         </div>
                       </div>
-
-                      {/* 单行精简流量栏：完整保留 .XX GB，紧凑无遮挡 */}
-                      <div
-                        className="pt-1.5 border-t border-[var(--fz-hairline)] flex items-center justify-between gap-1.5 text-[11px] leading-none tabular-nums"
-                        title={`上传 ${upText} · 下载 ${downText} · 计费 ${billText}`}
-                      >
-                        <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
-                          <span className="text-default-400">↑</span>
-                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">{upText}</span>
-                        </span>
-                        <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
-                          <span className="text-default-400">↓</span>
-                          <span className="font-semibold text-amber-600 dark:text-amber-400">{downText}</span>
-                        </span>
-                        <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
-                          <span className="text-default-400">计</span>
-                          <span className="font-semibold text-primary">{billText}</span>
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
             )}
           </CardBody>
