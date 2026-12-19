@@ -1,12 +1,13 @@
 import { Card, CardBody, CardHeader } from "@heroui/card";
+import { Divider } from "@heroui/divider";
 import { Button } from "@heroui/button";
 import { Modal, ModalContent, ModalHeader, ModalBody } from "@heroui/modal";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import toast from 'react-hot-toast';
-import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
-
+import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 
 import { getUserPackageInfo } from "@/api";
+import { CompactSearchInput } from "@/components/compact-search-input";
 import AdminOverview from "@/pages/admin-overview";
 
 interface UserInfo {
@@ -14,7 +15,7 @@ interface UserInfo {
   inFlow: number;
   outFlow: number;
   num: number;
-  expTime?: string;
+  expTime?: string | number;
   flowResetTime?: number;
 }
 
@@ -26,7 +27,7 @@ interface UserTunnel {
   inFlow: number;
   outFlow: number;
   num: number;
-  expTime?: string;
+  expTime?: string | number;
   flowResetTime?: number;
   tunnelFlow: number;
 }
@@ -58,9 +59,13 @@ interface StatisticsFlow {
   time: string;
 }
 
-// 管理员看数据总览，普通用户保持原来的首页
+// 管理员看数据总览，普通用户看个人首页
 export default function DashboardPage() {
-  return localStorage.getItem('admin') === 'true' ? <AdminOverview /> : <UserDashboard />;
+  const isAdmin =
+    localStorage.getItem('admin') !== null
+      ? localStorage.getItem('admin') === 'true'
+      : parseInt(localStorage.getItem('role_id') || '1', 10) === 0;
+  return isAdmin ? <AdminOverview /> : <UserDashboard />;
 }
 
 function UserDashboard() {
@@ -70,116 +75,91 @@ function UserDashboard() {
   const [userTunnels, setUserTunnels] = useState<UserTunnel[]>([]);
   const [forwardList, setForwardList] = useState<Forward[]>([]);
   const [statisticsFlows, setStatisticsFlows] = useState<StatisticsFlow[]>([]);
-  const [flowSummary, setFlowSummary] = useState({ todayFlow: 0, weekFlow: 0, monthFlow: 0 });
-  const [isAdmin, setIsAdmin] = useState(false);
-  
+  const [flowSummary, setFlowSummary] = useState({ todayFlow: 0, monthFlow: 0 });
+  const [selectedTunnelId, setSelectedTunnelId] = useState<number | null>(null);
+  const [forwardSearch, setForwardSearch] = useState('');
+
   const [addressModalOpen, setAddressModalOpen] = useState(false);
   const [addressModalTitle, setAddressModalTitle] = useState('');
   const [addressList, setAddressList] = useState<AddressItem[]>([]);
 
   // 检查有效期通知
-  const checkExpirationNotifications = (userInfo: UserInfo, tunnels: UserTunnel[]) => {
-    // 避免重复通知，检查是否已经显示过
-    const notificationKey = `expiration-${userInfo.expTime}-${tunnels.map(t => t.expTime).join(',')}`;
+  const checkExpirationNotifications = (info: UserInfo, tunnels: UserTunnel[]) => {
+    if (!info) return;
+    const notificationKey = `expiration-${info.expTime}-${tunnels.map(t => t.expTime).join(',')}`;
     const lastNotified = localStorage.getItem('lastNotified');
-    
-    if (lastNotified === notificationKey) {
-      return; // 已经通知过，不重复显示
-    }
-    
+    if (lastNotified === notificationKey) return;
+
     let hasNotification = false;
-    
-    // 检查主账户有效期
-    if (userInfo.expTime) {
-      const expDate = new Date(userInfo.expTime);
+
+    if (info.expTime) {
+      const expDate = new Date(info.expTime);
       const now = new Date();
-      
-      if (!isNaN(expDate.getTime()) && expDate > now) {
-        const diffTime = expDate.getTime() - now.getTime();
-        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-        
+      if (!isNaN(expDate.getTime())) {
+        const diffDays = Math.ceil((expDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
         if (diffDays <= 7 && diffDays > 0) {
           hasNotification = true;
-          if (diffDays === 1) {
-            toast('账户将于明天过期，请及时续费', { 
-              icon: '⚠️',
-              duration: 6000,
-              style: { background: '#f59e0b', color: '#fff' }
-            });
-          } else {
-            toast(`账户将于${diffDays}天后过期，请及时续费`, { 
-              icon: '⚠️',
-              duration: 6000,
-              style: { background: '#f59e0b', color: '#fff' }
-            });
-          }
+          toast(diffDays === 1 ? '账户将于明天过期，请及时续费' : `账户将于${diffDays}天后过期，请及时续费`, {
+            icon: '⚠️',
+            duration: 6000,
+            style: { background: '#f59e0b', color: '#fff' },
+          });
         } else if (diffDays <= 0) {
           hasNotification = true;
-          toast('账户已过期，请立即续费', { 
+          toast('账户已过期，请立即续费', {
             icon: '⚠️',
             duration: 8000,
-            style: { background: '#ef4444', color: '#fff' }
+            style: { background: '#ef4444', color: '#fff' },
           });
         }
       }
     }
-    
-    // 检查隧道有效期
+
     tunnels.forEach(tunnel => {
       if (tunnel.expTime) {
         const expDate = new Date(tunnel.expTime);
         const now = new Date();
-        
-        if (!isNaN(expDate.getTime()) && expDate > now) {
-          const diffTime = expDate.getTime() - now.getTime();
-          const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-          
+        if (!isNaN(expDate.getTime())) {
+          const diffDays = Math.ceil((expDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
           if (diffDays <= 7 && diffDays > 0) {
             hasNotification = true;
-            if (diffDays === 1) {
-              toast(`隧道"${tunnel.tunnelName}"将于明天过期`, { 
+            toast(
+              diffDays === 1
+                ? `隧道"${tunnel.tunnelName}"将于明天过期`
+                : `隧道"${tunnel.tunnelName}"将于${diffDays}天后过期`,
+              {
                 icon: '⚠️',
                 duration: 5000,
-                style: { background: '#f59e0b', color: '#fff' }
-              });
-            } else {
-              toast(`隧道"${tunnel.tunnelName}"将于${diffDays}天后过期`, { 
-                icon: '⚠️',
-                duration: 5000,
-                style: { background: '#f59e0b', color: '#fff' }
-              });
-            }
+                style: { background: '#f59e0b', color: '#fff' },
+              },
+            );
           } else if (diffDays <= 0) {
             hasNotification = true;
-            toast(`隧道"${tunnel.tunnelName}"已过期`, { 
+            toast(`隧道"${tunnel.tunnelName}"已过期`, {
               icon: '⚠️',
               duration: 6000,
-              style: { background: '#ef4444', color: '#fff' }
+              style: { background: '#ef4444', color: '#fff' },
             });
           }
         }
       }
     });
-    
-    // 如果显示了通知，记录防止重复
+
     if (hasNotification) {
       localStorage.setItem('lastNotified', notificationKey);
     }
   };
 
   useEffect(() => {
-    // 重置状态并加载数据，防止页面切换时显示旧数据
     setLoading(true);
     setUserInfo({} as UserInfo);
     setUserTunnels([]);
     setForwardList([]);
     setStatisticsFlows([]);
-    setFlowSummary({ todayFlow: 0, weekFlow: 0, monthFlow: 0 });
-    
-    // 检查用户是否是管理员
-    const adminStatus = localStorage.getItem('admin');
-    setIsAdmin(adminStatus === 'true');
-    
+    setFlowSummary({ todayFlow: 0, monthFlow: 0 });
+    setSelectedTunnelId(null);
+    setForwardSearch('');
+
     loadPackageData(false);
     localStorage.setItem('e', '/dashboard');
     const timer = setInterval(() => loadPackageData(true), 60000);
@@ -199,11 +179,9 @@ function UserDashboard() {
         setStatisticsFlows(data.statisticsFlows || []);
         setFlowSummary({
           todayFlow: Number(data.todayFlow) || 0,
-          weekFlow: Number(data.weekFlow) || 0,
           monthFlow: Number(data.monthFlow) || 0,
         });
-        
-        // 检查有效期并显示通知
+
         if (!quiet) {
           checkExpirationNotifications(data.userInfo, data.tunnelPermissions || []);
         }
@@ -221,6 +199,8 @@ function UserDashboard() {
 
   const UNLIMITED_FLOW_GB = 99000;
   const isUnlimitedFlow = (gb?: number) => !gb || gb >= UNLIMITED_FLOW_GB;
+  const isUnlimitedForward = (num?: number) => num === 99999;
+
   const formatUsedPct = (pct: number): string => {
     if (pct <= 0) return '0%';
     if (pct < 0.01) return '<0.01%';
@@ -229,335 +209,267 @@ function UserDashboard() {
   };
 
   const formatFlow = (value: number, unit: string = 'bytes'): string => {
-    // ≥ 99T（含 99999 GB）表示无限制
     if (unit === 'gb') {
       if (isUnlimitedFlow(value)) return '无限制';
       if (value >= 1024 && value % 1024 === 0) return `${value / 1024} TB`;
       return `${value} GB`;
     }
     if (!value || value <= 0) return '0 B';
-    if (value < 1024) return value + ' B';
-    if (value < 1024 * 1024) return (value / 1024).toFixed(2) + ' KB';
-    if (value < 1024 * 1024 * 1024) return (value / (1024 * 1024)).toFixed(2) + ' MB';
-    if (value < 1024 ** 4) return (value / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
-    return (value / (1024 ** 4)).toFixed(2) + ' TB';
+    if (value < 1024) return `${value} B`;
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(2)} KB`;
+    if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(2)} MB`;
+    if (value < 1024 ** 4) return `${(value / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    return `${(value / (1024 ** 4)).toFixed(2)} TB`;
   };
 
   const formatNumber = (value: number): string => {
-    // 99999 表示无限制
-    if (value === 99999) {
-      return '无限制';
-    }
+    if (isUnlimitedForward(value)) return '无限制';
     return value.toString();
   };
 
-  // 处理24小时流量统计数据
-  const processFlowChartData = () => {
-    // 生成最近24小时的时间数组（从当前小时往前推24小时）
+  const axisFlow = (value: number): string => {
+    if (value === 0) return '0';
+    if (value < 1024) return `${value}B`;
+    if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)}K`;
+    if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)}M`;
+    return `${(value / (1024 * 1024 * 1024)).toFixed(1)}G`;
+  };
+
+  // 处理 24 小时流量统计数据
+  const chartData = useMemo(() => {
     const now = new Date();
     const hours: string[] = [];
     for (let i = 23; i >= 0; i--) {
       const time = new Date(now.getTime() - i * 60 * 60 * 1000);
-      const hourString = time.getHours().toString().padStart(2, '0') + ':00';
-      hours.push(hourString);
+      hours.push(time.getHours().toString().padStart(2, '0') + ':00');
     }
-
-    // 创建数据映射
     const flowMap = new Map<string, number>();
     statisticsFlows.forEach(item => {
       flowMap.set(item.time, item.flow || 0);
     });
-
-    // 生成图表数据，没有数据的小时显示为0
     return hours.map(hour => ({
       time: hour,
       flow: flowMap.get(hour) || 0,
-      // 格式化显示用的流量值
-      formattedFlow: formatFlow(flowMap.get(hour) || 0)
     }));
-  };
+  }, [statisticsFlows]);
 
+  const peakFlow = useMemo(
+    () => chartData.reduce((mx, item) => (item.flow > mx ? item.flow : mx), 0),
+    [chartData],
+  );
 
-  const getExpStatus = (expTime?: string) => {
-    if (!expTime) return { 
-      color: 'text-green-600 dark:text-green-400', 
-      bg: 'bg-green-50 dark:bg-green-500/10 border-green-200 dark:border-green-500/20',
-      text: '永久' 
-    };
-
+  const getExpStatus = (expTime?: string | number) => {
+    if (!expTime) {
+      return {
+        color: 'text-emerald-600 dark:text-emerald-400',
+        bg: 'bg-emerald-500/10 border-emerald-500/20',
+        text: '永久',
+      };
+    }
     const now = new Date();
     const expDate = new Date(expTime);
-
     if (isNaN(expDate.getTime())) {
-      return { 
-        color: 'text-gray-600 dark:text-gray-400', 
-        bg: 'bg-gray-50 dark:bg-black/10 border-gray-200 dark:border-gray-500/20',
-        text: '无效' 
+      return {
+        color: 'text-default-500',
+        bg: 'bg-default-100 border-default-200',
+        text: '无效',
       };
     }
-
     if (expDate < now) {
-      return { 
-        color: 'text-red-600 dark:text-red-400', 
-        bg: 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20',
-        text: '已过期' 
+      return {
+        color: 'text-red-600 dark:text-red-400',
+        bg: 'bg-red-500/10 border-red-500/25',
+        text: '已过期',
       };
     }
-
-    const diffTime = expDate.getTime() - now.getTime();
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
-
+    const diffDays = Math.ceil((expDate.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
     if (diffDays <= 7) {
-      return { 
-        color: 'text-red-600 dark:text-red-400', 
-        bg: 'bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20',
-        text: `${diffDays}天后过期` 
-      };
-    } else if (diffDays <= 30) {
-      return { 
-        color: 'text-orange-600 dark:text-orange-400', 
-        bg: 'bg-orange-50 dark:bg-orange-500/10 border-orange-200 dark:border-orange-500/20',
-        text: `${diffDays}天后过期` 
-      };
-    } else {
-      return { 
-        color: 'text-green-600 dark:text-green-400', 
-        bg: 'bg-green-50 dark:bg-green-500/10 border-green-200 dark:border-green-500/20',
-        text: `${diffDays}天后过期` 
+      return {
+        color: 'text-red-600 dark:text-red-400',
+        bg: 'bg-red-500/10 border-red-500/25',
+        text: `剩${diffDays}天`,
       };
     }
-  };
-
-  const calculateUserTotalUsedFlow = (): number => {
-    // 后端已按计费类型处理流量，前端直接使用入站+出站总和
-    return (userInfo.inFlow || 0) + (userInfo.outFlow || 0);
-  };
-
-  const calculateUsagePercentage = (type: 'flow' | 'forwards'): number => {
-    if (type === 'flow') {
-      const totalUsed = calculateUserTotalUsedFlow();
-      const totalLimit = (userInfo.flow || 0) * 1024 * 1024 * 1024;
-      // 无限制时返回0%
-      if (isUnlimitedFlow(userInfo.flow)) return 0;
-      return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
-    } else if (type === 'forwards') {
-      const totalUsed = forwardList.length;
-      const totalLimit = userInfo.num || 0;
-      // 无限制时返回0%
-      if (userInfo.num === 99999) return 0;
-      return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
+    if (diffDays <= 30) {
+      return {
+        color: 'text-amber-600 dark:text-amber-400',
+        bg: 'bg-amber-500/12 border-amber-500/25',
+        text: `剩${diffDays}天`,
+      };
     }
-    return 0;
+    return {
+      color: 'text-emerald-600 dark:text-emerald-400',
+      bg: 'bg-emerald-500/10 border-emerald-500/20',
+      text: `剩${diffDays}天`,
+    };
   };
 
-  const getUsageColor = (percentage: number) => {
-    if (percentage >= 90) return 'bg-red-500 dark:bg-red-600';
-    if (percentage >= 70) return 'bg-orange-500 dark:bg-orange-600';
-    return 'bg-blue-500 dark:bg-blue-600';
-  };
+  const totalUsedFlow = (userInfo.inFlow || 0) + (userInfo.outFlow || 0);
+  const flowUnlimited = isUnlimitedFlow(userInfo.flow);
+  const flowPct = flowUnlimited
+    ? 0
+    : userInfo.flow > 0
+      ? Math.min((totalUsedFlow / (userInfo.flow * 1024 * 1024 * 1024)) * 100, 100)
+      : 0;
 
-  const renderProgressBar = (percentage: number, size: 'sm' | 'md' = 'md', isUnlimited: boolean = false) => {
-    const height = size === 'sm' ? 'h-1.5' : 'h-2';
-    
-    if (isUnlimited) {
-      return (
-        <div className="w-full">
-          <div className={`w-full bg-gradient-to-r from-blue-200 to-purple-200 dark:from-blue-500/30 dark:to-purple-500/30 rounded-full ${height}`}>
-            <div className={`${height} bg-gradient-to-r from-blue-500 to-purple-500 rounded-full w-full opacity-60`}></div>
-          </div>
-        </div>
-      );
-    }
-    
+  const forwardUnlimited = isUnlimitedForward(userInfo.num);
+  const forwardLimit = userInfo.num || 0;
+  const forwardPct = forwardUnlimited
+    ? 0
+    : forwardLimit > 0
+      ? Math.min((forwardList.length / forwardLimit) * 100, 100)
+      : 0;
+
+  const renderProgressBar = (percentage: number, isUnlimited = false) => {
+    const barColor = isUnlimited
+      ? 'var(--fz-green)'
+      : percentage >= 90
+        ? 'var(--fz-red)'
+        : percentage >= 75
+          ? 'var(--fz-orange)'
+          : 'var(--fz-accent)';
+
     return (
-      <div className="w-full">
-        <div className={`w-full bg-gray-200 dark:bg-gray-800 rounded-full ${height}`}>
-          <div 
-            className={`${height} rounded-full transition-all duration-300 ${getUsageColor(percentage)}`}
-            style={{ width: `${Math.min(percentage, 100)}%` }}
-          ></div>
-        </div>
+      <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--fz-fill)' }}>
+        <div
+          className="h-full rounded-full transition-all duration-300"
+          style={{
+            width: `${isUnlimited ? 100 : Math.min(percentage, 100)}%`,
+            background: barColor,
+          }}
+        />
       </div>
     );
   };
 
   const calculateTunnelUsedFlow = (tunnel: UserTunnel): number => {
     if (!tunnel) return 0;
-    const inFlow = tunnel.inFlow || 0;
-    const outFlow = tunnel.outFlow || 0;
-    // 后端已按计费类型处理流量，前端直接使用入站+出站总和
-    return inFlow + outFlow;
+    return (tunnel.inFlow || 0) + (tunnel.outFlow || 0);
   };
 
   const calculateTunnelFlowPercentage = (tunnel: UserTunnel): number => {
-    const totalUsed = calculateTunnelUsedFlow(tunnel);
-    const totalLimit = (tunnel.flow || 0) * 1024 * 1024 * 1024;
-    // 无限制时返回0%
     if (isUnlimitedFlow(tunnel.flow)) return 0;
-    return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
+    const totalLimit = (tunnel.flow || 0) * 1024 * 1024 * 1024;
+    return totalLimit > 0 ? Math.min((calculateTunnelUsedFlow(tunnel) / totalLimit) * 100, 100) : 0;
   };
 
-  const getTunnelUsedForwards = (tunnelId: number): number => {
-    return forwardList.filter(forward => forward.tunnelId === tunnelId).length;
-  };
+  const forwardCountByTunnel = useMemo(() => {
+    const m = new Map<number, number>();
+    forwardList.forEach(f => {
+      m.set(f.tunnelId, (m.get(f.tunnelId) || 0) + 1);
+    });
+    return m;
+  }, [forwardList]);
+
+  const getTunnelUsedForwards = (tunnelId: number): number => forwardCountByTunnel.get(tunnelId) || 0;
 
   const calculateTunnelForwardPercentage = (tunnel: UserTunnel): number => {
-    const totalUsed = getTunnelUsedForwards(tunnel.tunnelId);
+    if (isUnlimitedForward(tunnel.num)) return 0;
     const totalLimit = tunnel.num || 0;
-    // 无限制时返回0%
-    if (tunnel.num === 99999) return 0;
-    return totalLimit > 0 ? Math.min((totalUsed / totalLimit) * 100, 100) : 0;
+    return totalLimit > 0 ? Math.min((getTunnelUsedForwards(tunnel.tunnelId) / totalLimit) * 100, 100) : 0;
   };
 
   const formatResetTime = (resetDay?: number): string => {
     if (resetDay === undefined || resetDay === null) return '';
     if (resetDay === 0) return '不重置';
-    
+
     const now = new Date();
     const currentDay = now.getDate();
-    
-    let daysUntilReset;
+
+    let daysUntilReset: number;
     if (resetDay > currentDay) {
       daysUntilReset = resetDay - currentDay;
     } else if (resetDay < currentDay) {
       const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, resetDay);
-      const diffTime = nextMonth.getTime() - now.getTime();
-      daysUntilReset = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+      daysUntilReset = Math.ceil((nextMonth.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
     } else {
       daysUntilReset = 0;
     }
-    
-    if (daysUntilReset === 0) {
-      return '今日重置';
-    } else if (daysUntilReset === 1) {
-      return '明日重置';
-    } else {
-      return `${daysUntilReset}天后重置`;
-    }
+
+    if (daysUntilReset === 0) return '今日重置';
+    if (daysUntilReset === 1) return '明日重置';
+    return `${daysUntilReset}天后重置`;
   };
 
-  const groupedForwards = () => {
-    const groups: { [key: string]: { tunnelName: string; forwards: Forward[] } } = {};
-    forwardList.forEach(forward => {
-      const tunnelName = forward.tunnelName || '未知隧道';
-      if (!groups[tunnelName]) {
-        groups[tunnelName] = {
-          tunnelName,
-          forwards: []
-        };
-      }
-      groups[tunnelName].forwards.push(forward);
+  // 当前有效选中的隧道 ID（若该隧道已不存在则自动回退到全部）
+  const effectiveTunnelId = useMemo(() => {
+    if (selectedTunnelId === null) return null;
+    return userTunnels.some(t => t.tunnelId === selectedTunnelId) ? selectedTunnelId : null;
+  }, [selectedTunnelId, userTunnels]);
+
+  const selectedTunnel = useMemo(
+    () => (effectiveTunnelId === null ? null : userTunnels.find(t => t.tunnelId === effectiveTunnelId) || null),
+    [effectiveTunnelId, userTunnels],
+  );
+
+  // 右侧「转发配置」联动筛选结果（支持按隧道筛选 + 关键词搜索）
+  const filteredForwards = useMemo(() => {
+    const q = forwardSearch.trim().toLowerCase();
+    return forwardList.filter(f => {
+      if (effectiveTunnelId !== null && f.tunnelId !== effectiveTunnelId) return false;
+      if (!q) return true;
+      return (
+        (f.name || '').toLowerCase().includes(q) ||
+        (f.tunnelName || '').toLowerCase().includes(q) ||
+        (f.inIp || '').toLowerCase().includes(q) ||
+        String(f.inPort || '').includes(q) ||
+        (f.remoteAddr || '').toLowerCase().includes(q)
+      );
     });
-    return Object.values(groups);
-  };
+  }, [forwardList, effectiveTunnelId, forwardSearch]);
 
   const formatInAddress = (ipString: string, port: number): string => {
     if (!ipString) return '';
-    
-    const items = ipString.split(',').map(item => item.trim()).filter(item => item);
+    const items = ipString.split(',').map(item => item.trim()).filter(Boolean);
     if (items.length === 0) return '';
-    
-    // 检查第一项是否已经包含端口（格式：IP:端口）
+
     const firstItem = items[0];
-    const hasPort = /:\d+$/.test(firstItem);
-    
-    if (hasPort) {
-      // inIp 已经包含完整的 IP:Port 组合
-      if (items.length === 1) {
-        return items[0];
-      }
-      return `${items[0]} (+${items.length - 1}个)`;
+    if (/:\d+$/.test(firstItem)) {
+      return items.length === 1 ? firstItem : `${firstItem} (+${items.length - 1})`;
     }
-    
-    // inIp 只包含IP，需要添加端口（兼容旧数据）
     if (!port) return '';
-    
-    if (items.length === 1) {
-      const ip = items[0];
-      if (ip.includes(':') && !ip.startsWith('[')) {
-        return `[${ip}]:${port}`;
-      } else {
-        return `${ip}:${port}`;
-      }
-    }
-    
-    const firstIp = items[0];
-    let formattedFirstIp;
-    if (firstIp.includes(':') && !firstIp.startsWith('[')) {
-      formattedFirstIp = `[${firstIp}]`;
-    } else {
-      formattedFirstIp = firstIp;
-    }
-    
-    return `${formattedFirstIp}:${port} (+${items.length - 1}个)`;
+
+    const fmtHost = firstItem.includes(':') && !firstItem.startsWith('[') ? `[${firstItem}]` : firstItem;
+    return items.length === 1 ? `${fmtHost}:${port}` : `${fmtHost}:${port} (+${items.length - 1})`;
   };
 
   const formatRemoteAddress = (remoteAddr: string): string => {
     if (!remoteAddr) return '';
-    
-    const addresses = remoteAddr.split(',').map(addr => addr.trim()).filter(addr => addr);
-    
+    const addresses = remoteAddr.split(',').map(addr => addr.trim()).filter(Boolean);
     if (addresses.length === 0) return '';
-    
-    if (addresses.length === 1) {
-      return addresses[0];
-    }
-    
-    return `${addresses[0]} (+${addresses.length - 1})`;
+    return addresses.length === 1 ? addresses[0] : `${addresses[0]} (+${addresses.length - 1})`;
   };
 
   const hasMultipleIps = (ipString: string): boolean => {
     if (!ipString) return false;
-    const ips = ipString.split(',').map(ip => ip.trim()).filter(ip => ip);
-    return ips.length > 1;
+    return ipString.split(',').map(ip => ip.trim()).filter(Boolean).length > 1;
   };
 
   const hasMultipleRemoteAddresses = (remoteAddr: string): boolean => {
     if (!remoteAddr) return false;
-    const addresses = remoteAddr.split(',').map(addr => addr.trim()).filter(addr => addr);
-    return addresses.length > 1;
+    return remoteAddr.split(',').map(addr => addr.trim()).filter(Boolean).length > 1;
   };
 
   const showAddressModal = (ipString: string, port: number, title: string) => {
     if (!ipString) return;
-    
-    const items = ipString.split(',').map(item => item.trim()).filter(item => item);
-    
-    if (items.length <= 1) {
+    const items = ipString.split(',').map(item => item.trim()).filter(Boolean);
+    if (items.length === 0) return;
+
+    if (items.length === 1) {
       copyToClipboard(formatInAddress(ipString, port));
       return;
     }
-    
-    // 检查是否已经包含端口
+
     const hasPort = /:\d+$/.test(items[0]);
-    
-    let formattedList;
-    if (hasPort) {
-      // 已经包含完整的 IP:Port 组合，直接使用
-      formattedList = items.map((item, index) => ({
-        id: index,
-        ip: item,
-        address: item,
-        copying: false
-      }));
-    } else {
-      // 只包含IP，需要添加端口
-      formattedList = items.map((ip, index) => {
-        let formattedAddress;
-        if (ip.includes(':') && !ip.startsWith('[')) {
-          formattedAddress = `[${ip}]:${port}`;
-        } else {
-          formattedAddress = `${ip}:${port}`;
-        }
-        return {
+    const formattedList = hasPort
+      ? items.map((item, index) => ({ id: index, ip: item, address: item, copying: false }))
+      : items.map((ip, index) => ({
           id: index,
-          ip: ip,
-          address: formattedAddress,
-          copying: false
-        };
-      });
-    }
-    
+          ip,
+          address: ip.includes(':') && !ip.startsWith('[') ? `[${ip}]:${port}` : `${ip}:${port}`,
+          copying: false,
+        }));
+
     setAddressList(formattedList);
     setAddressModalTitle(`${title} (${items.length}个)`);
     setAddressModalOpen(true);
@@ -565,24 +477,15 @@ function UserDashboard() {
 
   const showRemoteAddressModal = (remoteAddr: string, title: string) => {
     if (!remoteAddr) return;
-    
-    const addresses = remoteAddr.split(',').map(addr => addr.trim()).filter(addr => addr);
-    
-    if (addresses.length <= 1) {
-              copyToClipboard(remoteAddr);
+    const addresses = remoteAddr.split(',').map(addr => addr.trim()).filter(Boolean);
+    if (addresses.length === 0) return;
+
+    if (addresses.length === 1) {
+      copyToClipboard(addresses[0]);
       return;
     }
-    
-    const formattedList = addresses.map((address, index) => {
-      return {
-        id: index,
-        ip: address,
-        address: address,
-        copying: false
-      };
-    });
-    
-    setAddressList(formattedList);
+
+    setAddressList(addresses.map((address, index) => ({ id: index, ip: address, address, copying: false })));
     setAddressModalTitle(`${title} (${addresses.length}个)`);
     setAddressModalOpen(true);
   };
@@ -590,500 +493,656 @@ function UserDashboard() {
   const copyToClipboard = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      toast.success(`已复制`);
-    } catch (error) {
+      toast.success('已复制');
+    } catch {
       toast.error('复制失败');
     }
   };
 
   const copyAddress = async (addressItem: AddressItem) => {
     try {
-      setAddressList(prev => prev.map(item => 
-        item.id === addressItem.id ? { ...item, copying: true } : item
-      ));
+      setAddressList(prev => prev.map(item => (item.id === addressItem.id ? { ...item, copying: true } : item)));
       await copyToClipboard(addressItem.address);
-    } catch (error) {
-      toast.error('复制失败');
     } finally {
-      setAddressList(prev => prev.map(item => 
-        item.id === addressItem.id ? { ...item, copying: false } : item
-      ));
+      setAddressList(prev => prev.map(item => (item.id === addressItem.id ? { ...item, copying: false } : item)));
     }
   };
 
   const copyAllAddresses = async () => {
     if (addressList.length === 0) return;
-    const allAddresses = addressList.map(item => item.address).join('\n');
-    await copyToClipboard(allAddresses);
+    await copyToClipboard(addressList.map(item => item.address).join('\n'));
   };
 
   const calculateForwardBillingFlow = (forward: Forward): number => {
     if (!forward) return 0;
-    
-    const inFlow = forward.inFlow || 0;
-    const outFlow = forward.outFlow || 0;
-    
-    // 后端已按计费类型处理流量，前端直接使用入站+出站总和
-    return inFlow + outFlow;
+    return (forward.inFlow || 0) + (forward.outFlow || 0);
   };
 
-      if (loading) {
-      return (
-        
-          <div className="px-3 lg:px-6 flex-grow pt-2 lg:pt-4">
-            <div className="flex items-center justify-center h-64">
-              <div className="flex items-center gap-3">
-                <div className="animate-spin h-5 w-5 border-2 border-gray-200 dark:border-gray-700 border-t-gray-600 dark:border-t-gray-300 rounded-full"></div>
-                <span className="text-default-600">正在加载数据...</span>
+  if (loading) {
+    return (
+      <div className="px-3 lg:px-6 flex-grow pt-2 lg:pt-4">
+        <div className="flex items-center justify-center h-64">
+          <div className="flex items-center gap-3">
+            <div className="animate-spin h-5 w-5 border-2 border-gray-200 dark:border-gray-700 border-t-gray-600 dark:border-t-gray-300 rounded-full" />
+            <span className="text-default-600">正在加载数据...</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="px-3 lg:px-6 py-2 lg:py-4 space-y-4">
+      {/* 顶部四模块：总使用量（含配额） / 转发用量（含配额） / 今日流量 / 本月流量 */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 lg:gap-4 items-stretch">
+        {/* 模块 1：总使用量（整合总流量 + 已用流量） */}
+        <Card className="fz-card h-full">
+          <CardBody className="p-3 lg:p-3.5 flex flex-col justify-between gap-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-default-500 truncate">总使用量</p>
+                <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-green)] flex-shrink-0">
+                  <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
+                    <path d="M5.2 8.6h2v7.9h-2zM2.7 8.6h7L6.2 4.2zM12.8 3.5h2v7.9h-2zM10.3 11.4h7l-3.5 4.4z" />
+                  </svg>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
+                <p
+                  className="text-base sm:text-lg lg:text-xl font-bold tabular-nums text-foreground leading-tight"
+                  title={formatFlow(totalUsedFlow)}
+                >
+                  {formatFlow(totalUsedFlow)}
+                </p>
+                <span className="text-[11px] text-default-500 tabular-nums whitespace-nowrap">
+                  / {formatFlow(userInfo.flow, 'gb')}
+                </span>
               </div>
             </div>
-          </div>
-        
-      );
-    }
-
-      return (
-      
-        <div className="px-3 lg:px-6 py-2 lg:py-4">
-
-                          {/* 响应式统计卡片 */}
-         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 lg:gap-4 mb-3 lg:mb-4">
-           <Card className="fz-card">
-             <CardBody className="p-3 lg:p-4">
-               <div className="flex flex-col space-y-2">
-                 <div className="flex items-center justify-between">
-                   <p className="text-xs lg:text-sm text-default-600 truncate">总流量</p>
-                   <div className="p-1.5 lg:p-2 bg-blue-100 dark:bg-blue-500/20 rounded-lg flex-shrink-0">
-                     <svg className="w-4 h-4 lg:w-5 lg:h-5 text-blue-600 dark:text-blue-400" fill="currentColor" viewBox="0 0 20 20">
-                       <path d="M3 4a1 1 0 011-1h12a1 1 0 011 1v2a1 1 0 01-1 1H4a1 1 0 01-1-1V4zM3 10a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H4a1 1 0 01-1-1v-6zM14 9a1 1 0 00-1 1v6a1 1 0 001 1h2a1 1 0 001-1v-6a1 1 0 00-1-1h-2z" />
-                     </svg>
-                   </div>
-                 </div>
-                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatFlow(userInfo.flow, 'gb')}</p>
-               </div>
-             </CardBody>
-           </Card>
-
-           <Card className="fz-card">
-             <CardBody className="p-3 lg:p-4">
-               <div className="flex flex-col space-y-2">
-                 <div className="flex items-center justify-between">
-                   <p className="text-xs lg:text-sm text-default-600 truncate">已用流量</p>
-                   <div className="p-1.5 lg:p-2 bg-green-100 dark:bg-green-500/20 rounded-lg flex-shrink-0">
-                     <svg className="w-4 h-4 lg:w-5 lg:h-5 text-green-600 dark:text-green-400" fill="currentColor" viewBox="0 0 20 20">
-                       <path fillRule="evenodd" d="M12 7a1 1 0 110-2h5a1 1 0 011 1v5a1 1 0 11-2 0V8.414l-4.293 4.293a1 1 0 01-1.414 0L8 10.414l-4.293 4.293a1 1 0 01-1.414-1.414l5-5a1 1 0 011.414 0L11 10.586 14.586 7H12z" clipRule="evenodd" />
-                     </svg>
-                   </div>
-                 </div>
-                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatFlow(calculateUserTotalUsedFlow())}</p>
-                 <div className="mt-1">
-                   {renderProgressBar(calculateUsagePercentage('flow'), 'sm', isUnlimitedFlow(userInfo.flow))}
-                   <div className="flex items-center justify-between mt-1">
-                     {!isUnlimitedFlow(userInfo.flow) ? (
-                       <p className="text-xs text-default-500 truncate">
-                         {formatUsedPct(calculateUsagePercentage('flow'))}
-                       </p>
-                     ) : <span />}
-                     {(userInfo.flowResetTime !== undefined && userInfo.flowResetTime !== null) && (
-                       <div className="text-xs text-default-500 flex items-center gap-1">
-                         <svg className="w-3 h-3" fill="currentColor" viewBox="0 0 20 20">
-                           <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z" clipRule="evenodd" />
-                         </svg>
-                         <span className="truncate">{formatResetTime(userInfo.flowResetTime)}</span>
-                       </div>
-                     )}
-                   </div>
-                 </div>
-               </div>
-             </CardBody>
-           </Card>
-
-           <Card className="fz-card">
-             <CardBody className="p-3 lg:p-4">
-               <div className="flex flex-col space-y-2">
-                 <div className="flex items-center justify-between">
-                   <p className="text-xs lg:text-sm text-default-600 truncate">转发配额</p>
-                   <div className="p-1.5 lg:p-2 bg-purple-100 dark:bg-purple-500/20 rounded-lg flex-shrink-0">
-                     <svg className="w-4 h-4 lg:w-5 lg:h-5 text-purple-600 dark:text-purple-400" fill="currentColor" viewBox="0 0 20 20">
-                       <path fillRule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z" clipRule="evenodd" />
-                     </svg>
-                   </div>
-                 </div>
-                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{formatNumber(userInfo.num || 0)}</p>
-               </div>
-             </CardBody>
-           </Card>
-
-           <Card className="fz-card">
-             <CardBody className="p-3 lg:p-4">
-               <div className="flex flex-col space-y-2">
-                 <div className="flex items-center justify-between">
-                   <p className="text-xs lg:text-sm text-default-600 truncate">已用转发</p>
-                   <div className="p-1.5 lg:p-2 bg-orange-100 dark:bg-orange-500/20 rounded-lg flex-shrink-0">
-                     <svg className="w-4 h-4 lg:w-5 lg:h-5 text-orange-600 dark:text-orange-400" fill="currentColor" viewBox="0 0 20 20">
-                       <path fillRule="evenodd" d="M12.586 4.586a2 2 0 112.828 2.828l-3 3a2 2 0 01-2.828 0 1 1 0 00-1.414 1.414 4 4 0 005.656 0l3-3a4 4 0 00-5.656-5.656l-1.5 1.5a1 1 0 101.414 1.414l1.5-1.5zm-5 5a2 2 0 012.828 0 1 1 0 101.414-1.414 4 4 0 00-5.656 0l-3 3a4 4 0 105.656 5.656l1.5-1.5a1 1 0 10-1.414-1.414l-1.5 1.5a2 2 0 11-2.828-2.828l3-3z" clipRule="evenodd" />
-                     </svg>
-                   </div>
-                 </div>
-                 <p className="text-base lg:text-xl font-bold text-foreground truncate">{forwardList.length}</p>
-                 <div className="mt-1">
-                   {renderProgressBar(calculateUsagePercentage('forwards'), 'sm', userInfo.num === 99999)}
-                   <p className="text-xs text-default-500 mt-1 truncate">
-                     {userInfo.num === 99999 ? '无限制' : `${calculateUsagePercentage('forwards').toFixed(1)}%`}
-                   </p>
-                 </div>
-               </div>
-             </CardBody>
-           </Card>
-         </div>
-
-         {/* 周期使用流量（今日 / 本周 / 本月） */}
-         <div className="grid grid-cols-3 gap-2 sm:gap-3 lg:gap-4 mb-6 lg:mb-8">
-           {[
-             {
-               key: 'today',
-               label: '今日流量',
-               sub: '今日 00:00 起',
-               value: flowSummary.todayFlow,
-               icon: (
-                 <svg className="w-4 h-4 lg:w-5 lg:h-5" fill="currentColor" viewBox="0 0 20 20">
-                   <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z" clipRule="evenodd" />
-                 </svg>
-               ),
-             },
-             {
-               key: 'week',
-               label: '本周流量',
-               sub: '本周一至今',
-               value: flowSummary.weekFlow,
-               icon: (
-                 <svg className="w-4 h-4 lg:w-5 lg:h-5" fill="currentColor" viewBox="0 0 20 20">
-                   <path d="M2 11a1 1 0 011-1h2a1 1 0 011 1v5a1 1 0 01-1 1H3a1 1 0 01-1-1v-5zM8 7a1 1 0 011-1h2a1 1 0 011 1v9a1 1 0 01-1 1H9a1 1 0 01-1-1V7zM14 4a1 1 0 011-1h2a1 1 0 011 1v12a1 1 0 01-1 1h-2a1 1 0 01-1-1V4z" />
-                 </svg>
-               ),
-             },
-             {
-               key: 'month',
-               label: '本月流量',
-               sub: '本月 1 日至今',
-               value: flowSummary.monthFlow,
-               icon: (
-                 <svg className="w-4 h-4 lg:w-5 lg:h-5" fill="currentColor" viewBox="0 0 20 20">
-                   <path fillRule="evenodd" d="M6 2a1 1 0 00-1 1v1H4a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V6a2 2 0 00-2-2h-1V3a1 1 0 10-2 0v1H7V3a1 1 0 00-1-1zm0 5a1 1 0 000 2h8a1 1 0 100-2H6z" clipRule="evenodd" />
-                 </svg>
-               ),
-             },
-           ].map((item) => (
-             <Card key={item.key} className="fz-card">
-               <CardBody className="p-2.5 sm:p-3 lg:p-4">
-                 <div className="flex flex-col space-y-1.5 sm:space-y-2">
-                   <div className="flex items-center justify-between gap-1.5">
-                     <p className="text-xs lg:text-sm text-default-600 truncate">{item.label}</p>
-                     <div className="hidden sm:flex p-1.5 lg:p-2 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
-                       {item.icon}
-                     </div>
-                   </div>
-                   <div className="flex items-baseline justify-between gap-2 min-w-0">
-                     <p
-                       className="text-sm sm:text-base lg:text-xl font-bold tabular-nums text-foreground truncate"
-                       title={formatFlow(item.value)}
-                     >
-                       {formatFlow(item.value)}
-                     </p>
-                     <span className="hidden sm:inline text-[11px] text-default-400 truncate flex-shrink-0">
-                       {item.sub}
-                     </span>
-                   </div>
-                 </div>
-               </CardBody>
-             </Card>
-           ))}
-         </div>
-
-         {/* 24小时流量统计图表 */}
-         <Card className="fz-card mb-6 lg:mb-8">
-           <CardHeader className="pb-3">
-             <div className="flex items-center justify-between gap-2 w-full">
-               <div className="flex items-center gap-2 min-w-0">
-                 <svg className="w-5 h-5 text-primary flex-shrink-0" fill="currentColor" viewBox="0 0 20 20">
-                   <path d="M2 10a8 8 0 018-8v8h8a8 8 0 11-16 0z" />
-                   <path d="M12 2.252A8.014 8.014 0 0117.748 8H12V2.252z" />
-                 </svg>
-                 <h2 className="text-lg lg:text-xl font-semibold text-foreground truncate">24小时流量统计</h2>
-               </div>
-               <Button
-                 size="sm"
-                 variant="flat"
-                 className="h-8 min-w-0 px-3 text-xs flex-shrink-0"
-                 onPress={() => loadPackageData(true)}
-                 isLoading={refreshing}
-               >
-                 刷新
-               </Button>
-             </div>
-           </CardHeader>
-           <CardBody className="pt-0">
-             {statisticsFlows.length === 0 ? (
-               <div className="text-center py-12">
-                 <svg className="w-12 h-12 text-default-400 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
-                 </svg>
-                 <p className="text-default-500">暂无流量统计数据</p>
-               </div>
-             ) : (
-               <div className="space-y-4">
-
-                                    {/* 流量趋势图 */}
-                   <div className="h-64 lg:h-80 w-full">
-                     <ResponsiveContainer width="100%" height="100%">
-                       <LineChart data={processFlowChartData()} accessibilityLayer={false}>
-                         <CartesianGrid strokeDasharray="3 3" className="opacity-30" />
-                         <XAxis 
-                           dataKey="time" 
-                           tick={{ fontSize: 12 }}
-                           tickLine={false}
-                           axisLine={{ stroke: '#e5e7eb', strokeWidth: 1 }}
-                         />
-                         <YAxis 
-                           tick={{ fontSize: 12 }}
-                           tickLine={false}
-                           axisLine={{ stroke: '#e5e7eb', strokeWidth: 1 }}
-                           tickFormatter={(value) => {
-                             if (value === 0) return '0';
-                             if (value < 1024) return `${value}B`;
-                             if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)}K`;
-                             if (value < 1024 * 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)}M`;
-                             return `${(value / (1024 * 1024 * 1024)).toFixed(1)}G`;
-                           }}
-                         />
-                         <Tooltip 
-                           content={({ active, payload, label }) => {
-                             if (active && payload && payload.length) {
-                               return (
-                                 <div className="bg-white dark:bg-default-100 border border-default-200 rounded-lg shadow-lg p-3">
-                                   <p className="font-medium text-foreground">{`时间: ${label}`}</p>
-                                   <p className="text-primary">
-                                     {`流量: ${formatFlow(payload[0]?.value as number || 0)}`}
-                                   </p>
-                                 </div>
-                               );
-                             }
-                             return null;
-                           }}
-                         />
-                         <Line
-                           type="monotone"
-                           dataKey="flow"
-                           stroke="var(--fz-accent)"
-                           strokeWidth={3}
-                           dot={false}
-                           activeDot={{ r: 4, stroke: 'var(--fz-accent)', strokeWidth: 2, fill: '#fff' }}
-                         />
-                       </LineChart>
-                     </ResponsiveContainer>
-                   </div>
-               </div>
-             )}
-           </CardBody>
-         </Card>
-
-                 {/* 隧道权限 - 管理员不显示 */}
-         {!isAdmin && (
-          <Card className="fz-card mb-6 lg:mb-8">
-           <CardHeader className="pb-3">
-             <div className="flex items-center gap-2">
-               <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
-                 <path fillRule="evenodd" d="M12.586 4.586a2 2 0 112.828 2.828l-3 3a2 2 0 01-2.828 0 1 1 0 00-1.414 1.414 4 4 0 005.656 0l3-3a4 4 0 00-5.656-5.656l-1.5 1.5a1 1 0 101.414 1.414l1.5-1.5zm-5 5a2 2 0 012.828 0 1 1 0 101.414-1.414 4 4 0 00-5.656 0l-3 3a4 4 0 105.656 5.656l1.5-1.5a1 1 0 10-1.414-1.414l-1.5 1.5a2 2 0 11-2.828-2.828l3-3z" clipRule="evenodd" />
-               </svg>
-               <h2 className="text-lg lg:text-xl font-semibold text-foreground">隧道权限</h2>
-               <span className="px-2 py-1 bg-default-100 dark:bg-default-50 text-default-600 rounded-md text-xs">
-                 {userTunnels.length}
-               </span>
-             </div>
-           </CardHeader>
-           <CardBody className="pt-0">
-            {userTunnels.length === 0 ? (
-              <div className="text-center py-12">
-                <svg className="w-12 h-12 text-default-400 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4" />
-                </svg>
-                <p className="text-default-500">暂无隧道权限</p>
+            <div className="space-y-1">
+              {renderProgressBar(flowPct, flowUnlimited)}
+              <div className="flex items-center justify-between gap-1 text-[11px] text-default-500 tabular-nums min-h-[15px]">
+                {!flowUnlimited ? (
+                  <span className="flex-shrink-0">{formatUsedPct(flowPct)}</span>
+                ) : (
+                  <span />
+                )}
+                {userInfo.flowResetTime !== undefined && userInfo.flowResetTime !== null && (
+                  <span className="truncate">{formatResetTime(userInfo.flowResetTime)}</span>
+                )}
               </div>
-            ) : (
-                             <div className="space-y-3">
-                 {userTunnels.map((tunnel) => {
-                   const tunnelExpStatus = getExpStatus(tunnel.expTime);
-                   return (
-                     <div key={tunnel.id} className="fz-cell p-3 lg:p-4">
-                       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 mb-3">
-                         <div>
-                           <h3 className="font-semibold text-foreground">{tunnel.tunnelName} ID: {tunnel.id}</h3>
-                           <div className="flex flex-wrap items-center gap-2 mt-1">
-                             <span className={`px-2 py-1 rounded-md text-xs font-medium ${tunnel.tunnelFlow === 1 ? 'bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300' : 'bg-orange-100 dark:bg-orange-500/20 text-orange-700 dark:text-orange-300'}`}>
-                               {tunnel.tunnelFlow === 1 ? '单向计费' : '双向计费'}
-                             </span>
-                             <span className={`px-2 py-1 rounded-md text-xs font-medium border ${tunnelExpStatus.bg} ${tunnelExpStatus.color}`}>
-                               {tunnelExpStatus.text}
-                             </span>
-                             {(tunnel.flowResetTime !== undefined && tunnel.flowResetTime !== null) && (
-                               <span className="text-xs text-default-500">
-                                 {formatResetTime(tunnel.flowResetTime)}
-                               </span>
-                             )}
-                           </div>
-                         </div>
-                       </div>
-                       
-                       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 lg:gap-4">
-                         <div>
-                           <p className="text-sm text-default-600 mb-1">流量配额</p>
-                           <p className="font-semibold text-foreground">{formatFlow(tunnel.flow, 'gb')}</p>
-                         </div>
-                         <div>
-                           <p className="text-sm text-default-600 mb-1">已用流量</p>
-                           <p className="font-semibold text-foreground">{formatFlow(calculateTunnelUsedFlow(tunnel))}</p>
-                           <div className="mt-1">
-                             {renderProgressBar(calculateTunnelFlowPercentage(tunnel), 'sm', isUnlimitedFlow(tunnel.flow))}
-                           </div>
-                         </div>
-                         <div>
-                           <p className="text-sm text-default-600 mb-1">转发配额</p>
-                           <p className="font-semibold text-foreground">{formatNumber(tunnel.num)}</p>
-                         </div>
-                         <div>
-                           <p className="text-sm text-default-600 mb-1">已用转发</p>
-                           <p className="font-semibold text-foreground">{getTunnelUsedForwards(tunnel.tunnelId)}</p>
-                           <div className="mt-1">
-                             {renderProgressBar(calculateTunnelForwardPercentage(tunnel), 'sm', tunnel.num === 99999)}
-                           </div>
-                         </div>
-                       </div>
-                     </div>
-                   );
-                 })}
-               </div>
-            )}
+            </div>
           </CardBody>
         </Card>
-         )}
 
-                 {/* 转发配置 */}
-         <Card className="fz-card">
-           <CardHeader className="pb-3">
-             <div className="flex items-center gap-2">
-               <svg className="w-5 h-5 text-primary" fill="currentColor" viewBox="0 0 20 20">
-                 <path fillRule="evenodd" d="M3 17a1 1 0 011-1h12a1 1 0 110 2H4a1 1 0 01-1-1zm3.293-7.707a1 1 0 011.414 0L9 10.586V3a1 1 0 112 0v7.586l1.293-1.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z" clipRule="evenodd" />
-               </svg>
-               <h2 className="text-lg lg:text-xl font-semibold text-foreground">转发配置</h2>
-               <span className="px-2 py-1 bg-default-100 dark:bg-default-50 text-default-600 rounded-md text-xs">
-                 {forwardList.length}
-               </span>
-             </div>
-           </CardHeader>
-           <CardBody className="pt-0">
-            {groupedForwards().length === 0 ? (
-              <div className="text-center py-12">
-                <svg className="w-12 h-12 text-default-400 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
+        {/* 模块 2：转发用量（整合转发配额 + 已用转发） */}
+        <Card className="fz-card h-full">
+          <CardBody className="p-3 lg:p-3.5 flex flex-col justify-between gap-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-default-500 truncate">转发用量</p>
+                <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
+                  <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
+                    <path
+                      fillRule="evenodd"
+                      d="M12.586 4.586a2 2 0 112.828 2.828l-3 3a2 2 0 01-2.828 0 1 1 0 00-1.414 1.414 4 4 0 005.656 0l3-3a4 4 0 00-5.656-5.656l-1.5 1.5a1 1 0 101.414 1.414l1.5-1.5zm-5 5a2 2 0 012.828 0 1 1 0 101.414-1.414 4 4 0 00-5.656 0l-3 3a4 4 0 105.656 5.656l1.5-1.5a1 1 0 10-1.414-1.414l-1.5 1.5a2 2 0 11-2.828-2.828l3-3z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 min-w-0">
+                <p className="text-base sm:text-lg lg:text-xl font-bold tabular-nums text-foreground leading-tight">
+                  {forwardList.length}
+                </p>
+                <span className="text-[11px] text-default-500 tabular-nums whitespace-nowrap">
+                  / {formatNumber(forwardLimit)}
+                </span>
+              </div>
+            </div>
+            <div className="space-y-1">
+              {renderProgressBar(forwardPct, forwardUnlimited)}
+              <div className="flex items-center justify-between gap-1 text-[11px] text-default-500 tabular-nums min-h-[15px]">
+                {!forwardUnlimited ? (
+                  <>
+                    <span className="flex-shrink-0">{formatUsedPct(forwardPct)}</span>
+                    <span className="truncate">剩余 {Math.max(0, forwardLimit - forwardList.length)}</span>
+                  </>
+                ) : (
+                  <>
+                    <span />
+                    <span className="truncate">{userTunnels.length} 条隧道</span>
+                  </>
+                )}
+              </div>
+            </div>
+          </CardBody>
+        </Card>
+
+        {/* 模块 3：今日流量 */}
+        <Card className="fz-card h-full">
+          <CardBody className="p-3 lg:p-3.5 flex flex-col justify-between gap-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-default-500 truncate">今日流量</p>
+                <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
+                  <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
+                    <path
+                      fillRule="evenodd"
+                      d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                </div>
+              </div>
+              <p
+                className="text-base sm:text-lg lg:text-xl font-bold tabular-nums text-foreground truncate leading-tight"
+                title={formatFlow(flowSummary.todayFlow)}
+              >
+                {formatFlow(flowSummary.todayFlow)}
+              </p>
+            </div>
+            <p className="text-[11px] text-default-500 truncate">今日 00:00 起</p>
+          </CardBody>
+        </Card>
+
+        {/* 模块 4：本月流量 */}
+        <Card className="fz-card h-full">
+          <CardBody className="p-3 lg:p-3.5 flex flex-col justify-between gap-2">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs text-default-500 truncate">本月流量</p>
+                <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
+                  <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
+                    <path
+                      fillRule="evenodd"
+                      d="M6 2a1 1 0 00-1 1v1H4a2 2 0 00-2 2v10a2 2 0 002 2h12a2 2 0 002-2V6a2 2 0 00-2-2h-1V3a1 1 0 10-2 0v1H7V3a1 1 0 00-1-1zm0 5a1 1 0 000 2h8a1 1 0 100-2H6z"
+                      clipRule="evenodd"
+                    />
+                  </svg>
+                </div>
+              </div>
+              <p
+                className="text-base sm:text-lg lg:text-xl font-bold tabular-nums text-foreground truncate leading-tight"
+                title={formatFlow(flowSummary.monthFlow)}
+              >
+                {formatFlow(flowSummary.monthFlow)}
+              </p>
+            </div>
+            <p className="text-[11px] text-default-500 truncate">本月 1 日至今</p>
+          </CardBody>
+        </Card>
+      </div>
+
+      {/* 24 小时流量统计图表 */}
+      <Card className="fz-card">
+        <CardHeader className="px-4 py-3">
+          <div className="flex items-center justify-between gap-2 w-full">
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 min-w-0">
+              <h2 className="text-[15px] font-semibold text-foreground truncate">24小时流量统计</h2>
+              <span className="text-[11px] text-default-500 tabular-nums whitespace-nowrap">
+                峰值 {formatFlow(peakFlow)}/H
+              </span>
+            </div>
+            <Button
+              size="sm"
+              variant="flat"
+              className="h-8 min-w-0 px-3 text-xs flex-shrink-0"
+              onPress={() => loadPackageData(true)}
+              isLoading={refreshing}
+            >
+              刷新
+            </Button>
+          </div>
+        </CardHeader>
+        <Divider />
+        <CardBody className="px-2 pb-3 pt-2">
+          {statisticsFlows.length === 0 ? (
+            <div className="text-center py-10">
+              <svg className="w-10 h-10 text-default-400 mx-auto mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={1.5}
+                  d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
+                />
+              </svg>
+              <p className="text-sm text-default-500">暂无流量统计数据</p>
+            </div>
+          ) : (
+            <div className="h-48 sm:h-56 lg:h-60 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <AreaChart data={chartData} margin={{ top: 8, right: 12, left: -8, bottom: 0 }} accessibilityLayer={false}>
+                  <defs>
+                    <linearGradient id="fzUserFlowAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="var(--fz-accent)" stopOpacity={0.32} />
+                      <stop offset="100%" stopColor="var(--fz-accent)" stopOpacity={0.01} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--fz-hairline)" vertical={false} />
+                  <XAxis
+                    dataKey="time"
+                    tick={{ fontSize: 11, fill: 'var(--fz-muted)' }}
+                    tickLine={false}
+                    axisLine={{ stroke: 'var(--fz-hairline)', strokeWidth: 1 }}
+                    minTickGap={24}
+                  />
+                  <YAxis
+                    tick={{ fontSize: 11, fill: 'var(--fz-muted)' }}
+                    tickLine={false}
+                    axisLine={false}
+                    tickFormatter={axisFlow}
+                    width={48}
+                  />
+                  <Tooltip
+                    content={({ active, payload, label }) =>
+                      active && payload && payload.length ? (
+                        <div className="fz-card px-3 py-2 text-xs">
+                          <p className="text-default-500">{`时间 ${label}`}</p>
+                          <p className="font-semibold text-foreground tabular-nums mt-0.5">
+                            {formatFlow((payload[0]?.value as number) || 0)}
+                          </p>
+                        </div>
+                      ) : null
+                    }
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="flow"
+                    stroke="var(--fz-accent)"
+                    strokeWidth={2.4}
+                    fill="url(#fzUserFlowAreaGrad)"
+                    dot={false}
+                    activeDot={{ r: 4, stroke: 'var(--fz-accent)', strokeWidth: 2, fill: 'var(--fz-surface)' }}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      {/* 下半主区：PC 端左右联动双卡片（左 转发隧道 5/12 + 右 转发配置 7/12），手机端自然堆叠 */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        {/* 左侧卡片：转发隧道（点击隧道卡片即可联动筛选右侧转发配置） */}
+        <Card className="fz-card lg:col-span-5 flex flex-col">
+          <CardHeader className="px-4 py-3">
+            <div className="flex items-center justify-between gap-2 w-full">
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="text-[15px] font-semibold text-foreground whitespace-nowrap">转发隧道</h2>
+                <span className="fz-cell px-2 py-0.5 text-default-600 text-[11px] font-semibold tabular-nums whitespace-nowrap">
+                  {userTunnels.length}
+                </span>
+              </div>
+              {effectiveTunnelId !== null ? (
+                <button
+                  type="button"
+                  onClick={() => setSelectedTunnelId(null)}
+                  className="text-xs text-primary hover:underline font-medium cursor-pointer whitespace-nowrap"
+                >
+                  查看全部
+                </button>
+              ) : (
+                userTunnels.length > 0 && (
+                  <span className="hidden sm:inline text-[11px] text-default-400 truncate">
+                    点击隧道可筛选右侧转发
+                  </span>
+                )
+              )}
+            </div>
+          </CardHeader>
+          <Divider />
+          <CardBody className="p-3 sm:p-3.5 flex-1">
+            {userTunnels.length === 0 ? (
+              <div className="flex flex-col items-center justify-center text-center py-12">
+                <svg className="w-10 h-10 text-default-400 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={1.5}
+                    d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4"
+                  />
                 </svg>
-                <p className="text-default-500">暂无转发配置</p>
+                <p className="text-sm text-default-500">暂无转发隧道</p>
               </div>
             ) : (
-                             <div className="space-y-4">
-                 {groupedForwards().map((group) => (
-                   <div key={group.tunnelName} className="fz-cell border-0 p-3 lg:p-4">
-                     <div className="flex items-center justify-between mb-3">
-                       <h3 className="font-semibold text-foreground">{group.tunnelName}</h3>
-                       <span className="px-2 py-1 bg-primary-100 dark:bg-primary-500/20 text-primary-700 dark:text-primary-300 rounded-md text-sm">
-                         {group.forwards.length} 个转发
-                       </span>
-                     </div>
-                     
-                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-                       {group.forwards.map((forward) => (
-                         <div key={forward.id} className="fz-cell p-3">
-                          <div className="space-y-3">
-                            <div>
-                              <h4 className="font-medium text-foreground text-sm mb-2 truncate">{forward.name}</h4>
-                              <div className="space-y-1">
-                                <code 
-                                  className={`block px-2 py-1 bg-green-100 dark:bg-green-500/20 text-green-700 dark:text-green-300 rounded font-mono text-xs truncate ${hasMultipleIps(forward.inIp) ? 'cursor-pointer hover:bg-green-200 dark:hover:bg-green-500/30' : ''}`}
-                                  onClick={() => hasMultipleIps(forward.inIp) && showAddressModal(forward.inIp, forward.inPort, '入口地址')}
-                                  title={formatInAddress(forward.inIp, forward.inPort)}
-                                >
-                                  {formatInAddress(forward.inIp, forward.inPort)}
-                                </code>
-                                <div className="text-center text-default-400 text-xs">↓</div>
-                                <code 
-                                  className={`block px-2 py-1 bg-blue-100 dark:bg-blue-500/20 text-blue-700 dark:text-blue-300 rounded font-mono text-xs truncate ${hasMultipleRemoteAddresses(forward.remoteAddr) ? 'cursor-pointer hover:bg-blue-200 dark:hover:bg-blue-500/30' : ''}`}
-                                  onClick={() => hasMultipleRemoteAddresses(forward.remoteAddr) && showRemoteAddressModal(forward.remoteAddr, '出口地址')}
-                                  title={formatRemoteAddress(forward.remoteAddr)}
-                                >
-                                  {formatRemoteAddress(forward.remoteAddr)}
-                                </code>
-                              </div>
-                            </div>
-                            
-                            <div className="pt-2 border-t border-[var(--fz-hairline)]">
-                              <div className="grid grid-cols-3 gap-1 text-xs">
-                                <div className="text-center">
-                                  <div className="text-default-500 mb-1">上传</div>
-                                  <div className="font-medium text-green-600 dark:text-green-400 truncate">{formatFlow(forward.inFlow || 0)}</div>
-                                </div>
-                                <div className="text-center">
-                                  <div className="text-default-500 mb-1">下载</div>
-                                  <div className="font-medium text-orange-600 dark:text-orange-400 truncate">{formatFlow(forward.outFlow || 0)}</div>
-                                </div>
-                                <div className="text-center">
-                                  <div className="text-default-500 mb-1">计费</div>
-                                  <div className="font-medium text-primary truncate">{formatFlow(calculateForwardBillingFlow(forward))}</div>
-                                </div>
-                              </div>
-                            </div>
+              <div className="space-y-2.5 lg:max-h-[540px] lg:overflow-y-auto lg:pr-1">
+                {userTunnels.map(tunnel => {
+                  const expStatus = getExpStatus(tunnel.expTime);
+                  const isSelected = effectiveTunnelId === tunnel.tunnelId;
+                  const tUsedFlow = calculateTunnelUsedFlow(tunnel);
+                  const tFlowUnlimited = isUnlimitedFlow(tunnel.flow);
+                  const tFlowPct = calculateTunnelFlowPercentage(tunnel);
+                  const tUsedForwards = getTunnelUsedForwards(tunnel.tunnelId);
+                  const tFwdUnlimited = isUnlimitedForward(tunnel.num);
+                  const tFwdPct = calculateTunnelForwardPercentage(tunnel);
+
+                  return (
+                    <button
+                      key={tunnel.id}
+                      type="button"
+                      onClick={() =>
+                        setSelectedTunnelId(prev => (prev === tunnel.tunnelId ? null : tunnel.tunnelId))
+                      }
+                      aria-pressed={isSelected}
+                      className="fz-subcard w-full text-left p-3 flex flex-col gap-2.5 cursor-pointer transition-all"
+                      style={
+                        isSelected
+                          ? {
+                              background: 'var(--fz-accent-soft)',
+                              borderColor: 'var(--fz-accent)',
+                            }
+                          : undefined
+                      }
+                    >
+                      {/* 头部：隧道名称 + 计费方式 + 到期状态 */}
+                      <div className="flex items-start justify-between gap-2 min-w-0">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <h3 className="text-sm font-semibold text-foreground truncate">
+                              {tunnel.tunnelName}
+                            </h3>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex-shrink-0 ${
+                                tunnel.tunnelFlow === 1
+                                  ? 'bg-blue-500/12 text-blue-600 dark:text-blue-300'
+                                  : 'bg-orange-500/12 text-orange-600 dark:text-orange-300'
+                              }`}
+                            >
+                              {tunnel.tunnelFlow === 1 ? '单向' : '双向'}
+                            </span>
                           </div>
                         </div>
-                      ))}
-                    </div>
-                  </div>
-                ))}
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-medium border whitespace-nowrap flex-shrink-0 ${expStatus.bg} ${expStatus.color}`}
+                        >
+                          {expStatus.text}
+                        </span>
+                      </div>
+
+                      {/* 指标双格：流量用量 & 转发用量 */}
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="fz-cell px-2.5 py-2 space-y-1.5 min-w-0">
+                          <div className="flex items-center justify-between gap-1 text-[11px] text-default-500">
+                            <span className="flex-shrink-0">流量</span>
+                            {tunnel.flowResetTime !== undefined && tunnel.flowResetTime !== null && (
+                              <span className="truncate text-[10px]">{formatResetTime(tunnel.flowResetTime)}</span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-baseline gap-x-1 text-xs tabular-nums leading-tight">
+                            <span className="font-semibold text-foreground">{formatFlow(tUsedFlow)}</span>
+                            <span className="text-[10px] text-default-500">/ {formatFlow(tunnel.flow, 'gb')}</span>
+                          </div>
+                          {renderProgressBar(tFlowPct, tFlowUnlimited)}
+                        </div>
+
+                        <div className="fz-cell px-2.5 py-2 space-y-1.5 min-w-0">
+                          <div className="flex items-center justify-between gap-1 text-[11px] text-default-500">
+                            <span className="flex-shrink-0">转发</span>
+                            {!tFwdUnlimited && (
+                              <span className="text-[10px] tabular-nums">{formatUsedPct(tFwdPct)}</span>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-baseline gap-x-1 text-xs tabular-nums leading-tight">
+                            <span className="font-semibold text-foreground">{tUsedForwards}</span>
+                            <span className="text-[10px] text-default-500">/ {formatNumber(tunnel.num)}</span>
+                          </div>
+                          {renderProgressBar(tFwdPct, tFwdUnlimited)}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </CardBody>
         </Card>
 
-        {/* 地址列表弹窗 */}
-        <Modal isOpen={addressModalOpen} onClose={() => setAddressModalOpen(false)} size="2xl" 
-        scrollBehavior="outside"
-        backdrop="blur"
-        placement="center">
-          <ModalContent>
-            <ModalHeader className="text-base">{addressModalTitle}</ModalHeader>
-            <ModalBody className="pb-6">
-              <div className="mb-4 text-right">
-                <Button size="sm" onClick={copyAllAddresses}>
-                  复制全部
+        {/* 右侧卡片：转发配置（与左侧隧道联动筛选，并支持紧凑搜索） */}
+        <Card className="fz-card lg:col-span-7 flex flex-col">
+          <CardHeader className="px-4 py-3">
+            <div className="flex items-center justify-between gap-2 w-full">
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="text-[15px] font-semibold text-foreground whitespace-nowrap">转发配置</h2>
+                <span className="fz-cell px-2 py-0.5 text-default-600 text-[11px] font-semibold tabular-nums whitespace-nowrap">
+                  {effectiveTunnelId !== null || forwardSearch.trim()
+                    ? `${filteredForwards.length} / ${forwardList.length}`
+                    : forwardList.length}
+                </span>
+                {selectedTunnel && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTunnelId(null)}
+                    title="点击取消隧道筛选"
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer max-w-[160px] transition-colors"
+                    style={{
+                      background: 'var(--fz-accent-soft)',
+                      color: 'var(--fz-accent-text)',
+                    }}
+                  >
+                    <span className="truncate">{selectedTunnel.tunnelName}</span>
+                    <span className="flex-shrink-0 leading-none">×</span>
+                  </button>
+                )}
+              </div>
+              <CompactSearchInput
+                value={forwardSearch}
+                onChange={setForwardSearch}
+                ariaLabel="搜索转发"
+                placeholder="搜索"
+              />
+            </div>
+          </CardHeader>
+          <Divider />
+          <CardBody className="p-3 sm:p-3.5 flex-1 flex flex-col gap-3">
+            {/* 移动端快捷隧道切换条（PC 端左侧已有完整隧道列表，无需重复显示） */}
+            {userTunnels.length > 1 && (
+              <div className="lg:hidden flex items-center gap-1.5 overflow-x-auto pb-0.5 -mx-0.5 px-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedTunnelId(null)}
+                  className="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
+                  style={
+                    effectiveTunnelId === null
+                      ? {
+                          background: 'var(--fz-accent-soft)',
+                          color: 'var(--fz-accent-text)',
+                          boxShadow: 'inset 0 0 0 1px var(--fz-accent)',
+                        }
+                      : {
+                          background: 'var(--fz-fill-2)',
+                          color: 'var(--fz-secondary)',
+                          boxShadow: 'inset 0 0 0 1px var(--fz-hairline)',
+                        }
+                  }
+                >
+                  全部 ({forwardList.length})
+                </button>
+                {userTunnels.map(tunnel => {
+                  const active = effectiveTunnelId === tunnel.tunnelId;
+                  return (
+                    <button
+                      key={tunnel.id}
+                      type="button"
+                      onClick={() =>
+                        setSelectedTunnelId(prev => (prev === tunnel.tunnelId ? null : tunnel.tunnelId))
+                      }
+                      className="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
+                      style={
+                        active
+                          ? {
+                              background: 'var(--fz-accent-soft)',
+                              color: 'var(--fz-accent-text)',
+                              boxShadow: 'inset 0 0 0 1px var(--fz-accent)',
+                            }
+                          : {
+                              background: 'var(--fz-fill-2)',
+                              color: 'var(--fz-secondary)',
+                              boxShadow: 'inset 0 0 0 1px var(--fz-hairline)',
+                            }
+                      }
+                    >
+                      {tunnel.tunnelName} ({getTunnelUsedForwards(tunnel.tunnelId)})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {forwardList.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center py-12">
+                <svg className="w-10 h-10 text-default-400 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M8 9l4-4 4 4m0 6l-4 4-4-4" />
+                </svg>
+                <p className="text-sm text-default-500">暂无转发配置</p>
+              </div>
+            ) : filteredForwards.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center text-center py-12 gap-2">
+                <p className="text-sm text-default-500">
+                  {selectedTunnel
+                    ? `隧道「${selectedTunnel.tunnelName}」下暂无匹配的转发配置`
+                    : '没有匹配的转发配置'}
+                </p>
+                <Button
+                  size="sm"
+                  variant="flat"
+                  className="h-7 text-xs"
+                  onPress={() => {
+                    setSelectedTunnelId(null);
+                    setForwardSearch('');
+                  }}
+                >
+                  显示全部转发
                 </Button>
               </div>
-              
-              <div className="space-y-2 max-h-60 overflow-y-auto">
-                {addressList.map((item) => (
-                  <div key={item.id} className="flex justify-between items-center p-3 border border-default-200 dark:border-default-100 rounded-lg">
-                    <code className="text-sm flex-1 mr-3 text-foreground">{item.address}</code>
-                    <Button
-                      size="sm"
-                      variant="light"
-                      isLoading={item.copying}
-                      onClick={() => copyAddress(item)}
-                    >
-                      复制
-                    </Button>
-                  </div>
-                ))}
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-2.5 lg:max-h-[540px] lg:overflow-y-auto lg:pr-1 content-start">
+                {filteredForwards.map(forward => {
+                  const inLabel = formatInAddress(forward.inIp, forward.inPort);
+                  const outLabel = formatRemoteAddress(forward.remoteAddr);
+                  const multiIn = hasMultipleIps(forward.inIp);
+                  const multiOut = hasMultipleRemoteAddresses(forward.remoteAddr);
+
+                  return (
+                    <div key={forward.id} className="fz-subcard p-3 flex flex-col justify-between gap-2.5 min-w-0">
+                      <div className="space-y-2 min-w-0">
+                        {/* 标题行：转发名称 + 所属隧道标签 */}
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <h4 className="font-semibold text-foreground text-sm truncate" title={forward.name}>
+                            {forward.name}
+                          </h4>
+                          {effectiveTunnelId === null && forward.tunnelName && (
+                            <span className="fz-cell px-1.5 py-0.5 text-[10px] text-default-500 truncate max-w-[110px] flex-shrink-0">
+                              {forward.tunnelName}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* 入口 / 目标地址（点击即可复制或查看多地址列表） */}
+                        <div className="space-y-1.5">
+                          <button
+                            type="button"
+                            onClick={() => showAddressModal(forward.inIp, forward.inPort, '入口地址')}
+                            title={multiIn ? '点击查看全部入口地址' : `点击复制 ${inLabel}`}
+                            className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer text-left min-w-0"
+                          >
+                            <span className="text-[10px] font-semibold leading-none px-1 py-0.5 rounded bg-emerald-500/15 flex-shrink-0">
+                              入
+                            </span>
+                            <code className="font-mono text-xs truncate flex-1 min-w-0">{inLabel || '-'}</code>
+                            <svg className="w-3 h-3 opacity-60 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                              <rect width="13" height="13" x="9" y="9" rx="2" />
+                              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                            </svg>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => showRemoteAddressModal(forward.remoteAddr, '目标地址')}
+                            title={multiOut ? '点击查看全部目标地址' : `点击复制 ${outLabel}`}
+                            className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 transition-colors cursor-pointer text-left min-w-0"
+                          >
+                            <span className="text-[10px] font-semibold leading-none px-1 py-0.5 rounded bg-blue-500/15 flex-shrink-0">
+                              出
+                            </span>
+                            <code className="font-mono text-xs truncate flex-1 min-w-0">{outLabel || '-'}</code>
+                            <svg className="w-3 h-3 opacity-60 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                              <rect width="13" height="13" x="9" y="9" rx="2" />
+                              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                            </svg>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* 底部流量统计：宽裕三列展示，避免 .XX GB 截断 */}
+                      <div className="pt-2 border-t border-[var(--fz-hairline)] grid grid-cols-3 gap-1.5 text-xs tabular-nums">
+                        <div className="text-center min-w-0">
+                          <div className="text-[11px] text-default-500 mb-0.5">上传</div>
+                          <div className="font-semibold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
+                            {formatFlow(forward.inFlow || 0)}
+                          </div>
+                        </div>
+                        <div className="text-center min-w-0">
+                          <div className="text-[11px] text-default-500 mb-0.5">下载</div>
+                          <div className="font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">
+                            {formatFlow(forward.outFlow || 0)}
+                          </div>
+                        </div>
+                        <div className="text-center min-w-0">
+                          <div className="text-[11px] text-default-500 mb-0.5">计费</div>
+                          <div className="font-semibold text-primary whitespace-nowrap">
+                            {formatFlow(calculateForwardBillingFlow(forward))}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-            </ModalBody>
-          </ModalContent>
-        </Modal>
+            )}
+          </CardBody>
+        </Card>
       </div>
-          
+
+      {/* 地址列表弹窗 */}
+      <Modal
+        isOpen={addressModalOpen}
+        onClose={() => setAddressModalOpen(false)}
+        size="2xl"
+        scrollBehavior="outside"
+        backdrop="blur"
+        placement="center"
+      >
+        <ModalContent>
+          <ModalHeader className="text-base">{addressModalTitle}</ModalHeader>
+          <ModalBody className="pb-6">
+            <div className="mb-4 text-right">
+              <Button size="sm" onPress={copyAllAddresses}>
+                复制全部
+              </Button>
+            </div>
+
+            <div className="space-y-2 max-h-60 overflow-y-auto">
+              {addressList.map(item => (
+                <div
+                  key={item.id}
+                  className="flex justify-between items-center p-3 border border-default-200 dark:border-default-100 rounded-lg gap-2"
+                >
+                  <code className="text-sm flex-1 min-w-0 break-all text-foreground">{item.address}</code>
+                  <Button
+                    size="sm"
+                    variant="light"
+                    isLoading={item.copying}
+                    onPress={() => copyAddress(item)}
+                  >
+                    复制
+                  </Button>
+                </div>
+              ))}
+            </div>
+          </ModalBody>
+        </ModalContent>
+      </Modal>
+    </div>
   );
-} 
+}
