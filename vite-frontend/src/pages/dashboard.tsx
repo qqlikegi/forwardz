@@ -1076,7 +1076,7 @@ function UserDashboard() {
                         {/* 双行紧凑流量栏：窄卡下也能完整展示 .XX GB 不截断 */}
                         <div
                           className="pt-1.5 border-t border-[var(--fz-hairline)] space-y-1 text-[10.5px] leading-none tabular-nums"
-                          title={`上传 ${upText} · 下载 ${downText} · 计费 ${billText}`}
+                          title={`上传 ${upText} · 下载 ${downText} · 总用量 ${billText}`}
                         >
                           <div className="flex items-center justify-between gap-1">
                             <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
@@ -1089,7 +1089,7 @@ function UserDashboard() {
                             </span>
                           </div>
                           <div className="flex items-center justify-between gap-1">
-                            <span className="text-default-500">计费</span>
+                            <span className="text-default-500">总用量</span>
                             <span className="font-semibold text-primary whitespace-nowrap">{billText}</span>
                           </div>
                         </div>
