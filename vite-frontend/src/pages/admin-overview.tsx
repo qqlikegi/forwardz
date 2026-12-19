@@ -339,18 +339,20 @@ export default function AdminOverview() {
           <CardBody className="px-2 pb-3 pt-2 flex-1 flex flex-col">
             <div className="h-52 sm:h-60 xl:flex-1 xl:min-h-[340px] w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData} margin={{ top: 8, right: 12, left: -8, bottom: 0 }} accessibilityLayer={false}>
+                <AreaChart data={chartData} margin={{ top: 8, right: 12, left: -8, bottom: 4 }} accessibilityLayer={false}>
                   <defs>
                     <linearGradient id="fzOverviewAreaGrad" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="var(--fz-accent)" stopOpacity={0.32} />
                       <stop offset="100%" stopColor="var(--fz-accent)" stopOpacity={0.01} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--fz-hairline)" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--fz-hairline)" vertical={false} syncWithTicks />
                   <XAxis
                     dataKey="time"
                     tick={{ fontSize: 11, fill: "var(--fz-muted)" }}
                     tickLine={false}
+                    tickMargin={6}
+                    padding={{ left: 6, right: 6 }}
                     axisLine={{ stroke: "var(--fz-hairline)", strokeWidth: 1 }}
                     minTickGap={24}
                   />
@@ -360,6 +362,8 @@ export default function AdminOverview() {
                     axisLine={false}
                     tickFormatter={axisFlow}
                     width={48}
+                    padding={{ top: 10, bottom: 10 }}
+                    domain={[0, (dataMax: number) => (dataMax > 0 ? dataMax : 1)]}
                   />
                   <Tooltip
                     content={({ active, payload, label }) =>
@@ -376,8 +380,9 @@ export default function AdminOverview() {
                   <Area
                     type="monotone"
                     dataKey="flow"
+                    baseValue={0}
                     stroke="var(--fz-accent)"
-                    strokeWidth={2.4}
+                    strokeWidth={2.2}
                     fill="url(#fzOverviewAreaGrad)"
                     dot={false}
                     activeDot={{ r: 4, stroke: "var(--fz-accent)", strokeWidth: 2, fill: "var(--fz-surface)" }}

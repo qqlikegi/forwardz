@@ -533,7 +533,7 @@ function UserDashboard() {
 
   return (
     <div className="px-3 lg:px-6 py-2 lg:py-4 space-y-4">
-      {/* 顶部四模块：总使用量（含配额） / 转发用量（含配额） / 今天用量（最近24小时） / 本月已用（月初至今） */}
+      {/* 顶部四模块：总使用量（含配额） / 转发用量（含配额） / 今日用量（最近24小时） / 本月已用（月初至今） */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 lg:gap-4 items-stretch">
         {/* 模块 1：总使用量（整合总流量 + 已用流量） */}
         <Card className="fz-card h-full">
@@ -619,12 +619,12 @@ function UserDashboard() {
           </CardBody>
         </Card>
 
-        {/* 模块 3：今天用量（最近 24 小时滚动统计） */}
+        {/* 模块 3：今日用量（最近 24 小时滚动统计） */}
         <Card className="fz-card h-full">
           <CardBody className="p-3 lg:p-3.5 flex flex-col justify-between gap-2">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs text-default-500 truncate">今天用量</p>
+                <p className="text-xs text-default-500 truncate">今日用量</p>
                 <div className="p-1.5 rounded-[var(--fz-r-cell)] bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
                   <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
                     <path
@@ -712,18 +712,20 @@ function UserDashboard() {
           ) : (
             <div className="h-44 sm:h-52 lg:h-52 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={chartData} margin={{ top: 8, right: 12, left: -8, bottom: 0 }} accessibilityLayer={false}>
+                <AreaChart data={chartData} margin={{ top: 8, right: 12, left: -8, bottom: 4 }} accessibilityLayer={false}>
                   <defs>
                     <linearGradient id="fzUserFlowAreaGrad" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="0%" stopColor="var(--fz-accent)" stopOpacity={0.32} />
                       <stop offset="100%" stopColor="var(--fz-accent)" stopOpacity={0.01} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--fz-hairline)" vertical={false} />
+                  <CartesianGrid strokeDasharray="3 3" stroke="var(--fz-hairline)" vertical={false} syncWithTicks />
                   <XAxis
                     dataKey="time"
                     tick={{ fontSize: 11, fill: 'var(--fz-muted)' }}
                     tickLine={false}
+                    tickMargin={6}
+                    padding={{ left: 6, right: 6 }}
                     axisLine={{ stroke: 'var(--fz-hairline)', strokeWidth: 1 }}
                     minTickGap={24}
                   />
@@ -733,6 +735,8 @@ function UserDashboard() {
                     axisLine={false}
                     tickFormatter={axisFlow}
                     width={48}
+                    padding={{ top: 10, bottom: 10 }}
+                    domain={[0, (dataMax: number) => (dataMax > 0 ? dataMax : 1)]}
                   />
                   <Tooltip
                     content={({ active, payload, label }) =>
@@ -749,8 +753,9 @@ function UserDashboard() {
                   <Area
                     type="monotone"
                     dataKey="flow"
+                    baseValue={0}
                     stroke="var(--fz-accent)"
-                    strokeWidth={2.4}
+                    strokeWidth={2.2}
                     fill="url(#fzUserFlowAreaGrad)"
                     dot={false}
                     activeDot={{ r: 4, stroke: 'var(--fz-accent)', strokeWidth: 2, fill: 'var(--fz-surface)' }}
