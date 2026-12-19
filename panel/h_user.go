@@ -211,7 +211,7 @@ func userPackage(c *Ctx) any {
 		forwards = append(forwards, f.m)
 	}
 
-	todayFlow, weekFlow, monthFlow := computeUserFlowSummary(u, time.Now())
+	todayFlow, last24hFlow, weekFlow, monthFlow := computeUserFlowSummary(u, time.Now())
 
 	return ok(map[string]any{
 		"userInfo":          userInfo,
@@ -219,6 +219,7 @@ func userPackage(c *Ctx) any {
 		"forwards":          forwards,
 		"statisticsFlows":   last24HoursFlow(u.ID),
 		"todayFlow":         todayFlow,
+		"last24hFlow":       last24hFlow,
 		"weekFlow":          weekFlow,
 		"monthFlow":         monthFlow,
 	})

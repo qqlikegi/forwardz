@@ -298,20 +298,22 @@ export async function runResetFlowTask(
   return true;
 }
 
-// ---------- 用户周期流量统计（今日 / 本周 / 本月） ----------
+// ---------- 用户周期流量统计（今日 / 最近 24 小时 / 本周 / 本月） ----------
 
 export interface UserFlowSummary {
   todayFlow: number;
+  last24hFlow: number;
   weekFlow: number;
   monthFlow: number;
 }
 
 /**
- * 计算单个用户今日、本周（自然周周一至今）、本月（1日至今）的总使用流量（字节）：
+ * 计算单个用户今日、最近 24 小时（滚动 24h）、本周（自然周周一至今）、本月（本月初至今）的总使用流量（字节）：
  * - 今日已完成整点：statistics_flow 今日 01:00 起累计与 user_flow_daily 今日累计取较大值；
+ * - 最近 24 小时已完成整点：statistics_flow 中最近 24 小时内最多 24 条整点记录之和；
  * - 本周 / 本月之前各天：来自 user_flow_daily 的 [weekStart, today) 与 [monthStart, today)；
  * - 当前未入账小时增量 pending：与最近整点快照求差（若流量被重置导致为负，则取当前累计）；
- *   若尚无整点快照且用户为今日新建，则直接计入当前累计，避免新用户首小时显示 0。
+ *   若尚无整点快照且用户为窗口内新建，则直接计入当前累计，避免新用户首小时显示 0。
  */
 export function computeUserFlowSummary(
   db: PanelDB,
@@ -323,6 +325,7 @@ export function computeUserFlowSummary(
   const weekStart = formatLocalWeekStart(nowMs, tzOffsetMin);
   const monthStart = `${formatLocalMonth(nowMs, tzOffsetMin)}-01`;
   const dayStart = localDayStartMs(nowMs, tzOffsetMin);
+  const since24h = nowMs - 24 * 3600_000;
 
   const todayStatsRow = db.sql
     .exec<{ s: number }>(
@@ -339,6 +342,18 @@ export function computeUserFlowSummary(
     )
     .one();
   const todayDone = Math.max(Number(todayStatsRow.s) || 0, Number(todayDailyRow.s) || 0);
+
+  const last24hStatsRow = db.sql
+    .exec<{ s: number }>(
+      `SELECT COALESCE(SUM(flow), 0) AS s FROM (
+         SELECT flow FROM statistics_flow
+         WHERE user_id = ? AND created_time > ?
+         ORDER BY id DESC LIMIT 24
+       )`,
+      u.id,
+      since24h,
+    )
+    .one();
 
   const weekPrevRow = db.sql
     .exec<{ s: number }>(
@@ -366,17 +381,21 @@ export function computeUserFlowSummary(
 
   const used = u.inFlow + u.outFlow;
   let pending = 0;
+  let pending24h = 0;
   if (lastRow !== undefined) {
     pending = used - Number(lastRow.total_flow);
     if (pending < 0) pending = used;
-  } else if (u.createdTime >= dayStart) {
-    pending = used;
+    pending24h = pending;
+  } else {
+    if (u.createdTime >= dayStart) pending = used;
+    if (u.createdTime >= since24h) pending24h = used;
   }
 
   const todayFlow = todayDone + pending;
+  const last24hFlow = (Number(last24hStatsRow.s) || 0) + pending24h;
   const weekFlow = (Number(weekPrevRow.s) || 0) + todayFlow;
   const monthFlow = (Number(monthPrevRow.s) || 0) + todayFlow;
-  return { todayFlow, weekFlow, monthFlow };
+  return { todayFlow, last24hFlow, weekFlow, monthFlow };
 }
 
 // ---------- 管理员首页数据总览 ----------

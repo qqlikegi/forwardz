@@ -2332,6 +2332,14 @@ describe("ForwardZ CF Panel End-to-End", () => {
             .reduce((acc, r) => acc + r.flow, 0);
           return { one: () => ({ s: sum }), toArray: () => [{ s: sum }] };
         }
+        if (sql.includes("FROM statistics_flow") && sql.includes("created_time > ?")) {
+          const [uid, since] = args as [number, number];
+          const sum = statsRows
+            .filter((r) => r.user_id === uid && r.created_time > since)
+            .slice(-24)
+            .reduce((acc, r) => acc + r.flow, 0);
+          return { one: () => ({ s: sum }), toArray: () => [{ s: sum }] };
+        }
         if (sql.includes("FROM user_flow_daily WHERE user_id = ? AND day = ?")) {
           const [uid, day] = args as [number, string];
           const sum = dailyRows
@@ -2362,7 +2370,9 @@ describe("ForwardZ CF Panel End-to-End", () => {
     const satDayStart = localDayStartMs(satNow, tz);
     const mockDb1 = makeMockDb(
       [
-        // 00:00:05 整点统计属于昨日最后一小时，不计入今日
+        // 超过 24 小时前（昨日 09:00），不应计入最近 24 小时
+        { user_id: 7, flow: 777, total_flow: 4001, created_time: satNow - 25 * 3600_000 },
+        // 00:00:05 整点统计属于昨日最后一小时，不计入今日，但仍在最近 24 小时内
         { user_id: 7, flow: 999, total_flow: 5000, created_time: satDayStart + 5_000 },
         // 今日 09:00 整点入账 300
         { user_id: 7, flow: 300, total_flow: 5300, created_time: satDayStart + 9 * 3600_000 },
@@ -2391,10 +2401,11 @@ describe("ForwardZ CF Panel End-to-End", () => {
     };
     const sum1 = computeUserFlowSummary(mockDb1, baseUser, tz, satNow);
     expect(sum1.todayFlow).toBe(450);            // 300 + 150（不含 00:00 的 999）
+    expect(sum1.last24hFlow).toBe(999 + 300 + 150); // 1449（含 24h 内的 00:00，不含 25h 前的 777）
     expect(sum1.weekFlow).toBe(1000 + 500 + 450); // 1950
     expect(sum1.monthFlow).toBe(2000 + 1000 + 500 + 450); // 3950
 
-    // 2b. 流量中途被重置（used=80 < lastTotal=5300 => pending=80，今日/本周/本月历史不丢失）
+    // 2b. 流量中途被重置（used=80 < lastTotal=5300 => pending=80，今日/最近24h/本周/本月历史不丢失）
     const sumReset = computeUserFlowSummary(
       mockDb1,
       { ...baseUser, inFlow: 50, outFlow: 30 },
@@ -2402,6 +2413,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
       satNow,
     );
     expect(sumReset.todayFlow).toBe(380);
+    expect(sumReset.last24hFlow).toBe(999 + 300 + 80);
     expect(sumReset.weekFlow).toBe(1880);
     expect(sumReset.monthFlow).toBe(3880);
 
@@ -2550,14 +2562,15 @@ describe("ForwardZ CF Panel End-to-End", () => {
       expect(await resp.text()).toBe("ok");
     };
 
-    // 首次上报 600KB（尚未触发整点任务，因新用户为今日新建，应实时体现在今日/本周/本月）
+    // 首次上报 600KB（尚未触发整点任务，因新用户为今日新建，应实时体现在今日/最近24h/本周/本月）
     await uploadFlow(200_000, 400_000);
-    const pkgLive1 = await apiPost<{ todayFlow: number; weekFlow: number; monthFlow: number }>(
+    const pkgLive1 = await apiPost<{ todayFlow: number; last24hFlow: number; weekFlow: number; monthFlow: number }>(
       "/api/v1/user/package",
       {},
       userToken,
     );
     expect(pkgLive1.data.todayFlow).toBe(600_000);
+    expect(pkgLive1.data.last24hFlow).toBe(600_000);
     expect(pkgLive1.data.weekFlow).toBe(600_000);
     expect(pkgLive1.data.monthFlow).toBe(600_000);
 
@@ -2565,24 +2578,26 @@ describe("ForwardZ CF Panel End-to-End", () => {
     const stub = env.PANEL_HUB.getByName("main");
     await stub.runHourlyStats();
     await uploadFlow(100_000, 150_000);
-    const pkgLive2 = await apiPost<{ todayFlow: number; weekFlow: number; monthFlow: number }>(
+    const pkgLive2 = await apiPost<{ todayFlow: number; last24hFlow: number; weekFlow: number; monthFlow: number }>(
       "/api/v1/user/package",
       {},
       userToken,
     );
     expect(pkgLive2.data.todayFlow).toBe(850_000);
+    expect(pkgLive2.data.last24hFlow).toBe(850_000);
     expect(pkgLive2.data.weekFlow).toBe(850_000);
     expect(pkgLive2.data.monthFlow).toBe(850_000);
 
     // 管理员重置用户流量后再上报 100KB -> 已入账 600KB + 重置后新增 100KB = 700KB（不归零丢失）
     expect((await apiPost("/api/v1/user/reset", { id: normalUser.id, type: 1 }, adminToken)).code).toBe(0);
     await uploadFlow(40_000, 60_000);
-    const pkgAfterReset = await apiPost<{ todayFlow: number; weekFlow: number; monthFlow: number }>(
+    const pkgAfterReset = await apiPost<{ todayFlow: number; last24hFlow: number; weekFlow: number; monthFlow: number }>(
       "/api/v1/user/package",
       {},
       userToken,
     );
     expect(pkgAfterReset.data.todayFlow).toBe(700_000);
+    expect(pkgAfterReset.data.last24hFlow).toBe(700_000);
     expect(pkgAfterReset.data.weekFlow).toBe(700_000);
     expect(pkgAfterReset.data.monthFlow).toBe(700_000);
 

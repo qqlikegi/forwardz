@@ -309,6 +309,7 @@ export function handleUserPackage(deps: UserRouteDeps, claims: Claims): R {
     forwards,
     statisticsFlows: deps.db.last24HoursFlow(u.id, deps.tzOffsetMin),
     todayFlow: summary.todayFlow,
+    last24hFlow: summary.last24hFlow,
     weekFlow: summary.weekFlow,
     monthFlow: summary.monthFlow,
   });

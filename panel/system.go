@@ -111,16 +111,17 @@ func setupInit(c *Ctx) any {
 	})
 }
 
-// ---------- 用户周期流量统计（今日 / 本周 / 本月） ----------
+// ---------- 用户周期流量统计（今日 / 最近 24 小时 / 本周 / 本月） ----------
 
-func computeUserFlowSummary(u *User, now time.Time) (todayFlow, weekFlow, monthFlow int64) {
+func computeUserFlowSummary(u *User, now time.Time) (todayFlow, last24hFlow, weekFlow, monthFlow int64) {
 	today := now.Format("2006-01-02")
 	monthStart := now.Format("2006-01") + "-01"
 	daysSinceMonday := (int(now.Weekday()) + 6) % 7
 	weekStart := time.Date(now.Year(), now.Month(), now.Day()-daysSinceMonday, 0, 0, 0, 0, now.Location()).Format("2006-01-02")
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).UnixMilli()
+	since24h := now.Add(-24 * time.Hour).UnixMilli()
 
-	var todayStats, todayDaily, weekPrev, monthPrev int64
+	var todayStats, todayDaily, last24hStats, weekPrev, monthPrev int64
 	_ = db.QueryRow("SELECT COALESCE(SUM(flow), 0) FROM statistics_flow WHERE user_id = ? AND created_time >= ?", u.ID, dayStart+60000).Scan(&todayStats)
 	_ = db.QueryRow("SELECT COALESCE(SUM(flow), 0) FROM user_flow_daily WHERE user_id = ? AND day = ?", u.ID, today).Scan(&todayDaily)
 	todayDone := todayStats
@@ -128,21 +129,34 @@ func computeUserFlowSummary(u *User, now time.Time) (todayFlow, weekFlow, monthF
 		todayDone = todayDaily
 	}
 
+	_ = db.QueryRow(`SELECT COALESCE(SUM(flow), 0) FROM (
+		SELECT flow FROM statistics_flow
+		WHERE user_id = ? AND created_time > ?
+		ORDER BY id DESC LIMIT 24
+	)`, u.ID, since24h).Scan(&last24hStats)
+
 	_ = db.QueryRow("SELECT COALESCE(SUM(flow), 0) FROM user_flow_daily WHERE user_id = ? AND day >= ? AND day < ?", u.ID, weekStart, today).Scan(&weekPrev)
 	_ = db.QueryRow("SELECT COALESCE(SUM(flow), 0) FROM user_flow_daily WHERE user_id = ? AND day >= ? AND day < ?", u.ID, monthStart, today).Scan(&monthPrev)
 
 	used := u.InFlow + u.OutFlow
-	var pending, last int64
+	var pending, pending24h, last int64
 	if err := db.QueryRow("SELECT total_flow FROM statistics_flow WHERE user_id = ? ORDER BY id DESC LIMIT 1", u.ID).Scan(&last); err == nil {
 		pending = used - last
 		if pending < 0 {
 			pending = used
 		}
-	} else if u.CreatedTime >= dayStart {
-		pending = used
+		pending24h = pending
+	} else {
+		if u.CreatedTime >= dayStart {
+			pending = used
+		}
+		if u.CreatedTime >= since24h {
+			pending24h = used
+		}
 	}
 
 	todayFlow = todayDone + pending
+	last24hFlow = last24hStats + pending24h
 	weekFlow = weekPrev + todayFlow
 	monthFlow = monthPrev + todayFlow
 	return

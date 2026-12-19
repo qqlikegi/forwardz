@@ -75,7 +75,7 @@ function UserDashboard() {
   const [userTunnels, setUserTunnels] = useState<UserTunnel[]>([]);
   const [forwardList, setForwardList] = useState<Forward[]>([]);
   const [statisticsFlows, setStatisticsFlows] = useState<StatisticsFlow[]>([]);
-  const [flowSummary, setFlowSummary] = useState({ todayFlow: 0, monthFlow: 0 });
+  const [flowSummary, setFlowSummary] = useState({ last24hFlow: 0, monthFlow: 0 });
   const [selectedTunnelId, setSelectedTunnelId] = useState<number | null>(null);
   const [forwardSearch, setForwardSearch] = useState('');
 
@@ -156,7 +156,7 @@ function UserDashboard() {
     setUserTunnels([]);
     setForwardList([]);
     setStatisticsFlows([]);
-    setFlowSummary({ todayFlow: 0, monthFlow: 0 });
+    setFlowSummary({ last24hFlow: 0, monthFlow: 0 });
     setSelectedTunnelId(null);
     setForwardSearch('');
 
@@ -178,7 +178,7 @@ function UserDashboard() {
         setForwardList(data.forwards || []);
         setStatisticsFlows(data.statisticsFlows || []);
         setFlowSummary({
-          todayFlow: Number(data.todayFlow) || 0,
+          last24hFlow: Number(data.last24hFlow ?? data.todayFlow) || 0,
           monthFlow: Number(data.monthFlow) || 0,
         });
 
@@ -533,7 +533,7 @@ function UserDashboard() {
 
   return (
     <div className="px-3 lg:px-6 py-2 lg:py-4 space-y-4">
-      {/* 顶部四模块：总使用量（含配额） / 转发用量（含配额） / 今日流量 / 本月流量 */}
+      {/* 顶部四模块：总使用量（含配额） / 转发用量（含配额） / 最近24小时 / 本月流量 */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3 lg:gap-4 items-stretch">
         {/* 模块 1：总使用量（整合总流量 + 已用流量） */}
         <Card className="fz-card h-full">
@@ -619,12 +619,12 @@ function UserDashboard() {
           </CardBody>
         </Card>
 
-        {/* 模块 3：今日流量 */}
+        {/* 模块 3：最近24小时 */}
         <Card className="fz-card h-full">
           <CardBody className="p-3 lg:p-3.5 flex flex-col justify-between gap-2">
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <p className="text-xs text-default-500 truncate">今日流量</p>
+                <p className="text-xs text-default-500 truncate">最近24小时</p>
                 <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
                   <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
                     <path
@@ -637,12 +637,12 @@ function UserDashboard() {
               </div>
               <p
                 className="text-base sm:text-lg lg:text-xl font-bold tabular-nums text-foreground truncate leading-tight"
-                title={formatFlow(flowSummary.todayFlow)}
+                title={formatFlow(flowSummary.last24hFlow)}
               >
-                {formatFlow(flowSummary.todayFlow)}
+                {formatFlow(flowSummary.last24hFlow)}
               </p>
             </div>
-            <p className="text-[11px] text-default-500 truncate">今日 00:00 起</p>
+            <p className="text-[11px] text-default-500 truncate">滚动 24 小时</p>
           </CardBody>
         </Card>
 
@@ -669,7 +669,7 @@ function UserDashboard() {
                 {formatFlow(flowSummary.monthFlow)}
               </p>
             </div>
-            <p className="text-[11px] text-default-500 truncate">本月 1 日至今</p>
+            <p className="text-[11px] text-default-500 truncate">本月初至今</p>
           </CardBody>
         </Card>
       </div>
@@ -710,7 +710,7 @@ function UserDashboard() {
               <p className="text-sm text-default-500">暂无流量统计数据</p>
             </div>
           ) : (
-            <div className="h-48 sm:h-56 lg:h-60 w-full">
+            <div className="h-44 sm:h-52 lg:h-52 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={chartData} margin={{ top: 8, right: 12, left: -8, bottom: 0 }} accessibilityLayer={false}>
                   <defs>
@@ -792,7 +792,7 @@ function UserDashboard() {
             </div>
           </CardHeader>
           <Divider />
-          <CardBody className="p-3 sm:p-3.5 flex-1">
+          <CardBody className="p-2.5 sm:p-3 flex-1">
             {userTunnels.length === 0 ? (
               <div className="flex flex-col items-center justify-center text-center py-12">
                 <svg className="w-10 h-10 text-default-400 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -806,7 +806,7 @@ function UserDashboard() {
                 <p className="text-sm text-default-500">暂无转发隧道</p>
               </div>
             ) : (
-              <div className="space-y-2.5 lg:max-h-[540px] lg:overflow-y-auto lg:pr-1">
+              <div className="space-y-2 lg:max-h-[540px] lg:overflow-y-auto lg:pr-1">
                 {userTunnels.map(tunnel => {
                   const expStatus = getExpStatus(tunnel.expTime);
                   const isSelected = effectiveTunnelId === tunnel.tunnelId;
@@ -825,7 +825,7 @@ function UserDashboard() {
                         setSelectedTunnelId(prev => (prev === tunnel.tunnelId ? null : tunnel.tunnelId))
                       }
                       aria-pressed={isSelected}
-                      className="fz-subcard w-full text-left p-3 flex flex-col gap-2.5 cursor-pointer transition-all"
+                      className="fz-subcard w-full text-left p-2.5 flex flex-col gap-2 cursor-pointer transition-all"
                       style={
                         isSelected
                           ? {
@@ -934,7 +934,7 @@ function UserDashboard() {
             </div>
           </CardHeader>
           <Divider />
-          <CardBody className="p-3 sm:p-3.5 flex-1 flex flex-col gap-3">
+          <CardBody className="@container p-2.5 sm:p-3 flex-1 flex flex-col gap-2.5">
             {/* 移动端快捷隧道切换条（PC 端左侧已有完整隧道列表，无需重复显示） */}
             {userTunnels.length > 1 && (
               <div className="lg:hidden flex items-center gap-1.5 overflow-x-auto pb-0.5 -mx-0.5 px-0.5">
@@ -1016,41 +1016,46 @@ function UserDashboard() {
                 </Button>
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-2.5 lg:max-h-[540px] lg:overflow-y-auto lg:pr-1 content-start">
+              <div className="grid grid-cols-1 @[460px]:grid-cols-2 gap-2 lg:max-h-[540px] lg:overflow-y-auto lg:pr-1 content-start">
                 {filteredForwards.map(forward => {
                   const inLabel = formatInAddress(forward.inIp, forward.inPort);
                   const outLabel = formatRemoteAddress(forward.remoteAddr);
                   const multiIn = hasMultipleIps(forward.inIp);
                   const multiOut = hasMultipleRemoteAddresses(forward.remoteAddr);
+                  const upText = formatFlow(forward.inFlow || 0);
+                  const downText = formatFlow(forward.outFlow || 0);
+                  const billText = formatFlow(calculateForwardBillingFlow(forward));
 
                   return (
-                    <div key={forward.id} className="fz-subcard p-3 flex flex-col justify-between gap-2.5 min-w-0">
-                      <div className="space-y-2 min-w-0">
+                    <div key={forward.id} className="fz-subcard p-2.5 flex flex-col justify-between gap-1.5 min-w-0">
+                      <div className="space-y-1.5 min-w-0">
                         {/* 标题行：转发名称 + 所属隧道标签 */}
-                        <div className="flex items-center justify-between gap-2 min-w-0">
-                          <h4 className="font-semibold text-foreground text-sm truncate" title={forward.name}>
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <h4 className="font-semibold text-foreground text-[13px] leading-tight truncate" title={forward.name}>
                             {forward.name}
                           </h4>
                           {effectiveTunnelId === null && forward.tunnelName && (
-                            <span className="fz-cell px-1.5 py-0.5 text-[10px] text-default-500 truncate max-w-[110px] flex-shrink-0">
+                            <span className="fz-cell px-1.5 py-0.5 text-[10px] leading-none text-default-500 truncate max-w-[96px] flex-shrink-0">
                               {forward.tunnelName}
                             </span>
                           )}
                         </div>
 
-                        {/* 入口 / 目标地址（点击即可复制或查看多地址列表） */}
-                        <div className="space-y-1.5">
+                        {/* 入口 / 目标地址（精简高度，点击复制或弹窗查看全部） */}
+                        <div className="space-y-1">
                           <button
                             type="button"
                             onClick={() => showAddressModal(forward.inIp, forward.inPort, '入口地址')}
                             title={multiIn ? '点击查看全部入口地址' : `点击复制 ${inLabel}`}
-                            className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer text-left min-w-0"
+                            className="w-full h-6 flex items-center gap-1.5 px-1.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer text-left min-w-0"
                           >
                             <span className="text-[10px] font-semibold leading-none px-1 py-0.5 rounded bg-emerald-500/15 flex-shrink-0">
                               入
                             </span>
-                            <code className="font-mono text-xs truncate flex-1 min-w-0">{inLabel || '-'}</code>
-                            <svg className="w-3 h-3 opacity-60 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                            <code className="font-mono text-[11px] leading-none truncate flex-1 min-w-0">
+                              {inLabel || '-'}
+                            </code>
+                            <svg className="w-3 h-3 opacity-55 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
                               <rect width="13" height="13" x="9" y="9" rx="2" />
                               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                             </svg>
@@ -1060,13 +1065,15 @@ function UserDashboard() {
                             type="button"
                             onClick={() => showRemoteAddressModal(forward.remoteAddr, '目标地址')}
                             title={multiOut ? '点击查看全部目标地址' : `点击复制 ${outLabel}`}
-                            className="w-full flex items-center gap-1.5 px-2 py-1.5 rounded-md bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 transition-colors cursor-pointer text-left min-w-0"
+                            className="w-full h-6 flex items-center gap-1.5 px-1.5 rounded bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 transition-colors cursor-pointer text-left min-w-0"
                           >
                             <span className="text-[10px] font-semibold leading-none px-1 py-0.5 rounded bg-blue-500/15 flex-shrink-0">
                               出
                             </span>
-                            <code className="font-mono text-xs truncate flex-1 min-w-0">{outLabel || '-'}</code>
-                            <svg className="w-3 h-3 opacity-60 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
+                            <code className="font-mono text-[11px] leading-none truncate flex-1 min-w-0">
+                              {outLabel || '-'}
+                            </code>
+                            <svg className="w-3 h-3 opacity-55 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
                               <rect width="13" height="13" x="9" y="9" rx="2" />
                               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
                             </svg>
@@ -1074,26 +1081,23 @@ function UserDashboard() {
                         </div>
                       </div>
 
-                      {/* 底部流量统计：宽裕三列展示，避免 .XX GB 截断 */}
-                      <div className="pt-2 border-t border-[var(--fz-hairline)] grid grid-cols-3 gap-1.5 text-xs tabular-nums">
-                        <div className="text-center min-w-0">
-                          <div className="text-[11px] text-default-500 mb-0.5">上传</div>
-                          <div className="font-semibold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
-                            {formatFlow(forward.inFlow || 0)}
-                          </div>
-                        </div>
-                        <div className="text-center min-w-0">
-                          <div className="text-[11px] text-default-500 mb-0.5">下载</div>
-                          <div className="font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">
-                            {formatFlow(forward.outFlow || 0)}
-                          </div>
-                        </div>
-                        <div className="text-center min-w-0">
-                          <div className="text-[11px] text-default-500 mb-0.5">计费</div>
-                          <div className="font-semibold text-primary whitespace-nowrap">
-                            {formatFlow(calculateForwardBillingFlow(forward))}
-                          </div>
-                        </div>
+                      {/* 单行精简流量栏：完整保留 .XX GB，紧凑无遮挡 */}
+                      <div
+                        className="pt-1.5 border-t border-[var(--fz-hairline)] flex items-center justify-between gap-1.5 text-[11px] leading-none tabular-nums"
+                        title={`上传 ${upText} · 下载 ${downText} · 计费 ${billText}`}
+                      >
+                        <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                          <span className="text-default-400">↑</span>
+                          <span className="font-semibold text-emerald-600 dark:text-emerald-400">{upText}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                          <span className="text-default-400">↓</span>
+                          <span className="font-semibold text-amber-600 dark:text-amber-400">{downText}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+                          <span className="text-default-400">计</span>
+                          <span className="font-semibold text-primary">{billText}</span>
+                        </span>
                       </div>
                     </div>
                   );
