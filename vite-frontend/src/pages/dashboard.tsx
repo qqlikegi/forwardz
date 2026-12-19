@@ -541,7 +541,7 @@ function UserDashboard() {
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs text-default-500 truncate">总使用量</p>
-                <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-green)] flex-shrink-0">
+                <div className="p-1.5 rounded-[var(--fz-r-cell)] bg-[var(--fz-fill)] text-[var(--fz-green)] flex-shrink-0">
                   <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
                     <path d="M5.2 8.6h2v7.9h-2zM2.7 8.6h7L6.2 4.2zM12.8 3.5h2v7.9h-2zM10.3 11.4h7l-3.5 4.4z" />
                   </svg>
@@ -581,7 +581,7 @@ function UserDashboard() {
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs text-default-500 truncate">转发用量</p>
-                <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
+                <div className="p-1.5 rounded-[var(--fz-r-cell)] bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
                   <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
                     <path
                       fillRule="evenodd"
@@ -625,7 +625,7 @@ function UserDashboard() {
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs text-default-500 truncate">今天用量</p>
-                <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
+                <div className="p-1.5 rounded-[var(--fz-r-cell)] bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
                   <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
                     <path
                       fillRule="evenodd"
@@ -652,7 +652,7 @@ function UserDashboard() {
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <p className="text-xs text-default-500 truncate">本月已用</p>
-                <div className="p-1.5 rounded-lg bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
+                <div className="p-1.5 rounded-[var(--fz-r-cell)] bg-[var(--fz-fill)] text-[var(--fz-accent)] flex-shrink-0">
                   <svg className="w-3.5 h-3.5 sm:w-4 sm:h-4" fill="currentColor" viewBox="0 0 20 20">
                     <path
                       fillRule="evenodd"
@@ -825,7 +825,7 @@ function UserDashboard() {
                         setSelectedTunnelId(prev => (prev === tunnel.tunnelId ? null : tunnel.tunnelId))
                       }
                       aria-pressed={isSelected}
-                      className="fz-subcard w-full text-left p-2.5 flex flex-col gap-2 cursor-pointer transition-all"
+                      className="fz-subcard w-full text-left px-2.5 pb-2.5 pt-0 flex flex-col cursor-pointer transition-all"
                       style={
                         isSelected
                           ? {
@@ -835,26 +835,24 @@ function UserDashboard() {
                           : undefined
                       }
                     >
-                      {/* 头部：隧道名称 + 计费方式 + 到期状态 */}
-                      <div className="flex items-start justify-between gap-2 min-w-0">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <h3 className="text-sm font-semibold text-foreground truncate">
-                              {tunnel.tunnelName}
-                            </h3>
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex-shrink-0 ${
-                                tunnel.tunnelFlow === 1
-                                  ? 'bg-blue-500/12 text-blue-600 dark:text-blue-300'
-                                  : 'bg-orange-500/12 text-orange-600 dark:text-orange-300'
-                              }`}
-                            >
-                              {tunnel.tunnelFlow === 1 ? '单向' : '双向'}
-                            </span>
-                          </div>
+                      {/* 头部：上下等距严格居中（隧道名称 + 计费方式 + 到期状态） */}
+                      <div className="py-2 flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <h3 className="text-sm font-semibold leading-none text-foreground truncate">
+                            {tunnel.tunnelName}
+                          </h3>
+                          <span
+                            className={`inline-flex items-center px-1.5 py-0.5 rounded-[var(--fz-r-cell)] text-[10px] leading-none font-medium flex-shrink-0 ${
+                              tunnel.tunnelFlow === 1
+                                ? 'bg-blue-500/12 text-blue-600 dark:text-blue-300'
+                                : 'bg-orange-500/12 text-orange-600 dark:text-orange-300'
+                            }`}
+                          >
+                            {tunnel.tunnelFlow === 1 ? '单向' : '双向'}
+                          </span>
                         </div>
                         <span
-                          className={`px-2 py-0.5 rounded-md text-[11px] font-medium border whitespace-nowrap flex-shrink-0 ${expStatus.bg} ${expStatus.color}`}
+                          className={`inline-flex items-center px-2 py-0.5 rounded-[var(--fz-r-cell)] text-[11px] leading-none font-medium border whitespace-nowrap flex-shrink-0 ${expStatus.bg} ${expStatus.color}`}
                         >
                           {expStatus.text}
                         </span>
@@ -914,7 +912,7 @@ function UserDashboard() {
                     type="button"
                     onClick={() => setSelectedTunnelId(null)}
                     title="点击取消隧道筛选"
-                    className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer max-w-[160px] transition-colors"
+                    className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--fz-r-cell)] text-[11px] font-medium cursor-pointer max-w-[160px] transition-colors"
                     style={{
                       background: 'var(--fz-accent-soft)',
                       color: 'var(--fz-accent-text)',
@@ -941,7 +939,7 @@ function UserDashboard() {
                 <button
                   type="button"
                   onClick={() => setSelectedTunnelId(null)}
-                  className="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
+                  className="px-2.5 py-1 rounded-[var(--fz-r-cell)] text-xs font-medium whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
                   style={
                     effectiveTunnelId === null
                       ? {
@@ -967,7 +965,7 @@ function UserDashboard() {
                       onClick={() =>
                         setSelectedTunnelId(prev => (prev === tunnel.tunnelId ? null : tunnel.tunnelId))
                       }
-                      className="px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
+                      className="px-2.5 py-1 rounded-[var(--fz-r-cell)] text-xs font-medium whitespace-nowrap flex-shrink-0 cursor-pointer transition-colors"
                       style={
                         active
                           ? {
@@ -1017,7 +1015,7 @@ function UserDashboard() {
               </div>
             ) : (
               <div className="@container w-full lg:max-h-[540px] lg:overflow-y-auto lg:pr-0.5">
-                <div className="grid grid-cols-1 @[420px]:grid-cols-2 @[560px]:grid-cols-3 @[700px]:grid-cols-4 gap-2 content-start">
+                <div className="grid grid-cols-1 @[420px]:grid-cols-2 @[580px]:grid-cols-3 @[740px]:grid-cols-4 gap-2 content-start">
                   {filteredForwards.map(forward => {
                     const inLabel = formatInAddress(forward.inIp, forward.inPort);
                     const outLabel = formatRemoteAddress(forward.remoteAddr);
@@ -1028,42 +1026,42 @@ function UserDashboard() {
                     const billText = formatFlow(calculateForwardBillingFlow(forward));
 
                     return (
-                      <div key={forward.id} className="fz-subcard p-2 flex flex-col justify-between gap-1.5 min-w-0">
-                        <div className="space-y-1 min-w-0">
-                          {/* 标题行：转发名称 + 所属隧道标签 */}
-                          <div className="flex items-center justify-between gap-1 min-w-0">
-                            <h4 className="font-semibold text-foreground text-xs leading-tight truncate" title={forward.name}>
+                      <div key={forward.id} className="fz-subcard px-2 pb-2 pt-0 flex flex-col justify-between gap-1.5 min-w-0">
+                        <div className="min-w-0">
+                          {/* 标题行：上下等距严格居中（转发名称 + 所属隧道标签） */}
+                          <div className="py-2 flex items-center justify-between gap-1 min-w-0">
+                            <h4 className="font-semibold text-foreground text-xs leading-none truncate" title={forward.name}>
                               {forward.name}
                             </h4>
                             {effectiveTunnelId === null && forward.tunnelName && (
-                              <span className="fz-cell px-1 py-0.5 text-[10px] leading-none text-default-500 truncate max-w-[68px] flex-shrink-0">
+                              <span className="fz-cell inline-flex items-center px-1.5 py-0.5 text-[10px] leading-none text-default-500 truncate max-w-[68px] flex-shrink-0">
                                 {forward.tunnelName}
                               </span>
                             )}
                           </div>
 
-                          {/* 入口 / 目标地址（紧凑无留白，点击即复制或弹窗查看多地址） */}
+                          {/* 入站 / 出站地址（地址居中展示，点击即复制或弹窗查看多地址） */}
                           <div className="space-y-1">
                             <button
                               type="button"
-                              onClick={() => showAddressModal(forward.inIp, forward.inPort, '入口地址')}
-                              title={multiIn ? '点击查看全部入口地址' : `点击复制 ${inLabel}`}
-                              className="w-full h-[22px] flex items-center gap-1 px-1.5 rounded bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer text-left min-w-0"
+                              onClick={() => showAddressModal(forward.inIp, forward.inPort, '入站地址')}
+                              title={multiIn ? '点击查看全部入站地址' : `点击复制 ${inLabel}`}
+                              className="w-full h-[22px] flex items-center gap-1 px-1.5 rounded-[var(--fz-r-cell)] bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer min-w-0"
                             >
-                              <span className="text-[10px] font-semibold leading-none opacity-80 flex-shrink-0">入</span>
-                              <code className="font-mono text-[10.5px] leading-none truncate flex-1 min-w-0">
+                              <span className="text-[10px] font-semibold leading-none opacity-80 flex-shrink-0">入站</span>
+                              <code className="font-mono text-[10.5px] leading-none truncate flex-1 min-w-0 text-center">
                                 {inLabel || '-'}
                               </code>
                             </button>
 
                             <button
                               type="button"
-                              onClick={() => showRemoteAddressModal(forward.remoteAddr, '目标地址')}
-                              title={multiOut ? '点击查看全部目标地址' : `点击复制 ${outLabel}`}
-                              className="w-full h-[22px] flex items-center gap-1 px-1.5 rounded bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 transition-colors cursor-pointer text-left min-w-0"
+                              onClick={() => showRemoteAddressModal(forward.remoteAddr, '出站地址')}
+                              title={multiOut ? '点击查看全部出站地址' : `点击复制 ${outLabel}`}
+                              className="w-full h-[22px] flex items-center gap-1 px-1.5 rounded-[var(--fz-r-cell)] bg-blue-500/10 hover:bg-blue-500/20 text-blue-700 dark:text-blue-300 transition-colors cursor-pointer min-w-0"
                             >
-                              <span className="text-[10px] font-semibold leading-none opacity-80 flex-shrink-0">出</span>
-                              <code className="font-mono text-[10.5px] leading-none truncate flex-1 min-w-0">
+                              <span className="text-[10px] font-semibold leading-none opacity-80 flex-shrink-0">出站</span>
+                              <code className="font-mono text-[10.5px] leading-none truncate flex-1 min-w-0 text-center">
                                 {outLabel || '-'}
                               </code>
                             </button>
@@ -1122,7 +1120,7 @@ function UserDashboard() {
               {addressList.map(item => (
                 <div
                   key={item.id}
-                  className="flex justify-between items-center p-3 border border-default-200 dark:border-default-100 rounded-lg gap-2"
+                  className="flex justify-between items-center p-3 border border-default-200 dark:border-default-100 rounded-[var(--fz-r-cell)] gap-2"
                 >
                   <code className="text-sm flex-1 min-w-0 break-all text-foreground">{item.address}</code>
                   <Button
