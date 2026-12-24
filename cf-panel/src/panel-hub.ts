@@ -2,6 +2,13 @@ import { DurableObject } from "cloudflare:workers";
 import type { AgentMessenger, AgentResult } from "./agent/commands";
 import { loadNodePauseMap, nextNodePauseDueMs } from "./agent/node-pause";
 import {
+  getActiveTrafficPauseNodeIds,
+  ingestNodeTrafficSample,
+  loadNodeTrafficPauseMap,
+  type NodeTrafficPausePolicy,
+  saveNodeTrafficPauseMap,
+} from "./agent/node-traffic-pause";
+import {
   type Claims,
   decryptIfNeeded,
   encryptForNode,
@@ -76,6 +83,7 @@ import {
   verifyMigrationToken,
 } from "./routes/migrate";
 import {
+  autoPauseNodeByTraffic,
   type FlowReportPolicy,
   handleConfigGet,
   handleConfigList,
@@ -92,6 +100,7 @@ import {
   handleNodePause,
   handleNodeResume,
   handleNodeSyncConfig,
+  handleNodeTrafficPauseSave,
   handleNodeUpdate,
   handleNodeUpgradeAll,
   handleNodeUpgradeInfo,
@@ -104,6 +113,7 @@ import {
   normalizeVersion,
   type ReleaseCache,
   resumeDuePausedNodes,
+  rolloverTrafficPauseCycles,
   saveNodeTelemetryMap,
   type UpgradeStatusKind,
 } from "./routes/node";
@@ -206,6 +216,9 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   private telemetryCache: Map<number, NodeTelemetrySnapshot> | null = null;
   private telemetryDirty = false;
   private lastTelemetryPersistMs = 0;
+  private trafficPauseCache: Record<number, NodeTrafficPausePolicy> | null = null;
+  private trafficPauseDirty = false;
+  private lastTrafficPausePersistMs = 0;
   private readonly dnsEngine = new StrategyDnsEngine();
   private readonly releaseCache: ReleaseCache = { value: null, fetchedAt: 0 };
   private lockTail: Promise<void> = Promise.resolve();
@@ -319,25 +332,32 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     });
   }
 
-  /** 计算某节点期望的监控上报间隔：有管理员看页=2s，策略 DNS 活跃入口=10s，其余=0 节能保活 */
-  private desiredReportIntervalForNode(nodeId: number, activeDnsNodes?: Set<number>): number {
+  /** 计算某节点期望的监控上报间隔：有管理员看页=2s，策略 DNS 活跃入口=10s，启用周期流量暂停=60s，其余=0 节能保活 */
+  private desiredReportIntervalForNode(
+    nodeId: number,
+    activeDnsNodes?: Set<number>,
+    activeTrafficNodes?: Set<number>,
+  ): number {
     const hasAdmin = this.ctx
       .getWebSockets("admin")
       .some((s) => s.readyState === WebSocket.OPEN);
     if (hasAdmin) return 2;
     const dnsSet = activeDnsNodes ?? getActiveStrategyDnsNodeIds(this.db);
-    return dnsSet.has(nodeId) ? 10 : 0;
+    if (dnsSet.has(nodeId)) return 10;
+    const tpSet = activeTrafficNodes ?? this.getActiveTrafficPauseIds();
+    return tpSet.has(nodeId) ? 60 : 0;
   }
 
-  /** 按当前管理员状态与策略 DNS 活跃入口，为在线节点下发精准上报频率 */
+  /** 按当前管理员状态、策略 DNS 活跃入口与周期流量暂停节点，为在线节点下发精准上报频率 */
   private syncAllNodeReportIntervals(policy?: FlowReportPolicy): number {
     const activeDnsNodes = getActiveStrategyDnsNodeIds(this.db);
+    const activeTrafficNodes = this.getActiveTrafficPauseIds();
     let pushed = 0;
     for (const ws of this.ctx.getWebSockets("node")) {
       if (ws.readyState !== WebSocket.OPEN) continue;
       const att = ws.deserializeAttachment() as WsAttachment | null;
       if (!att?.isNode) continue;
-      const sec = this.desiredReportIntervalForNode(att.id, activeDnsNodes);
+      const sec = this.desiredReportIntervalForNode(att.id, activeDnsNodes, activeTrafficNodes);
       try {
         this.sendRawToNode(ws, att.secret, this.buildReportIntervalPayload(sec, policy));
         pushed++;
@@ -351,6 +371,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   /** 按当前是否有管理员打开节点页，动态切换节点端系统信息上报频率 */
   private notifyTelemetryMode(intervalSec: number, targetNodeId?: number): void {
     const activeDnsNodes = intervalSec === 0 ? getActiveStrategyDnsNodeIds(this.db) : null;
+    const activeTrafficNodes = intervalSec === 0 ? this.getActiveTrafficPauseIds() : null;
     const sockets =
       targetNodeId !== undefined
         ? this.ctx.getWebSockets(`node:${targetNodeId}`)
@@ -358,7 +379,14 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     for (const ws of sockets) {
       const att = ws.deserializeAttachment() as WsAttachment | null;
       if (!att?.isNode) continue;
-      const sec = intervalSec > 0 ? intervalSec : activeDnsNodes?.has(att.id) ? 10 : 0;
+      const sec =
+        intervalSec > 0
+          ? intervalSec
+          : activeDnsNodes?.has(att.id)
+            ? 10
+            : activeTrafficNodes?.has(att.id)
+              ? 60
+              : 0;
       try {
         this.sendRawToNode(ws, att.secret, this.buildReportIntervalPayload(sec));
       } catch {
@@ -502,6 +530,67 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     this.lastTelemetryPersistMs = Date.now();
   }
 
+  private getTrafficPauseMap(): Record<number, NodeTrafficPausePolicy> {
+    if (!this.trafficPauseCache) {
+      this.trafficPauseCache = loadNodeTrafficPauseMap(this.db);
+    }
+    return this.trafficPauseCache;
+  }
+
+  private reloadTrafficPauseCache(): void {
+    this.trafficPauseCache = loadNodeTrafficPauseMap(this.db);
+    this.trafficPauseDirty = false;
+    this.lastTrafficPausePersistMs = Date.now();
+  }
+
+  private flushTrafficPauseCache(): void {
+    if (!this.trafficPauseDirty || !this.trafficPauseCache) return;
+    saveNodeTrafficPauseMap(this.db, this.trafficPauseCache);
+    this.trafficPauseDirty = false;
+    this.lastTrafficPausePersistMs = Date.now();
+  }
+
+  private getActiveTrafficPauseIds(): Set<number> {
+    const map = this.getTrafficPauseMap();
+    const set = new Set<number>();
+    for (const [k, p] of Object.entries(map)) {
+      if (p.enabled) set.add(Number(k));
+    }
+    return set.size > 0 ? set : getActiveTrafficPauseNodeIds(this.db);
+  }
+
+  private async processTrafficPauseSample(
+    nodeId: number,
+    snap: NodeTelemetrySnapshot,
+  ): Promise<void> {
+    const map = this.getTrafficPauseMap();
+    const policy = map[nodeId];
+    if (!policy || !policy.enabled) return;
+    const now = Date.now();
+    const res = ingestNodeTrafficSample(policy, snap, now);
+    if (res.shouldAutoPause) {
+      saveNodeTrafficPauseMap(this.db, map);
+      this.trafficPauseDirty = false;
+      this.lastTrafficPausePersistMs = now;
+      await autoPauseNodeByTraffic(this.nodeDeps(), nodeId, res.resumeAt);
+      return;
+    }
+    if (res.rolledOver) {
+      saveNodeTrafficPauseMap(this.db, map);
+      this.trafficPauseDirty = false;
+      this.lastTrafficPausePersistMs = now;
+      return;
+    }
+    if (res.changed) {
+      this.trafficPauseDirty = true;
+      if (now - this.lastTrafficPausePersistMs >= 60_000) {
+        saveNodeTrafficPauseMap(this.db, map);
+        this.trafficPauseDirty = false;
+        this.lastTrafficPausePersistMs = now;
+      }
+    }
+  }
+
   private nodeDeps(): NodeRouteDeps {
     const tDeps = this.tunnelDeps();
     return {
@@ -514,12 +603,17 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         await this.dnsEngine.checkHealthAndFailover(this.dnsHost());
         await this.scheduleNextAlarm();
       },
+      onTrafficPauseChanged: () => {
+        this.reloadTrafficPauseCache();
+        this.syncAllNodeReportIntervals();
+      },
       onNodeDeleted: (nodeId) => {
         const map = this.getTelemetryMap();
         if (map.delete(nodeId)) {
           saveNodeTelemetryMap(this.db, map);
           this.telemetryDirty = false;
         }
+        this.reloadTrafficPauseCache();
       },
     };
   }
@@ -568,7 +662,11 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   }
 
   async runScheduledNodeResume(): Promise<number> {
+    this.flushTrafficPauseCache();
     const resumed = await resumeDuePausedNodes(this.nodeDeps());
+    if (rolloverTrafficPauseCycles(this.db, this.getTelemetryMap()) > 0) {
+      this.reloadTrafficPauseCache();
+    }
     await cleanupExpiredSpeedRules(this.forwardDeps());
     await this.dnsEngine.checkHealthAndFailover(this.dnsHost());
     return resumed;
@@ -859,6 +957,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     if (payload.includes("memory_usage")) {
       const snap = this.recordTelemetryFrame(att.id, payload);
       if (snap) {
+        await this.processTrafficPauseSample(att.id, snap);
         await this.dnsEngine.onTelemetrySample(this.dnsHost(), att.id, snap);
         const admins = this.ctx.getWebSockets("admin");
         if (admins.length > 0) {
@@ -918,6 +1017,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         .filter((s) => s !== ws && s.readyState === WebSocket.OPEN);
       if (remaining.length === 0) {
         this.flushTelemetryCache();
+        this.flushTrafficPauseCache();
         this.dnsEngine.flush(this.db);
         this.notifyTelemetryMode(0);
       }
@@ -930,6 +1030,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     if (others.length > 0) return; // 已被新连接替换，不置离线
 
     this.flushTelemetryCache();
+    this.flushTrafficPauseCache();
     this.dnsEngine.flush(this.db);
     this.db.sql.exec("UPDATE node SET status = 0 WHERE id = ?", att.id);
     this.broadcastToAdmins({ id: String(att.id), type: "status", data: 0 });
@@ -1066,13 +1167,20 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         level: "admin",
         fn: async () => {
           await this.runScheduledNodeResume();
-          return handleNodeList(this.db, this.getTelemetryMap());
+          return handleNodeList(this.db, this.getTelemetryMap(), this.getTrafficPauseMap());
         },
       },
       "/api/v1/node/update": { level: "admin", fn: (b) => handleNodeUpdate(this.nodeDeps(), b) },
       "/api/v1/node/delete": { level: "admin", fn: (b) => handleNodeDelete(this.nodeDeps(), b) },
       "/api/v1/node/pause": { level: "admin", fn: (b) => handleNodePause(this.nodeDeps(), b) },
       "/api/v1/node/resume": { level: "admin", fn: (b) => handleNodeResume(this.nodeDeps(), b) },
+      "/api/v1/node/traffic-pause/save": {
+        level: "admin",
+        fn: async (b) => {
+          this.flushTrafficPauseCache();
+          return handleNodeTrafficPauseSave(this.nodeDeps(), b, this.getTelemetryMap());
+        },
+      },
       "/api/v1/node/install": {
         level: "admin",
         fn: (b) => handleNodeInstall(this.nodeDeps(), b, request.url),

@@ -147,14 +147,16 @@ func nodeResume(c *Ctx) any {
 	pausedMap := loadNodePauseMap()
 	delete(pausedMap, id)
 	saveNodePauseMap(pausedMap)
+	markNodeTrafficPauseBypassOnResume(id)
 	if errs := pushChanges(before, desiredStates(otherNodes)); len(errs) > 0 {
 		return fail("节点已标记恢复，但部分关联节点路由同步失败（重连后自动生效）：" + strings.Join(errs, "；"))
 	}
 	return ok(map[string]any{"id": id, "paused": false, "pausedUntil": nil})
 }
 
-// resumeDuePausedNodes 扫描并自动恢复已到达恢复时间的节点（无到期节点时零写开销）
+// resumeDuePausedNodes 扫描并自动恢复已到达恢复时间的节点，同时按北京时间滚转到期的流量统计周期
 func resumeDuePausedNodes() int {
+	rolloverTrafficPauseCycles()
 	now := nowMs()
 	if len(duePausedNodeIDs(loadNodePauseMap(), now)) == 0 {
 		return 0

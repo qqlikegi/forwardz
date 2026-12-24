@@ -9,6 +9,7 @@ import toast from "react-hot-toast";
 
 import { NumberInput, isValidNumber } from "@/components/number-input";
 import { getBackupConfig, saveBackupConfig, testBackupConfig, runBackupNow, listBackups } from "@/api";
+import { formatBeijingDateTime } from "@/utils/beijing-time";
 
 interface BackupForm {
   enabled: boolean;
@@ -39,7 +40,7 @@ const formatSize = (v: number) => {
   return (v / 1024 / 1024).toFixed(2) + " MB";
 };
 
-const fmtTime = (ms?: number | null) => (ms ? new Date(ms).toLocaleString() : "-");
+const fmtTime = (ms?: number | null) => formatBeijingDateTime(ms, true);
 
 /** Cloudflare R2（或任意 S3 兼容存储）定时备份数据库，最多保留 N 份，循环滚动 */
 export default function BackupSettings() {
@@ -279,7 +280,7 @@ export default function BackupSettings() {
                   <div key={b.key} className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 p-2 rounded-lg border border-default-200 text-sm">
                     <span className="font-mono break-all">{b.key}</span>
                     <span className="text-default-500 whitespace-nowrap">
-                      {formatSize(b.size)} · {b.lastModified ? new Date(b.lastModified).toLocaleString() : ""}
+                      {formatSize(b.size)} · {b.lastModified ? formatBeijingDateTime(b.lastModified, true) : ""}
                     </span>
                   </div>
                 ))}

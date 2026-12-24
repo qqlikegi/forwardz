@@ -6,6 +6,19 @@ import {
   nodePausedUntil,
   saveNodePauseMap,
 } from "../agent/node-pause";
+import {
+  buildTrafficPauseView,
+  computeTrafficCycleWindow,
+  formatBeijingDateStr,
+  loadNodeTrafficPauseMap,
+  type NodeTrafficPausePolicy,
+  policyLimitBytes,
+  policyUsedBytes,
+  rolloverPolicyIfNeeded,
+  saveNodeTrafficPauseMap,
+  type TrafficPauseCountMode,
+  type TrafficPauseCycleType,
+} from "../agent/node-traffic-pause";
 import { desiredStates, forceSyncNodeStates, pushChanges } from "../agent/reconcile";
 import { newFingerprint, simpleUUID } from "../crypto";
 import type { ChainTunnelRow, ForwardPortRow, PanelDB } from "../db/queries";
@@ -36,6 +49,7 @@ export interface NodeRouteDeps {
   withLock<T>(fn: () => Promise<T>): Promise<T>;
   deleteTunnelInternal(tunnelId: number): Promise<void>;
   onPauseChanged?: () => Promise<void>;
+  onTrafficPauseChanged?: () => Promise<void> | void;
   onNodeDeleted?: (nodeId: number) => void;
 }
 
@@ -109,20 +123,45 @@ export function saveNodeTelemetryMap(db: PanelDB, map: Map<number, NodeTelemetry
   db.setSetting(NODE_LAST_TELEMETRY_KEY, JSON.stringify(obj));
 }
 
+function computePauseReason(
+  paused: boolean,
+  pausedUntilVal: number | null,
+  trafficPolicy?: NodeTrafficPausePolicy | null,
+): "traffic" | "timed" | "permanent" | null {
+  if (!paused) return null;
+  if (
+    trafficPolicy?.enabled &&
+    trafficPolicy.cycleStartMs > 0 &&
+    trafficPolicy.triggeredCycleStartMs === trafficPolicy.cycleStartMs
+  ) {
+    return "traffic";
+  }
+  return pausedUntilVal === 0 ? "permanent" : "timed";
+}
+
 export function handleNodeList(
   db: PanelDB,
   telemetryMap?: Map<number, NodeTelemetrySnapshot>,
+  trafficPauseMap?: Record<number, NodeTrafficPausePolicy>,
 ): R {
   const pausedMap = loadNodePauseMap(db);
   const effectiveTelemetry = telemetryMap ?? loadNodeTelemetryMap(db);
+  const effectiveTraffic = trafficPauseMap ?? loadNodeTrafficPauseMap(db);
   const nowMs = Date.now();
-  const list = db.listNodes("ORDER BY status DESC").map((n) => ({
-    ...n,
-    secret: null,
-    paused: isNodePaused(pausedMap, n.id, nowMs),
-    pausedUntil: nodePausedUntil(pausedMap, n.id, nowMs),
-    systemInfo: effectiveTelemetry.get(n.id) ?? null,
-  }));
+  const list = db.listNodes("ORDER BY status DESC").map((n) => {
+    const paused = isNodePaused(pausedMap, n.id, nowMs);
+    const pausedUntil = nodePausedUntil(pausedMap, n.id, nowMs);
+    const tpView = buildTrafficPauseView(effectiveTraffic[n.id], nowMs);
+    return {
+      ...n,
+      secret: null,
+      paused,
+      pausedUntil,
+      pauseReason: computePauseReason(paused, pausedUntil, tpView),
+      trafficPause: tpView,
+      systemInfo: effectiveTelemetry.get(n.id) ?? null,
+    };
+  });
   return ok(list);
 }
 
@@ -176,6 +215,7 @@ export async function handleNodeResume(
   body: Record<string, unknown>,
 ): Promise<R> {
   const id = paramInt(body, "id");
+  let trafficUpdated = false;
   const res = await deps.withLock(async () => {
     const node = deps.db.getNode(id);
     if (!node) return fail("节点不存在");
@@ -184,16 +224,281 @@ export async function handleNodeResume(
     const pausedMap = loadNodePauseMap(deps.db);
     delete pausedMap[id];
     saveNodePauseMap(deps.db, pausedMap);
+
+    // 若该节点因本周期流量超限被暂停，管理员手动恢复后对本周期放行（下周期自动重新生效），防止瞬间再次自动暂停
+    const tpMap = loadNodeTrafficPauseMap(deps.db);
+    const tp = tpMap[id];
+    if (tp && tp.enabled) {
+      const now = Date.now();
+      rolloverPolicyIfNeeded(tp, now);
+      if (tp.triggeredCycleStartMs === tp.cycleStartMs && tp.cycleStartMs > 0) {
+        tp.bypassCycleStartMs = tp.cycleStartMs;
+        tp.triggeredCycleStartMs = 0;
+        tp.updatedAt = now;
+        saveNodeTrafficPauseMap(deps.db, tpMap);
+        trafficUpdated = true;
+      }
+    }
+
     const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
     if (errs.length > 0) {
       return fail(`节点已标记恢复，但部分关联节点路由同步失败（重连后自动生效）：${errs.join("；")}`);
     }
     return ok({ id, paused: false, pausedUntil: null });
   });
+  if (trafficUpdated && deps.onTrafficPauseChanged) {
+    await deps.onTrafficPauseChanged();
+  }
   if (deps.onPauseChanged) {
     await deps.onPauseChanged();
   }
   return res;
+}
+
+/** 节点周期流量自动暂停配置保存（支持自然月 / 每月指定日 / 自然周 / 自定义天数，全程按北京时间 UTC+8 计算） */
+export async function handleNodeTrafficPauseSave(
+  deps: NodeRouteDeps,
+  body: Record<string, unknown>,
+  telemetryMap?: Map<number, NodeTelemetrySnapshot>,
+): Promise<R> {
+  const id = paramInt(body, "id");
+  const enabled = body.enabled === true || body.enabled === 1 || body.enabled === "true";
+
+  const rawCycleType = String(body.cycleType ?? "natural_month").trim();
+  const cycleType: TrafficPauseCycleType =
+    rawCycleType === "monthly_day" ||
+    rawCycleType === "weekly" ||
+    rawCycleType === "custom_days"
+      ? rawCycleType
+      : "natural_month";
+
+  const rawCountMode = String(body.countMode ?? "both").trim();
+  const countMode: TrafficPauseCountMode =
+    rawCountMode === "up" || rawCountMode === "down" ? rawCountMode : "both";
+
+  const resetDayNum = parseNum(body.resetDay);
+  const resetDay = resetDayNum.valid ? Math.trunc(resetDayNum.v) : 1;
+  if (cycleType === "monthly_day" && (resetDay < 1 || resetDay > 31)) {
+    return fail("每月重置日必须在 1–31 号之间");
+  }
+
+  const cycleDaysNum = parseNum(body.cycleDays);
+  const cycleDays = cycleDaysNum.valid ? Math.trunc(cycleDaysNum.v) : 30;
+  if (cycleType === "custom_days" && (cycleDays < 1 || cycleDays > 365)) {
+    return fail("自定义周期天数必须在 1–365 天之间");
+  }
+
+  const resetHourNum = parseNum(body.resetHour);
+  const resetHour = resetHourNum.valid ? Math.trunc(resetHourNum.v) : 6;
+  if (resetHour < 0 || resetHour > 23) {
+    return fail("重置小时必须在 0–23 之间（北京时间）");
+  }
+
+  const resetMinNum = parseNum(body.resetMinute);
+  const resetMinute = resetMinNum.valid ? Math.trunc(resetMinNum.v) : 0;
+  if (resetMinute < 0 || resetMinute > 59) {
+    return fail("重置分钟必须在 0–59 之间（北京时间）");
+  }
+
+  const now = Date.now();
+  const rawAnchor = String(body.anchorDate ?? "").trim();
+  const anchorDate = /^\d{4}-\d{2}-\d{2}$/.test(rawAnchor) ? rawAnchor : formatBeijingDateStr(now);
+
+  const limitGbNum = parseNum(body.limitGb);
+  const limitGb = limitGbNum.valid ? Math.round(limitGbNum.v * 10) / 10 : 1000;
+  if (enabled && (!Number.isFinite(limitGb) || limitGb < 1 || limitGb > 1_000_000)) {
+    return fail("周期流量上限必须在 1–1000000 GB 之间");
+  }
+
+  const offsetNum = parseNum(body.usedOffsetGb);
+  const usedOffsetGb = offsetNum.valid ? Math.max(0, Math.round(offsetNum.v * 100) / 100) : 0;
+  if (enabled && (!Number.isFinite(usedOffsetGb) || usedOffsetGb > 1_000_000)) {
+    return fail("已用流量校准偏移不能超过 1000000 GB");
+  }
+
+  const resetCounter = body.resetCounter === true || body.resetCounter === 1;
+
+  let pauseChanged = false;
+  const res = await deps.withLock(async () => {
+    const node = deps.db.getNode(id);
+    if (!node) return fail("节点不存在");
+
+    const curNow = Date.now();
+    const tpMap = loadNodeTrafficPauseMap(deps.db, curNow);
+    const existing = tpMap[id];
+    const pausedMap = loadNodePauseMap(deps.db);
+    const snap = telemetryMap?.get(id) ?? null;
+
+    const wasTrafficPaused = Boolean(
+      existing?.enabled &&
+        existing.cycleStartMs > 0 &&
+        existing.triggeredCycleStartMs === existing.cycleStartMs &&
+        pausedMap[id] !== undefined,
+    );
+
+    const win = computeTrafficCycleWindow(
+      { cycleType, resetDay, cycleDays, anchorDate, resetHour, resetMinute },
+      curNow,
+    );
+
+    const keepCounters =
+      enabled &&
+      !resetCounter &&
+      Boolean(existing?.enabled) &&
+      existing!.cycleStartMs === win.cycleStartMs;
+
+    const nextPolicy: NodeTrafficPausePolicy = {
+      enabled,
+      cycleType,
+      resetDay: cycleType === "natural_month" ? 1 : resetDay,
+      cycleDays,
+      anchorDate,
+      resetHour,
+      resetMinute,
+      countMode,
+      limitGb: Math.max(1, limitGb),
+      usedOffsetGb,
+      cycleStartMs: win.cycleStartMs,
+      cycleEndMs: win.cycleEndMs,
+      usedUpBytes: keepCounters ? existing!.usedUpBytes : 0,
+      usedDownBytes: keepCounters ? existing!.usedDownBytes : 0,
+      lastSampleUpBytes: keepCounters
+        ? existing!.lastSampleUpBytes
+        : Math.max(0, Math.trunc(snap?.uploadTraffic ?? 0)),
+      lastSampleDownBytes: keepCounters
+        ? existing!.lastSampleDownBytes
+        : Math.max(0, Math.trunc(snap?.downloadTraffic ?? 0)),
+      lastSampleUptime: keepCounters
+        ? existing!.lastSampleUptime
+        : Math.max(0, Math.trunc(snap?.uptime ?? 0)),
+      triggeredCycleStartMs: 0,
+      bypassCycleStartMs: 0,
+      updatedAt: curNow,
+    };
+
+    const otherNodes = deps.db.relatedNodeIds(id).filter((nid) => nid !== id);
+    let syncErrs: string[] = [];
+
+    if (!enabled) {
+      tpMap[id] = nextPolicy;
+      saveNodeTrafficPauseMap(deps.db, tpMap);
+      // 若之前是因流量超限被自动暂停的，关闭规则后自动恢复节点
+      if (wasTrafficPaused) {
+        const before = desiredStates(deps.db, otherNodes);
+        delete pausedMap[id];
+        saveNodePauseMap(deps.db, pausedMap);
+        syncErrs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
+        pauseChanged = true;
+      }
+    } else {
+      const exceeded = policyUsedBytes(nextPolicy) >= policyLimitBytes(nextPolicy);
+      if (exceeded) {
+        nextPolicy.triggeredCycleStartMs = nextPolicy.cycleStartMs;
+        tpMap[id] = nextPolicy;
+        saveNodeTrafficPauseMap(deps.db, tpMap);
+        // 若当前尚未永久暂停，则按周期重置时间自动暂停
+        if (pausedMap[id] !== 0 && pausedMap[id] !== nextPolicy.cycleEndMs) {
+          const before = desiredStates(deps.db, otherNodes);
+          pausedMap[id] = nextPolicy.cycleEndMs;
+          saveNodePauseMap(deps.db, pausedMap);
+          syncErrs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
+          pauseChanged = true;
+        }
+      } else {
+        tpMap[id] = nextPolicy;
+        saveNodeTrafficPauseMap(deps.db, tpMap);
+        // 调高上限或清零后未超限：若此前是因流量超限暂停的，立即自动恢复
+        if (wasTrafficPaused) {
+          const before = desiredStates(deps.db, otherNodes);
+          delete pausedMap[id];
+          saveNodePauseMap(deps.db, pausedMap);
+          syncErrs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
+          pauseChanged = true;
+        }
+      }
+    }
+
+    const finalPaused = isNodePaused(pausedMap, id, curNow);
+    const finalUntil = nodePausedUntil(pausedMap, id, curNow);
+    const view = buildTrafficPauseView(nextPolicy, curNow);
+    if (syncErrs.length > 0) {
+      return fail(
+        `流量暂停规则已保存，但部分关联节点路由同步失败（重连后自动生效）：${syncErrs.join("；")}`,
+      );
+    }
+    return ok({
+      id,
+      paused: finalPaused,
+      pausedUntil: finalUntil,
+      pauseReason: computePauseReason(finalPaused, finalUntil, view),
+      trafficPause: view,
+    });
+  });
+
+  if (deps.onTrafficPauseChanged) {
+    await deps.onTrafficPauseChanged();
+  }
+  if (pauseChanged && deps.onPauseChanged) {
+    await deps.onPauseChanged();
+  }
+  return res;
+}
+
+/** 节点周期流量达到上限时由实时监控自动触发暂停（恢复时刻 = 下一周期北京时间重置点） */
+export async function autoPauseNodeByTraffic(
+  deps: NodeRouteDeps,
+  nodeId: number,
+  resumeAt: number,
+): Promise<boolean> {
+  let didPause = false;
+  await deps.withLock(async () => {
+    if (!deps.db.getNode(nodeId)) return;
+    const pausedMap = loadNodePauseMap(deps.db);
+    // 已是永久暂停(0)或已有更晚的恢复时间则保持现状
+    if (pausedMap[nodeId] === 0 || (pausedMap[nodeId] !== undefined && pausedMap[nodeId] >= resumeAt)) {
+      return;
+    }
+    const otherNodes = deps.db.relatedNodeIds(nodeId).filter((nid) => nid !== nodeId);
+    const before = desiredStates(deps.db, otherNodes);
+    pausedMap[nodeId] = resumeAt;
+    saveNodePauseMap(deps.db, pausedMap);
+    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
+    didPause = true;
+    console.log(
+      JSON.stringify({
+        event: "node_traffic_auto_pause",
+        nodeId,
+        resumeAt,
+        failed: errs.length,
+        errs: errs.length > 0 ? errs : undefined,
+      }),
+    );
+  });
+  if (didPause && deps.onPauseChanged) {
+    await deps.onPauseChanged();
+  }
+  return didPause;
+}
+
+/** 定时巡检所有启用了周期流量暂停的节点：到达北京时间周期重置点后自动滚转清零 */
+export function rolloverTrafficPauseCycles(
+  db: PanelDB,
+  telemetryMap?: Map<number, NodeTelemetrySnapshot>,
+  nowMs = Date.now(),
+): number {
+  const tpMap = loadNodeTrafficPauseMap(db, nowMs);
+  let rolled = 0;
+  for (const [k, policy] of Object.entries(tpMap)) {
+    if (!policy.enabled) continue;
+    const id = Number(k);
+    if (rolloverPolicyIfNeeded(policy, nowMs, telemetryMap?.get(id) ?? null)) {
+      rolled++;
+    }
+  }
+  if (rolled > 0) {
+    saveNodeTrafficPauseMap(db, tpMap);
+  }
+  return rolled;
 }
 
 /** 定时扫描并自动恢复已到达恢复时间的节点（无到期节点时零写开销直接返回） */
@@ -407,6 +712,11 @@ export async function handleNodeDelete(
     if (pausedMap[id] !== undefined) {
       delete pausedMap[id];
       saveNodePauseMap(deps.db, pausedMap);
+    }
+    const tpMap = loadNodeTrafficPauseMap(deps.db);
+    if (tpMap[id] !== undefined) {
+      delete tpMap[id];
+      saveNodeTrafficPauseMap(deps.db, tpMap);
     }
     deps.onNodeDeleted?.(id);
     return ok();

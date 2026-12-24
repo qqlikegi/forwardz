@@ -9,6 +9,11 @@ import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContai
 import { getUserPackageInfo } from "@/api";
 import { CompactSearchInput } from "@/components/compact-search-input";
 import AdminOverview from "@/pages/admin-overview";
+import {
+  daysInBeijingMonth,
+  formatBeijingHour,
+  getBeijingParts,
+} from "@/utils/beijing-time";
 
 interface UserInfo {
   flow: number;
@@ -235,13 +240,12 @@ function UserDashboard() {
     return `${(value / (1024 * 1024 * 1024)).toFixed(1)}G`;
   };
 
-  // 处理 24 小时流量统计数据
+  // 处理 24 小时流量统计数据（固定按北京时间 UTC+8）
   const chartData = useMemo(() => {
-    const now = new Date();
+    const nowMs = Date.now();
     const hours: string[] = [];
     for (let i = 23; i >= 0; i--) {
-      const time = new Date(now.getTime() - i * 60 * 60 * 1000);
-      hours.push(time.getHours().toString().padStart(2, '0') + ':00');
+      hours.push(formatBeijingHour(nowMs - i * 60 * 60 * 1000));
     }
     const flowMap = new Map<string, number>();
     statisticsFlows.forEach(item => {
@@ -373,15 +377,17 @@ function UserDashboard() {
     if (resetDay === undefined || resetDay === null) return '';
     if (resetDay === 0) return '不重置';
 
-    const now = new Date();
-    const currentDay = now.getDate();
+    const p = getBeijingParts(Date.now());
+    const currentDay = p.day;
 
     let daysUntilReset: number;
     if (resetDay > currentDay) {
       daysUntilReset = resetDay - currentDay;
     } else if (resetDay < currentDay) {
-      const nextMonth = new Date(now.getFullYear(), now.getMonth() + 1, resetDay);
-      daysUntilReset = Math.ceil((nextMonth.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+      const daysCurMonth = daysInBeijingMonth(p.year, p.month - 1);
+      const daysNextMonth = daysInBeijingMonth(p.year, p.month);
+      const targetNextDay = Math.min(resetDay, daysNextMonth);
+      daysUntilReset = (daysCurMonth - currentDay) + targetNextDay;
     } else {
       daysUntilReset = 0;
     }

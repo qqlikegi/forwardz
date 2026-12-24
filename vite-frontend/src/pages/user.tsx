@@ -50,6 +50,7 @@ import {
 import { EditIcon, DeleteIcon, UserIcon, SettingsIcon } from '@/components/icons';
 import { UserFilter } from '@/components/user-filter';
 import { parseDate } from "@internationalized/date";
+import { beijingEndOfDayMs, formatBeijingDate, formatBeijingDateTime } from "@/utils/beijing-time";
 
 
 const UNLIMITED_FLOW_GB = 99000; // ≥ 99T（含系统默认 99999 GB）视为无限制
@@ -70,7 +71,7 @@ const formatFlow = (value: number, unit: string = 'bytes'): string => {
 };
 
 const formatDate = (timestamp: number): string => {
-  return new Date(timestamp).toLocaleString();
+  return formatBeijingDateTime(timestamp, true);
 };
 
 const getExpireStatus = (expTime: number) => {
@@ -794,12 +795,11 @@ export default function UserPage() {
                 </>
               </Select>
               <DatePicker
-                label="过期时间"
-                value={userForm.expTime ? parseDate(userForm.expTime.toISOString().split('T')[0]) as any : null}
+                label="过期时间（北京时间）"
+                value={userForm.expTime ? parseDate(formatBeijingDate(userForm.expTime.getTime(), '-')) as any : null}
                 onChange={(date) => {
                   if (date) {
-                    const jsDate = new Date(date.year, date.month - 1, date.day, 23, 59, 59);
-                    setUserForm(prev => ({ ...prev, expTime: jsDate }));
+                    setUserForm(prev => ({ ...prev, expTime: new Date(beijingEndOfDayMs(date.year, date.month, date.day)) }));
                   } else {
                     setUserForm(prev => ({ ...prev, expTime: null }));
                   }
@@ -985,12 +985,11 @@ export default function UserPage() {
                     </Select>
                     
                     <DatePicker
-                      label="到期时间"
-                      value={tunnelForm.expTime ? parseDate(tunnelForm.expTime.toISOString().split('T')[0]) as any : null}
+                      label="到期时间（北京时间）"
+                      value={tunnelForm.expTime ? parseDate(formatBeijingDate(tunnelForm.expTime.getTime(), '-')) as any : null}
                       onChange={(date) => {
                         if (date) {
-                          const jsDate = new Date(date.year, date.month - 1, date.day, 23, 59, 59);
-                          setTunnelForm(prev => ({ ...prev, expTime: jsDate }));
+                          setTunnelForm(prev => ({ ...prev, expTime: new Date(beijingEndOfDayMs(date.year, date.month, date.day)) }));
                         } else {
                           setTunnelForm(prev => ({ ...prev, expTime: null }));
                         }
@@ -1179,12 +1178,11 @@ export default function UserPage() {
                   </Select>
                   
                   <DatePicker
-                    label="到期时间"
-                    value={editTunnelForm.expTime ? parseDate(new Date(editTunnelForm.expTime).toISOString().split('T')[0]) as any : null}
+                    label="到期时间（北京时间）"
+                    value={editTunnelForm.expTime ? parseDate(formatBeijingDate(editTunnelForm.expTime, '-')) as any : null}
                     onChange={(date) => {
                       if (date) {
-                        const jsDate = new Date(date.year, date.month - 1, date.day, 23, 59, 59);
-                        setEditTunnelForm(prev => prev ? { ...prev, expTime: jsDate.getTime() } : null);
+                        setEditTunnelForm(prev => prev ? { ...prev, expTime: beijingEndOfDayMs(date.year, date.month, date.day) } : null);
                       } else {
                         setEditTunnelForm(prev => prev ? { ...prev, expTime: Date.now() } : null);
                       }

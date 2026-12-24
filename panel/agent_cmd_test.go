@@ -3,6 +3,7 @@ package main
 import (
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestSpeedToLimitRateAndLimiterData(t *testing.T) {
@@ -70,5 +71,35 @@ func TestResolveEffectiveSpeedLimit(t *testing.T) {
 	}
 	if eff := resolveEffectiveSpeedLimit(3, uFree, 12, rules, 0); eff == nil || eff.SpeedMbps != 40 || eff.LimiterName != "u_3_t_12" {
 		t.Fatalf("expired rule with nowMs=0 = %+v, want 40/u_3_t_12", eff)
+	}
+}
+
+func TestComputeTrafficCycleWindowBeijing(t *testing.T) {
+	bj := func(y int, m time.Month, d, hh, mm int) int64 {
+		return time.Date(y, m, d, hh, mm, 0, 0, beijingLoc).UnixMilli()
+	}
+
+	// 自然月：每月 1 日 06:00（北京时间）重置
+	nat := &NodeTrafficPausePolicy{CycleType: "natural_month", ResetHour: 6, ResetMinute: 0}
+	s1, e1 := computeTrafficCycleWindow(nat, bj(2026, 12, 24, 15, 0))
+	if s1 != bj(2026, 12, 1, 6, 0) || e1 != bj(2027, 1, 1, 6, 0) {
+		t.Fatalf("natural_month mid-Dec = [%v, %v)", s1, e1)
+	}
+	// 1 月 1 日 05:59 尚未跨过 06:00 重置点，仍属于 12 月周期
+	s2, e2 := computeTrafficCycleWindow(nat, bj(2027, 1, 1, 5, 59))
+	if s2 != bj(2026, 12, 1, 6, 0) || e2 != bj(2027, 1, 1, 6, 0) {
+		t.Fatalf("natural_month before 06:00 = [%v, %v)", s2, e2)
+	}
+	// 1 月 1 日 06:00 整进入新周期
+	s3, e3 := computeTrafficCycleWindow(nat, bj(2027, 1, 1, 6, 0))
+	if s3 != bj(2027, 1, 1, 6, 0) || e3 != bj(2027, 2, 1, 6, 0) {
+		t.Fatalf("natural_month at 06:00 = [%v, %v)", s3, e3)
+	}
+
+	// 每月指定日 31 号：1 月 31 日 -> 2 月 28 日（自动夹紧月末）
+	mday := &NodeTrafficPausePolicy{CycleType: "monthly_day", ResetDay: 31, ResetHour: 6, ResetMinute: 0}
+	s4, e4 := computeTrafficCycleWindow(mday, bj(2027, 1, 31, 6, 0))
+	if s4 != bj(2027, 1, 31, 6, 0) || e4 != bj(2027, 2, 28, 6, 0) {
+		t.Fatalf("monthly_day 31 clamp Feb = [%v, %v)", s4, e4)
 	}
 }

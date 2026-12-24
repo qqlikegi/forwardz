@@ -23,6 +23,13 @@ import (
 // version 发布时通过 -ldflags "-X main.version=..." 注入
 var version = "dev"
 
+// 全局固定按中国北京时间（UTC+8 / Asia/Shanghai）计算所有日期、周期与定时任务
+var beijingLoc = time.FixedZone("Asia/Shanghai", 8*3600)
+
+func init() {
+	time.Local = beijingLoc
+}
+
 type Config struct {
 	Port      string
 	JWTSecret string

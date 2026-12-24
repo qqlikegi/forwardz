@@ -7,6 +7,7 @@ import toast from "react-hot-toast";
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
 
 import { getDashboardOverview } from "@/api";
+import { formatBeijingDate, formatBeijingHour } from "@/utils/beijing-time";
 
 interface OverviewUser {
   id: number;
@@ -63,13 +64,7 @@ const formatQuotaGB = (gb: number) => {
   return `${gb} GB`;
 };
 
-const formatYMD = (ms: number) => {
-  const d = new Date(ms);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-};
+const formatYMD = (ms: number) => formatBeijingDate(ms, "-");
 
 const axisFlow = (v: number) => {
   if (v === 0) return "0";
@@ -202,7 +197,7 @@ export default function AdminOverview() {
     const now = Date.now();
     const out: { time: string; flow: number }[] = [];
     for (let i = 23; i >= 0; i--) {
-      const h = new Date(now - i * 3600000).getHours().toString().padStart(2, "0") + ":00";
+      const h = formatBeijingHour(now - i * 3600000);
       out.push({ time: h, flow: map.get(h) || 0 });
     }
     return out;

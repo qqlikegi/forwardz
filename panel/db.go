@@ -193,9 +193,11 @@ type Node struct {
 	InterfaceName *string `json:"interfaceName"`
 	TCPListenAddr string  `json:"tcpListenAddr"`
 	UDPListenAddr string  `json:"udpListenAddr"`
-	Paused        bool            `json:"paused"`
-	PausedUntil   *int64          `json:"pausedUntil"`
-	SystemInfo    *NodeSystemInfo `json:"systemInfo"`
+	Paused        bool                  `json:"paused"`
+	PausedUntil   *int64                `json:"pausedUntil"`
+	PauseReason   string                `json:"pauseReason,omitempty"`
+	TrafficPause  *NodeTrafficPauseView `json:"trafficPause"`
+	SystemInfo    *NodeSystemInfo       `json:"systemInfo"`
 }
 
 type NodeSystemInfo struct {

@@ -12,6 +12,11 @@ import { processServerAddress, speedToLimitRate, speedToMBps } from "../src/util
 import { formatLocalWeekStart, localDayStartMs } from "../src/utils/timezone";
 import { computeUserFlowSummary } from "../src/routes/flow";
 import { parseReleaseAtom } from "../src/routes/node";
+import {
+  computeTrafficCycleWindow,
+  ingestNodeTrafficSample,
+  normalizeTrafficPausePolicy,
+} from "../src/agent/node-traffic-pause";
 import { computeToleratedPacketLoss, filterLatencyStats } from "../src/routes/latency";
 import {
   applyTunnelDnsPolicyOnSave,
@@ -3054,5 +3059,174 @@ describe("ForwardZ CF Panel End-to-End", () => {
     ).toBe(false);
 
     agEntry.close();
+  });
+
+  it("节点周期流量暂停：北京时间自然月/指定日/周/自定义周期计算、重启防丢统计、达量自动暂停与手动恢复本周期放行", async () => {
+    // 1. 纯算法验证（严格按中国北京时间 UTC+8 计算）
+    const bj = (iso: string) => Date.parse(`${iso}+08:00`);
+    const natWin1 = computeTrafficCycleWindow(
+      { cycleType: "natural_month", resetDay: 1, cycleDays: 30, anchorDate: "2026-12-01", resetHour: 6, resetMinute: 0 },
+      bj("2026-12-24T15:00:00"),
+    );
+    expect(natWin1.cycleStartMs).toBe(bj("2026-12-01T06:00:00"));
+    expect(natWin1.cycleEndMs).toBe(bj("2027-01-01T06:00:00"));
+
+    // 次月 1 日 05:59 尚未到 06:00 重置点 -> 仍在 12 月周期内
+    const natWinBefore6 = computeTrafficCycleWindow(
+      { cycleType: "natural_month", resetDay: 1, cycleDays: 30, anchorDate: "2026-12-01", resetHour: 6, resetMinute: 0 },
+      bj("2027-01-01T05:59:00"),
+    );
+    expect(natWinBefore6.cycleStartMs).toBe(bj("2026-12-01T06:00:00"));
+    expect(natWinBefore6.cycleEndMs).toBe(bj("2027-01-01T06:00:00"));
+
+    // 次月 1 日 06:00 整 -> 进入 1 月新周期
+    const natWinAt6 = computeTrafficCycleWindow(
+      { cycleType: "natural_month", resetDay: 1, cycleDays: 30, anchorDate: "2026-12-01", resetHour: 6, resetMinute: 0 },
+      bj("2027-01-01T06:00:00"),
+    );
+    expect(natWinAt6.cycleStartMs).toBe(bj("2027-01-01T06:00:00"));
+    expect(natWinAt6.cycleEndMs).toBe(bj("2027-02-01T06:00:00"));
+
+    // 每月 31 号：1 月 31 日 -> 2 月 28 日自动夹紧月末
+    const mday31 = computeTrafficCycleWindow(
+      { cycleType: "monthly_day", resetDay: 31, cycleDays: 30, anchorDate: "2027-01-31", resetHour: 6, resetMinute: 0 },
+      bj("2027-01-31T06:00:00"),
+    );
+    expect(mday31.cycleStartMs).toBe(bj("2027-01-31T06:00:00"));
+    expect(mday31.cycleEndMs).toBe(bj("2027-02-28T06:00:00"));
+
+    // 2. 重启防回退 + 达量触发 + 跨周期自动滚转清零
+    const GB = 1024 * 1024 * 1024;
+    const t0 = bj("2026-12-20T12:00:00");
+    const pol = normalizeTrafficPausePolicy(
+      { enabled: true, cycleType: "natural_month", resetHour: 6, resetMinute: 0, countMode: "both", limitGb: 10 },
+      t0,
+    )!;
+    // 首帧建立基线（不计入此前流量）
+    expect(ingestNodeTrafficSample(pol, { uploadTraffic: 50 * GB, downloadTraffic: 50 * GB, uptime: 1000 }, t0).shouldAutoPause).toBe(false);
+    // 增长 +4GB 上行 +2GB 下行 = 6GB（< 10GB）
+    expect(ingestNodeTrafficSample(pol, { uploadTraffic: 54 * GB, downloadTraffic: 52 * GB, uptime: 1060 }, t0 + 60_000).shouldAutoPause).toBe(false);
+    expect(pol.usedUpBytes + pol.usedDownBytes).toBe(6 * GB);
+    // 模拟 VPS 重启（uptime 归小、计数器回绕），重启后新跑了 3GB+2GB=5GB -> 累计 11GB >= 10GB 触发暂停至下月 1 日 06:00
+    const trig = ingestNodeTrafficSample(pol, { uploadTraffic: 3 * GB, downloadTraffic: 2 * GB, uptime: 120 }, t0 + 180_000);
+    expect(trig.shouldAutoPause).toBe(true);
+    expect(trig.resumeAt).toBe(bj("2027-01-01T06:00:00"));
+    // 跨过下月 1 日 06:00 后自动滚转新周期并清零计数与触发状态
+    const rolled = ingestNodeTrafficSample(pol, { uploadTraffic: 4 * GB, downloadTraffic: 3 * GB, uptime: 5000 }, bj("2027-01-01T06:01:00"));
+    expect(rolled.rolledOver).toBe(true);
+    expect(rolled.shouldAutoPause).toBe(false);
+    expect(pol.usedUpBytes).toBe(0);
+    expect(pol.usedDownBytes).toBe(0);
+    expect(pol.triggeredCycleStartMs).toBe(0);
+
+    // 3. 端到端 API 验证：配置流量暂停 -> 下发 60s 采样 -> 实时累计达量自动暂停 -> 手动恢复本周期放行
+    const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+    let adminToken = "";
+    if (st.data?.needSetup) {
+      adminToken = (
+        await apiPost<{ token: string }>("/api/v1/setup/init", {
+          username: "dnsadmin",
+          password: "DnsPassword#2026",
+        })
+      ).data.token;
+    } else {
+      adminToken = (
+        await apiPost<{ token: string }>("/api/v1/user/login", {
+          username: "dnsadmin",
+          password: "DnsPassword#2026",
+        })
+      ).data.token;
+    }
+
+    expect(
+      (await apiPost("/api/v1/node/create", { name: "TpNodeA", serverIp: "10.88.0.1", port: "36000-36020" }, adminToken)).code,
+    ).toBe(0);
+    const nList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, adminToken);
+    const tpNodeId = nList.data.find((n) => n.name === "TpNodeA")!.id;
+    const tpSec = /-s (\S+)/.exec(
+      (await apiPost<string>("/api/v1/node/install", { id: tpNodeId }, adminToken)).data,
+    )![1];
+
+    const agTp = await connectFakeAgent(tpSec);
+    await sleep(40);
+    // 先上报基线监控帧（10 GB / 10 GB）
+    agTp.sendEncrypted({
+      uptime: 500,
+      cpu_usage: 5,
+      memory_usage: 20,
+      bytes_transmitted: 10 * GB,
+      bytes_received: 10 * GB,
+    });
+    await sleep(40);
+
+    // 开启自然月 2 GB 上限、下月 1 日 06:00（北京时间）重置恢复 -> 在线节点应收到 intervalSec=60
+    agTp.received.length = 0;
+    const saveRes = await apiPost<{
+      paused: boolean;
+      trafficPause: { enabled: boolean; limitGb: number; cycleEndMs: number };
+    }>(
+      "/api/v1/node/traffic-pause/save",
+      {
+        id: tpNodeId,
+        enabled: true,
+        cycleType: "natural_month",
+        resetHour: 6,
+        resetMinute: 0,
+        countMode: "both",
+        limitGb: 2,
+        usedOffsetGb: 0,
+      },
+      adminToken,
+    );
+    expect(saveRes.code).toBe(0);
+    expect(saveRes.data.paused).toBe(false);
+    expect(saveRes.data.trafficPause.enabled).toBe(true);
+    expect(
+      agTp.received.some((m) => m.type === "SetReportInterval" && m.data?.intervalSec === 60),
+    ).toBe(true);
+
+    // 模拟新增上行 1.2 GB + 下行 1.0 GB = 2.2 GB >= 2 GB -> 自动触发节点暂停，pausedUntil = cycleEndMs
+    agTp.sendEncrypted({
+      uptime: 560,
+      cpu_usage: 12,
+      memory_usage: 25,
+      bytes_transmitted: Math.round(11.2 * GB),
+      bytes_received: Math.round(11.0 * GB),
+    });
+    await sleep(80);
+
+    const afterTrig = await apiPost<
+      Array<{
+        id: number;
+        paused: boolean;
+        pausedUntil: number | null;
+        pauseReason: string | null;
+        trafficPause?: { usedBytes: number; triggered: boolean; bypassed: boolean; cycleEndMs: number } | null;
+      }>
+    >("/api/v1/node/list", {}, adminToken);
+    const tpRow = afterTrig.data.find((n) => n.id === tpNodeId)!;
+    expect(tpRow.paused).toBe(true);
+    expect(tpRow.pauseReason).toBe("traffic");
+    expect(tpRow.pausedUntil).toBe(saveRes.data.trafficPause.cycleEndMs);
+    expect(tpRow.trafficPause?.triggered).toBe(true);
+
+    // 管理员手动点击恢复 -> 本周期标记 bypassed，后续继续跑流量不会再次瞬间暂停
+    expect((await apiPost("/api/v1/node/resume", { id: tpNodeId }, adminToken)).code).toBe(0);
+    agTp.sendEncrypted({
+      uptime: 620,
+      cpu_usage: 15,
+      memory_usage: 28,
+      bytes_transmitted: Math.round(12.5 * GB),
+      bytes_received: Math.round(12.0 * GB),
+    });
+    await sleep(60);
+    const afterResume = await apiPost<
+      Array<{ id: number; paused: boolean; trafficPause?: { bypassed: boolean } | null }>
+    >("/api/v1/node/list", {}, adminToken);
+    const tpRow2 = afterResume.data.find((n) => n.id === tpNodeId)!;
+    expect(tpRow2.paused).toBe(false);
+    expect(tpRow2.trafficPause?.bypassed).toBe(true);
+
+    agTp.close();
   });
 });

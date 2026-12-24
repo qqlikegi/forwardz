@@ -8,6 +8,7 @@ import { useNavigate } from 'react-router-dom';
 import { ThemeSwitcher } from '@/components/theme-switcher';
 import { updatePassword } from '@/api';
 import { safeLogout } from '@/utils/logout';
+import { formatBeijingDate } from '@/utils/beijing-time';
 interface PasswordForm {
   newUsername: string;
   currentPassword: string;
@@ -178,7 +179,7 @@ export default function ProfilePage() {
                 </span>
               </div>
               <span className="text-xs text-default-500 tabular-nums whitespace-nowrap flex-shrink-0">
-                {new Date().toLocaleDateString('zh-CN')}
+                {formatBeijingDate(Date.now(), '/')}
               </span>
             </div>
           </CardBody>

@@ -13,9 +13,9 @@ import {
   saveDnsConfig,
   syncDnsZones,
 } from "@/api";
+import { formatBeijingDateTime } from "@/utils/beijing-time";
 
-const fmtTime = (ms?: number | null) =>
-  ms && ms > 0 ? new Date(ms).toLocaleString("zh-CN", { hour12: false }) : "-";
+const fmtTime = (ms?: number | null) => formatBeijingDateTime(ms, true);
 
 /**
  * 策略 DNS（Cloudflare）账号凭证与域名同步配置卡片。

@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useMemo } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
 import { Input } from "@heroui/input";
+import { NumberInput, isValidNumber } from "@/components/number-input";
 import { Textarea } from "@heroui/input";
 import { Modal, ModalContent, ModalHeader, ModalBody, ModalFooter } from "@heroui/modal";
 import { Chip } from "@heroui/chip";
@@ -21,8 +22,14 @@ import {
   deleteNode,
   pauseNode,
   resumeNode,
+  saveNodeTrafficPause,
   getNodeInstallCommand
 } from "@/api";
+import {
+  computeBeijingTrafficCycle,
+  formatBeijingDate,
+  formatBeijingShortDateTime,
+} from "@/utils/beijing-time";
 
 const CHINA_OFFSET_MS = 8 * 3600_000;
 
@@ -68,6 +75,30 @@ function utcFromChinaParts(date: string, hour: string, minute: string): number |
   return ts;
 }
 
+type TrafficPauseCycleType = 'natural_month' | 'monthly_day' | 'weekly' | 'custom_days';
+type TrafficPauseCountMode = 'both' | 'up' | 'down';
+
+interface NodeTrafficPauseView {
+  enabled: boolean;
+  cycleType: TrafficPauseCycleType;
+  resetDay: number;
+  cycleDays: number;
+  anchorDate: string;
+  resetHour: number;
+  resetMinute: number;
+  countMode: TrafficPauseCountMode;
+  limitGb: number;
+  usedOffsetGb: number;
+  cycleStartMs: number;
+  cycleEndMs: number;
+  usedUpBytes: number;
+  usedDownBytes: number;
+  usedBytes: number;
+  limitBytes: number;
+  triggered: boolean;
+  bypassed: boolean;
+}
+
 interface Node {
   id: number;
   name: string;
@@ -83,6 +114,8 @@ interface Node {
   status: number; // 1: 在线, 0: 离线
   paused?: boolean; // 是否已暂停
   pausedUntil?: number | null; // 0: 永久暂停, >0: 自动恢复 UTC 时间戳 ms, null: 未暂停
+  pauseReason?: 'traffic' | 'timed' | 'permanent' | null;
+  trafficPause?: NodeTrafficPauseView | null;
   connectionStatus: 'online' | 'offline';
   systemInfo?: {
     cpuUsage: number;
@@ -223,14 +256,27 @@ export default function NodePage() {
   const [installCommand, setInstallCommand] = useState('');
   const [currentNodeName, setCurrentNodeName] = useState('');
 
-  // 节点暂停弹窗状态（统一按中国北京时间 UTC+8 选择）
+  // 节点暂停弹窗状态（统一按中国北京时间 UTC+8 计算）
   const [pauseModalOpen, setPauseModalOpen] = useState(false);
   const [nodeToPause, setNodeToPause] = useState<Node | null>(null);
-  const [pauseMode, setPauseMode] = useState<'timed' | 'permanent'>('timed');
+  const [pauseMode, setPauseMode] = useState<'timed' | 'permanent' | 'traffic'>('timed');
   const [pauseDate, setPauseDate] = useState('');
   const [pauseHour, setPauseHour] = useState('00');
   const [pauseMinute, setPauseMinute] = useState('00');
   const [pauseSubmitting, setPauseSubmitting] = useState(false);
+
+  // 流量周期暂停表单状态（全部按北京时间 UTC+8 计算）
+  const [tpEnabled, setTpEnabled] = useState(true);
+  const [tpCycleType, setTpCycleType] = useState<TrafficPauseCycleType>('natural_month');
+  const [tpResetDay, setTpResetDay] = useState(1);
+  const [tpCycleDays, setTpCycleDays] = useState(30);
+  const [tpAnchorDate, setTpAnchorDate] = useState('');
+  const [tpResetHour, setTpResetHour] = useState('06');
+  const [tpResetMinute, setTpResetMinute] = useState('00');
+  const [tpCountMode, setTpCountMode] = useState<TrafficPauseCountMode>('both');
+  const [tpLimitGb, setTpLimitGb] = useState(1000);
+  const [tpUsedOffsetGb, setTpUsedOffsetGb] = useState(0);
+  const [tpResetCounter, setTpResetCounter] = useState(false);
 
   // 状态筛选
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline' | 'paused'>('all');
@@ -754,16 +800,104 @@ export default function NodePage() {
     setDeleteModalOpen(true);
   };
 
-  // 打开暂停节点弹窗（默认预填北京时间当前时间 + 1 小时，整点或整分）
-  const handleOpenPauseModal = (node: Node) => {
+  // 打开暂停节点弹窗（默认预填北京时间当前时间 + 1 小时，同时初始化流量暂停配置）
+  const handleOpenPauseModal = (
+    node: Node,
+    initialMode: 'timed' | 'permanent' | 'traffic' = 'timed',
+  ) => {
     const defaultUtc = Date.now() + 3600_000;
     const parts = chinaPartsFromUtc(defaultUtc);
     setNodeToPause(node);
-    setPauseMode('timed');
+    setPauseMode(initialMode);
     setPauseDate(parts.date);
     setPauseHour(parts.hour);
     setPauseMinute(parts.minute);
+
+    const tp = node.trafficPause;
+    setTpEnabled(tp ? tp.enabled : true);
+    setTpCycleType(tp?.cycleType ?? 'natural_month');
+    setTpResetDay(tp?.resetDay ?? 1);
+    setTpCycleDays(tp?.cycleDays ?? 30);
+    setTpAnchorDate(tp?.anchorDate || formatBeijingDate(Date.now(), '-'));
+    setTpResetHour(pad2(tp?.resetHour ?? 6));
+    setTpResetMinute(pad2(tp?.resetMinute ?? 0));
+    setTpCountMode(tp?.countMode ?? 'both');
+    setTpLimitGb(tp?.limitGb ?? 1000);
+    setTpUsedOffsetGb(tp?.usedOffsetGb ?? 0);
+    setTpResetCounter(false);
+
     setPauseModalOpen(true);
+  };
+
+  // 保存节点周期流量自动暂停规则
+  const confirmSaveTrafficPause = async () => {
+    if (!nodeToPause) return;
+    if (tpEnabled) {
+      if (!isValidNumber(tpLimitGb, 1, 1_000_000)) {
+        toast.error('请输入有效的周期流量上限（1–1000000 GB）');
+        return;
+      }
+      if (!isValidNumber(tpUsedOffsetGb, 0, 1_000_000)) {
+        toast.error('已用校准偏移必须为 0–1000000 GB');
+        return;
+      }
+      if (tpCycleType === 'custom_days' && !isValidNumber(tpCycleDays, 1, 365)) {
+        toast.error('自定义周期天数必须在 1–365 天之间');
+        return;
+      }
+    }
+
+    setPauseSubmitting(true);
+    try {
+      const res = await saveNodeTrafficPause({
+        id: nodeToPause.id,
+        enabled: tpEnabled,
+        cycleType: tpCycleType,
+        resetDay: tpResetDay,
+        cycleDays: tpCycleDays,
+        anchorDate: tpAnchorDate || formatBeijingDate(Date.now(), '-'),
+        resetHour: Number(tpResetHour),
+        resetMinute: Number(tpResetMinute),
+        countMode: tpCountMode,
+        limitGb: tpLimitGb,
+        usedOffsetGb: tpUsedOffsetGb,
+        resetCounter: tpResetCounter,
+      });
+      if (res.code === 0) {
+        const d = res.data || {};
+        if (!tpEnabled) {
+          toast.success(`已关闭节点「${nodeToPause.name}」的流量自动暂停`);
+        } else if (d.paused && d.pauseReason === 'traffic') {
+          toast.success(
+            `规则已保存：节点「${nodeToPause.name}」本周期已达上限，已自动暂停至 ${formatChinaDateTime(d.pausedUntil)}（北京时间）`,
+          );
+        } else {
+          toast.success(`已保存节点「${nodeToPause.name}」的周期流量暂停规则`);
+        }
+        setPauseModalOpen(false);
+        setNodeToPause(null);
+        setNodeList((prev) =>
+          prev.map((n) =>
+            n.id === nodeToPause.id
+              ? {
+                  ...n,
+                  paused: typeof d.paused === 'boolean' ? d.paused : n.paused,
+                  pausedUntil: d.pausedUntil !== undefined ? d.pausedUntil : n.pausedUntil,
+                  pauseReason: d.pauseReason !== undefined ? d.pauseReason : n.pauseReason,
+                  trafficPause: d.trafficPause !== undefined ? d.trafficPause : n.trafficPause,
+                }
+              : n,
+          ),
+        );
+      } else {
+        toast.error(res.msg || '保存失败');
+        loadNodes();
+      }
+    } catch {
+      toast.error('网络错误，请重试');
+    } finally {
+      setPauseSubmitting(false);
+    }
   };
 
   // 快捷填充中国时区恢复时间
@@ -810,7 +944,12 @@ export default function NodePage() {
         setNodeList(prev =>
           prev.map(n =>
             n.id === nodeToPause.id
-              ? { ...n, paused: true, pausedUntil: pauseMode === 'permanent' ? 0 : resumeAt! }
+              ? {
+                  ...n,
+                  paused: true,
+                  pausedUntil: pauseMode === 'permanent' ? 0 : resumeAt!,
+                  pauseReason: pauseMode === 'permanent' ? 'permanent' : 'timed',
+                }
               : n
           )
         );
@@ -835,7 +974,7 @@ export default function NodePage() {
         setNodeList(prev =>
           prev.map(n =>
             n.id === node.id
-              ? { ...n, paused: false, pausedUntil: null, pauseLoading: false }
+              ? { ...n, paused: false, pausedUntil: null, pauseReason: null, pauseLoading: false }
               : n
           )
         );
@@ -1156,15 +1295,19 @@ export default function NodePage() {
                       <div
                         className="h-[28px] px-2.5 rounded-lg bg-warning-50 dark:bg-warning-500/15 border border-warning-200 dark:border-warning-500/30 text-[11px] text-warning-700 dark:text-warning-300 flex items-center justify-center text-center leading-none truncate"
                         title={
-                          node.pausedUntil && node.pausedUntil > 0
-                            ? `将于 ${formatChinaDateTime(node.pausedUntil)} 自动恢复`
-                            : '永久暂停（手动恢复前不参与转发）'
+                          node.pauseReason === 'traffic' && node.pausedUntil && node.pausedUntil > 0
+                            ? `流量达上限已暂停，将于 ${formatChinaDateTime(node.pausedUntil)}（北京时间）自动重置并恢复`
+                            : node.pausedUntil && node.pausedUntil > 0
+                              ? `将于 ${formatChinaDateTime(node.pausedUntil)}（北京时间）自动恢复`
+                              : '永久暂停（手动恢复前不参与转发）'
                         }
                       >
                         <span className="truncate">
-                          {node.pausedUntil && node.pausedUntil > 0
-                            ? `将于 ${formatChinaDateTime(node.pausedUntil)} 自动恢复`
-                            : '永久暂停（手动恢复前不参与转发）'}
+                          {node.pauseReason === 'traffic' && node.pausedUntil && node.pausedUntil > 0
+                            ? `流量超限暂停 · ${formatChinaDateTime(node.pausedUntil)} 恢复`
+                            : node.pausedUntil && node.pausedUntil > 0
+                              ? `将于 ${formatChinaDateTime(node.pausedUntil)} 自动恢复`
+                              : '永久暂停（手动恢复前不参与转发）'}
                         </span>
                       </div>
                     ) : (
@@ -1258,6 +1401,63 @@ export default function NodePage() {
                         </div>
                       </div>
                     </div>
+
+                    {node.trafficPause?.enabled && (() => {
+                      const tp = node.trafficPause;
+                      const pct = tp.limitBytes > 0 ? Math.min(100, (tp.usedBytes / tp.limitBytes) * 100) : 0;
+                      const cycleLabel =
+                        tp.cycleType === 'natural_month'
+                          ? '自然月'
+                          : tp.cycleType === 'monthly_day'
+                            ? `每月${tp.resetDay}号`
+                            : tp.cycleType === 'weekly'
+                              ? '自然周'
+                              : `每${tp.cycleDays}天`;
+                      const barColor =
+                        pct >= 100
+                          ? 'var(--fz-red)'
+                          : pct >= 85
+                            ? 'var(--fz-orange)'
+                            : 'var(--fz-accent)';
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenPauseModal(node, 'traffic')}
+                          className="w-full text-left fz-cell px-2.5 py-2 space-y-1.5 hover:opacity-90 transition-opacity cursor-pointer"
+                          title="点击编辑周期流量自动暂停规则"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[11px] leading-none">
+                            <span className="text-default-600 font-medium truncate">
+                              流量暂停 · {cycleLabel}
+                            </span>
+                            <span className="font-mono text-foreground flex-shrink-0">
+                              {formatTraffic(tp.usedBytes)} / {tp.limitGb} GB
+                            </span>
+                          </div>
+                          <div
+                            className="w-full h-1 rounded-full overflow-hidden"
+                            style={{ background: 'var(--fz-fill)' }}
+                          >
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{ width: `${pct}%`, background: barColor }}
+                            />
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[10px] text-default-400 leading-none">
+                            <span>
+                              {tp.countMode === 'up'
+                                ? '仅上行'
+                                : tp.countMode === 'down'
+                                  ? '仅下行'
+                                  : '上下行合计'}
+                            </span>
+                            <span className="font-mono">
+                              {formatBeijingShortDateTime(tp.cycleEndMs)} 重置
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })()}
                   </div>
 
                   {/* 操作按钮：2×2 双行直接操作，统一浅底语义文字配色（安装绿 · 暂停黄/恢复紫 · 编辑蓝 · 删除红） */}
@@ -1572,25 +1772,54 @@ export default function NodePage() {
         >
           <ModalContent>
             {(onClose) => {
-              const nowChina = formatChinaDateTime(Date.now());
+              const nowMs = Date.now();
+              const nowChina = formatChinaDateTime(nowMs);
               const previewText = formatChinaDateTimeCN(pauseDate, pauseHour, pauseMinute);
+              const tpCycleWin = computeBeijingTrafficCycle(
+                {
+                  cycleType: tpCycleType,
+                  resetDay: tpResetDay,
+                  cycleDays: tpCycleDays,
+                  anchorDate: tpAnchorDate || formatBeijingDate(nowMs, '-'),
+                  resetHour: Number(tpResetHour) || 0,
+                  resetMinute: Number(tpResetMinute) || 0,
+                },
+                nowMs,
+              );
+              const existingTp = nodeToPause?.trafficPause;
+              const existingTrackedBytes =
+                existingTp &&
+                existingTp.enabled &&
+                existingTp.cycleStartMs === tpCycleWin.cycleStartMs &&
+                !tpResetCounter
+                  ? tpCountMode === 'up'
+                    ? existingTp.usedUpBytes
+                    : tpCountMode === 'down'
+                      ? existingTp.usedDownBytes
+                      : existingTp.usedUpBytes + existingTp.usedDownBytes
+                  : 0;
+              const previewUsedBytes =
+                existingTrackedBytes +
+                Math.max(0, Math.round((Number(tpUsedOffsetGb) || 0) * 1024 * 1024 * 1024));
+
               return (
                 <>
-                  <ModalHeader className="flex flex-col gap-1">
+                  <ModalHeader className="flex flex-col gap-1 pb-2">
                     <h2 className="text-lg font-bold">暂停节点</h2>
                     <p className="text-xs font-normal text-default-500">
                       目标节点：<strong className="text-foreground">{nodeToPause?.name}</strong>
                     </p>
                   </ModalHeader>
                   <ModalBody className="space-y-4">
-                    <div className="grid grid-cols-2 gap-2">
+                    {/* 三模式同一行：定时暂停 | 永久暂停 | 流量暂停 */}
+                    <div className="grid grid-cols-3 gap-2">
                       <Button
                         size="sm"
                         variant={pauseMode === 'timed' ? 'solid' : 'bordered'}
                         color={pauseMode === 'timed' ? 'warning' : 'default'}
                         onPress={() => setPauseMode('timed')}
                       >
-                        定时暂停（自动恢复）
+                        定时暂停
                       </Button>
                       <Button
                         size="sm"
@@ -1598,14 +1827,22 @@ export default function NodePage() {
                         color={pauseMode === 'permanent' ? 'danger' : 'default'}
                         onPress={() => setPauseMode('permanent')}
                       >
-                        永久暂停（手动恢复）
+                        永久暂停
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant={pauseMode === 'traffic' ? 'solid' : 'bordered'}
+                        color={pauseMode === 'traffic' ? 'primary' : 'default'}
+                        onPress={() => setPauseMode('traffic')}
+                      >
+                        流量暂停
                       </Button>
                     </div>
 
                     {pauseMode === 'timed' ? (
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between text-xs text-default-500">
-                          <span>选择自动恢复时刻（固定按中国北京时间 UTC+8 计算）</span>
+                        <div className="flex items-center justify-between gap-2 text-xs text-default-500 flex-wrap">
+                          <span>选择自动恢复时刻（北京时间 UTC+8）</span>
                           <span className="font-mono">当前：{nowChina}</span>
                         </div>
 
@@ -1640,7 +1877,7 @@ export default function NodePage() {
                               type="date"
                               value={pauseDate}
                               onChange={(e) => setPauseDate(e.target.value)}
-                              className="w-full h-10 px-3 rounded-lg border border-default-300 bg-transparent text-sm text-foreground focus:outline-none focus:border-primary"
+                              className="fz-native-input w-full h-10 px-3 text-sm font-mono text-foreground outline-none"
                             />
                           </div>
                           <div>
@@ -1648,10 +1885,12 @@ export default function NodePage() {
                             <select
                               value={pauseHour}
                               onChange={(e) => setPauseHour(e.target.value)}
-                              className="w-full h-10 px-2.5 rounded-lg border border-default-300 bg-content1 text-sm text-foreground focus:outline-none focus:border-primary"
+                              className="fz-native-input w-full h-10 px-2.5 text-sm font-mono text-foreground outline-none"
                             >
                               {Array.from({ length: 24 }, (_, i) => pad2(i)).map((hh) => (
-                                <option key={hh} value={hh}>{hh} 时</option>
+                                <option key={hh} value={hh} className="bg-content1 text-foreground">
+                                  {hh} 时
+                                </option>
                               ))}
                             </select>
                           </div>
@@ -1660,10 +1899,12 @@ export default function NodePage() {
                             <select
                               value={pauseMinute}
                               onChange={(e) => setPauseMinute(e.target.value)}
-                              className="w-full h-10 px-2.5 rounded-lg border border-default-300 bg-content1 text-sm text-foreground focus:outline-none focus:border-primary"
+                              className="fz-native-input w-full h-10 px-2.5 text-sm font-mono text-foreground outline-none"
                             >
                               {Array.from({ length: 60 }, (_, i) => pad2(i)).map((mm) => (
-                                <option key={mm} value={mm}>{mm} 分</option>
+                                <option key={mm} value={mm} className="bg-content1 text-foreground">
+                                  {mm} 分
+                                </option>
                               ))}
                             </select>
                           </div>
@@ -1671,13 +1912,263 @@ export default function NodePage() {
 
                         {previewText && (
                           <div className="px-3 py-2 rounded-lg bg-warning-50 dark:bg-warning-500/15 border border-warning-200 dark:border-warning-500/30 text-xs text-warning-700 dark:text-warning-300">
-                            将于 <strong>{previewText}（北京时间 UTC+8）</strong> 自动恢复服务
+                            将于 <strong>{previewText}（北京时间）</strong> 自动恢复服务
                           </div>
                         )}
                       </div>
-                    ) : (
+                    ) : pauseMode === 'permanent' ? (
                       <div className="px-3 py-2.5 rounded-lg bg-danger-50 dark:bg-danger-500/15 border border-danger-200 dark:border-danger-500/30 text-xs text-danger-700 dark:text-danger-300 leading-relaxed">
                         将<strong>永久暂停</strong>该节点，不会自动恢复，直到你手动点击「恢复」按钮。
+                      </div>
+                    ) : (
+                      <div className="space-y-3.5">
+                        {/* 开关行 */}
+                        <div className="fz-cell px-3 py-2.5 flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold text-foreground">
+                              启用周期流量自动暂停
+                            </div>
+                            <div className="text-xs text-default-500 mt-0.5">
+                              周期内达量自动暂停，下周期按北京时间自动重置并恢复
+                            </div>
+                          </div>
+                          <Switch
+                            size="sm"
+                            isSelected={tpEnabled}
+                            onValueChange={setTpEnabled}
+                          />
+                        </div>
+
+                        {tpEnabled && (
+                          <>
+                            {/* 周期类型 */}
+                            <div className="space-y-1.5">
+                              <div className="text-xs font-medium text-default-600">统计周期（北京时间）</div>
+                              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                                {(
+                                  [
+                                    { key: 'natural_month', label: '自然月' },
+                                    { key: 'monthly_day', label: '每月指定日' },
+                                    { key: 'weekly', label: '自然周' },
+                                    { key: 'custom_days', label: '自定义天数' },
+                                  ] as const
+                                ).map((opt) => (
+                                  <Button
+                                    key={opt.key}
+                                    size="sm"
+                                    variant={tpCycleType === opt.key ? 'solid' : 'flat'}
+                                    color={tpCycleType === opt.key ? 'primary' : 'default'}
+                                    className="h-8 text-xs"
+                                    onPress={() => setTpCycleType(opt.key)}
+                                  >
+                                    {opt.label}
+                                  </Button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {/* 条件周期配置 */}
+                            {tpCycleType === 'monthly_day' && (
+                              <div>
+                                <div className="h-5 mb-1 flex items-center justify-between">
+                                  <span className="text-xs font-medium text-default-600">每月账单日</span>
+                                  <span className="text-[11px] text-default-400">小月无该日自动按月末</span>
+                                </div>
+                                <select
+                                  value={tpResetDay}
+                                  onChange={(e) => setTpResetDay(Number(e.target.value))}
+                                  className="fz-native-input w-full h-10 px-3 text-sm font-mono text-foreground outline-none"
+                                >
+                                  {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                                    <option key={d} value={d} className="bg-content1 text-foreground">
+                                      每月 {d} 号起至下月 {d} 号
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
+                            {tpCycleType === 'custom_days' && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                  <div className="h-5 mb-1 flex items-center">
+                                    <span className="text-xs font-medium text-default-600">周期天数</span>
+                                  </div>
+                                  <NumberInput
+                                    aria-label="自定义周期天数"
+                                    value={tpCycleDays}
+                                    onValueChange={setTpCycleDays}
+                                    min={1}
+                                    max={365}
+                                    size="md"
+                                    variant="bordered"
+                                    classNames={{
+                                      inputWrapper: 'h-10 min-h-10 shadow-none',
+                                      input: 'text-sm font-mono',
+                                    }}
+                                    endContent={<span className="text-default-400 text-xs">天</span>}
+                                  />
+                                </div>
+                                <div>
+                                  <div className="h-5 mb-1 flex items-center">
+                                    <span className="text-xs font-medium text-default-600">
+                                      起始日期（北京时间）
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="date"
+                                    value={tpAnchorDate}
+                                    onChange={(e) => setTpAnchorDate(e.target.value)}
+                                    className="fz-native-input w-full h-10 px-3 text-sm font-mono text-foreground outline-none"
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            {/* 统计方式 + 重置恢复时刻（北京时间） */}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <div className="h-5 mb-1 flex items-center">
+                                  <span className="text-xs font-medium text-default-600">统计方向</span>
+                                </div>
+                                <select
+                                  value={tpCountMode}
+                                  onChange={(e) =>
+                                    setTpCountMode(e.target.value as TrafficPauseCountMode)
+                                  }
+                                  className="fz-native-input w-full h-10 px-3 text-sm text-foreground outline-none"
+                                >
+                                  <option value="both" className="bg-content1 text-foreground">
+                                    上下行合计
+                                  </option>
+                                  <option value="up" className="bg-content1 text-foreground">
+                                    仅上行（出站）
+                                  </option>
+                                  <option value="down" className="bg-content1 text-foreground">
+                                    仅下行（入站）
+                                  </option>
+                                </select>
+                              </div>
+
+                              <div>
+                                <div className="h-5 mb-1 flex items-center">
+                                  <span className="text-xs font-medium text-default-600">
+                                    重置并恢复时刻（北京时间）
+                                  </span>
+                                </div>
+                                <div className="fz-native-input h-10 px-2.5 flex items-center justify-between gap-1">
+                                  <select
+                                    value={tpResetHour}
+                                    onChange={(e) => setTpResetHour(e.target.value)}
+                                    className="flex-1 bg-transparent text-sm font-mono text-foreground outline-none cursor-pointer"
+                                    aria-label="重置北京时间小时"
+                                  >
+                                    {Array.from({ length: 24 }, (_, i) => pad2(i)).map((hh) => (
+                                      <option key={hh} value={hh} className="bg-content1 text-foreground">
+                                        {hh} 时
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <span className="text-default-400 text-xs select-none">:</span>
+                                  <select
+                                    value={tpResetMinute}
+                                    onChange={(e) => setTpResetMinute(e.target.value)}
+                                    className="flex-1 bg-transparent text-sm font-mono text-foreground outline-none cursor-pointer"
+                                    aria-label="重置北京时间分钟"
+                                  >
+                                    {Array.from({ length: 60 }, (_, i) => pad2(i)).map((mm) => (
+                                      <option key={mm} value={mm} className="bg-content1 text-foreground">
+                                        {mm} 分
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* 流量上限 + 本周期已用校准 */}
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <div className="h-5 mb-1 flex items-center">
+                                  <span className="text-xs font-medium text-default-600">
+                                    周期流量上限
+                                  </span>
+                                </div>
+                                <NumberInput
+                                  aria-label="周期流量上限 GB"
+                                  value={tpLimitGb}
+                                  onValueChange={setTpLimitGb}
+                                  min={1}
+                                  max={1_000_000}
+                                  decimal
+                                  size="md"
+                                  variant="bordered"
+                                  classNames={{
+                                    inputWrapper: 'h-10 min-h-10 shadow-none',
+                                    input: 'text-sm font-mono',
+                                  }}
+                                  endContent={<span className="text-default-400 text-xs">GB</span>}
+                                />
+                              </div>
+
+                              <div>
+                                <div className="h-5 mb-1 flex items-center justify-between gap-2">
+                                  <span className="text-xs font-medium text-default-600">
+                                    已用校准偏移（选填）
+                                  </span>
+                                  {existingTp?.enabled && existingTrackedBytes > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setTpResetCounter((v) => !v)}
+                                      className="text-[11px] text-primary hover:underline"
+                                    >
+                                      {tpResetCounter ? '已标记清零' : '清零已统计'}
+                                    </button>
+                                  )}
+                                </div>
+                                <NumberInput
+                                  aria-label="本周期已用偏移 GB"
+                                  value={tpUsedOffsetGb}
+                                  onValueChange={setTpUsedOffsetGb}
+                                  min={0}
+                                  max={1_000_000}
+                                  decimal
+                                  size="md"
+                                  variant="bordered"
+                                  classNames={{
+                                    inputWrapper: 'h-10 min-h-10 shadow-none',
+                                    input: 'text-sm font-mono',
+                                  }}
+                                  endContent={<span className="text-default-400 text-xs">GB</span>}
+                                />
+                              </div>
+                            </div>
+
+                            {/* 实时周期预览 */}
+                            <div className="fz-cell px-3 py-2.5 space-y-1 text-xs">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-default-500">当前周期（北京时间）</span>
+                                <span className="font-mono text-foreground">
+                                  {formatChinaDateTime(tpCycleWin.cycleStartMs)} →{' '}
+                                  {formatChinaDateTime(tpCycleWin.cycleEndMs)}
+                                </span>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-default-500">本周期用量 / 上限</span>
+                                <span className="font-mono font-semibold text-foreground">
+                                  {formatTraffic(previewUsedBytes)} / {isValidNumber(tpLimitGb, 1) ? tpLimitGb : '-'} GB
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-default-400 pt-0.5">
+                                达到上限后将自动暂停本节点，并于{' '}
+                                <strong className="text-foreground">
+                                  {formatChinaDateTime(tpCycleWin.cycleEndMs)}（北京时间）
+                                </strong>{' '}
+                                自动重置流量并恢复。
+                              </p>
+                            </div>
+                          </>
+                        )}
                       </div>
                     )}
 
@@ -1689,13 +2180,33 @@ export default function NodePage() {
                     <Button variant="light" onPress={onClose}>
                       取消
                     </Button>
-                    <Button
-                      color={pauseMode === 'permanent' ? 'danger' : 'warning'}
-                      onPress={confirmPauseNode}
-                      isLoading={pauseSubmitting}
-                    >
-                      {pauseSubmitting ? '暂停中...' : '确认暂停'}
-                    </Button>
+                    {pauseMode === 'traffic' ? (
+                      <Button
+                        color="primary"
+                        onPress={confirmSaveTrafficPause}
+                        isLoading={pauseSubmitting}
+                        isDisabled={
+                          tpEnabled &&
+                          (!isValidNumber(tpLimitGb, 1, 1_000_000) ||
+                            !isValidNumber(tpUsedOffsetGb, 0, 1_000_000) ||
+                            (tpCycleType === 'custom_days' && !isValidNumber(tpCycleDays, 1, 365)))
+                        }
+                      >
+                        {pauseSubmitting
+                          ? '保存中...'
+                          : tpEnabled
+                            ? '保存流量规则'
+                            : '关闭流量暂停'}
+                      </Button>
+                    ) : (
+                      <Button
+                        color={pauseMode === 'permanent' ? 'danger' : 'warning'}
+                        onPress={confirmPauseNode}
+                        isLoading={pauseSubmitting}
+                      >
+                        {pauseSubmitting ? '暂停中...' : '确认暂停'}
+                      </Button>
+                    )}
                   </ModalFooter>
                 </>
               );

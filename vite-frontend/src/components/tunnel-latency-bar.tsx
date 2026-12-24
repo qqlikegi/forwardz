@@ -1,4 +1,5 @@
 import React, { useId, useMemo, useState } from "react";
+import { formatBeijingClock } from "@/utils/beijing-time";
 
 export interface TunnelLatencyPoint {
   t: number;
@@ -61,12 +62,7 @@ const fmtLoss = (v: number | null) => {
   return v >= 10 ? `${Math.round(v)}%` : `${v.toFixed(1).replace(/\.0$/, "")}%`;
 };
 
-const fmtClock = (ts: number) => {
-  const d = new Date(ts);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${hh}:${mm}`;
-};
+const fmtClock = (ts: number) => formatBeijingClock(ts);
 
 const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 

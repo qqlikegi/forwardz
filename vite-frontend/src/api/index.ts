@@ -31,6 +31,20 @@ export const deleteNode = (id: number) => Network.post("/node/delete", { id });
 export const pauseNode = (data: { id: number; permanent: boolean; resumeAt?: number }) =>
   Network.post("/node/pause", data);
 export const resumeNode = (id: number) => Network.post("/node/resume", { id });
+export const saveNodeTrafficPause = (data: {
+  id: number;
+  enabled: boolean;
+  cycleType: "natural_month" | "monthly_day" | "weekly" | "custom_days";
+  resetDay?: number;
+  cycleDays?: number;
+  anchorDate?: string;
+  resetHour: number;
+  resetMinute: number;
+  countMode: "both" | "up" | "down";
+  limitGb: number;
+  usedOffsetGb?: number;
+  resetCounter?: boolean;
+}) => Network.post("/node/traffic-pause/save", data);
 export const getNodeInstallCommand = (id: number) => Network.post("/node/install", { id });
 export const checkNodeStatus = (nodeId?: number) => {
   const params = nodeId ? { nodeId } : {};
