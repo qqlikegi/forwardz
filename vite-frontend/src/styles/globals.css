@@ -463,29 +463,35 @@ html[data-fz-theme="amber"] .fz-nav-item[data-active="true"] svg {
   border-color: var(--fz-hairline-strong);
 }
 
-/* 移动端底部导航栏 */
+/* 移动端底部导航栏（适配 4–6 栏均分无溢出） */
 .fz-tabbar {
   display: flex;
   align-items: stretch;
   gap: 2px;
-  padding: 5px;
+  padding: 4px;
   border-radius: calc(var(--fz-r-card) + 4px);
   pointer-events: auto;
 }
 .fz-tab {
   flex: 1 1 0;
-  min-width: 54px;
-  height: 50px;
+  min-width: 0;
+  height: 48px;
+  padding: 0 2px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 2px;
+  gap: 3px;
   border-radius: var(--fz-r-card);
   font-size: 10.5px;
+  line-height: 1;
   font-weight: 600;
+  white-space: nowrap;
   color: var(--fz-secondary);
-  transition: background-color 0.18s, color 0.18s;
+  transition: background-color 0.18s, color 0.18s, transform 0.12s;
+}
+.fz-tab:active {
+  transform: scale(0.95);
 }
 .fz-tab[data-active="true"] {
   background: var(--fz-selected);

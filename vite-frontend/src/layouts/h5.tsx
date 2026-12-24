@@ -36,13 +36,13 @@ export default function H5Layout({
   const [isAdmin, setIsAdmin] = useState(false);
   const pageTitle = H5_PAGE_TITLES[location.pathname] || siteConfig.name;
 
-  // Tabbar配置
+  // Tabbar配置（管理员 6 栏：总览 / 转发 / 隧道 / 节点 / 限速 / 我的；普通用户 4 栏）
   const tabItems: TabItem[] = [
     {
       path: '/dashboard',
       label: '总览',
       icon: (
-        <svg className="w-[22px] h-[22px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.9} viewBox="0 0 24 24">
+        <svg className="w-[20px] h-[20px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.85} viewBox="0 0 24 24">
           <rect height="9" rx="1.5" width="7" x="3" y="3" /><rect height="5" rx="1.5" width="7" x="14" y="3" /><rect height="9" rx="1.5" width="7" x="14" y="12" /><rect height="5" rx="1.5" width="7" x="3" y="16" />
         </svg>
       ),
@@ -51,7 +51,7 @@ export default function H5Layout({
       path: '/forward',
       label: '转发',
       icon: (
-        <svg className="w-[22px] h-[22px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.9} viewBox="0 0 24 24">
+        <svg className="w-[20px] h-[20px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.85} viewBox="0 0 24 24">
           <path d="M8 3 4 7l4 4" /><path d="M4 7h16" /><path d="m16 21 4-4-4-4" /><path d="M20 17H4" />
         </svg>
       ),
@@ -60,7 +60,7 @@ export default function H5Layout({
       path: '/tunnel',
       label: '隧道',
       icon: (
-        <svg className="w-[22px] h-[22px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.9} viewBox="0 0 24 24">
+        <svg className="w-[20px] h-[20px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.85} viewBox="0 0 24 24">
           <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
         </svg>
       ),
@@ -69,8 +69,18 @@ export default function H5Layout({
       path: '/node',
       label: '节点',
       icon: (
-        <svg className="w-[22px] h-[22px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.9} viewBox="0 0 24 24">
+        <svg className="w-[20px] h-[20px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.85} viewBox="0 0 24 24">
           <rect height="8" rx="2" width="20" x="2" y="2" /><rect height="8" rx="2" width="20" x="2" y="14" /><path d="M6 6h.01" /><path d="M6 18h.01" />
+        </svg>
+      ),
+      adminOnly: true,
+    },
+    {
+      path: '/limit',
+      label: '限速',
+      icon: (
+        <svg className="w-[20px] h-[20px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.85} viewBox="0 0 24 24">
+          <path d="m12 14 4-4" /><path d="M3.34 19a10 10 0 1 1 17.32 0" />
         </svg>
       ),
       adminOnly: true,
@@ -79,7 +89,7 @@ export default function H5Layout({
       path: '/profile',
       label: '我的',
       icon: (
-        <svg className="w-[22px] h-[22px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.9} viewBox="0 0 24 24">
+        <svg className="w-[20px] h-[20px]" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.85} viewBox="0 0 24 24">
           <circle cx="12" cy="8" r="4" /><path d="M4 21a8 8 0 0 1 16 0" />
         </svg>
       ),
@@ -149,8 +159,8 @@ export default function H5Layout({
       <div aria-hidden className="h-24 safe-bottom" />
 
       {/* 底部Tabbar */}
-      <nav className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-3 pb-[calc(var(--safe-area-bottom)+12px)]">
-        <div className="fz-bar fz-tabbar w-full max-w-md">
+      <nav className="pointer-events-none fixed inset-x-0 bottom-0 z-30 flex justify-center px-2.5 pb-[calc(var(--safe-area-bottom)+10px)]">
+        <div className="fz-bar fz-tabbar w-full max-w-lg">
           {filteredTabItems.map((item) => {
             const isActive = location.pathname === item.path;
 

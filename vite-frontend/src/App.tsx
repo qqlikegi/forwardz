@@ -208,7 +208,7 @@ function App() {
       <Route 
         path="/limit" 
         element={
-          <ProtectedRoute useSimpleLayout={true}>
+          <ProtectedRoute>
             <LimitPage />
           </ProtectedRoute>
         } 

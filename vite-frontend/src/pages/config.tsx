@@ -336,12 +336,13 @@ export default function ConfigPage() {
 
   return (
     <div className="px-3 lg:px-6 py-3 lg:py-4 max-w-4xl mx-auto w-full space-y-5">
-      {/* 快速定位分区栏（与下方配置卡片等宽对齐，带外框与均分栅格） */}
+      {/* 快速定位分区栏（手机端 3+4 满宽两行无留白，桌面端 7 列单行均分） */}
       <Card className="fz-card">
         <CardBody className="p-2">
-          <nav aria-label="配置分区导航" className="grid grid-cols-3 sm:grid-cols-7 gap-1.5 w-full">
-            {navSections.map((sec) => {
+          <nav aria-label="配置分区导航" className="grid grid-cols-12 sm:grid-cols-7 gap-1.5 w-full">
+            {navSections.map((sec, idx) => {
               const active = activeSection === sec.id;
+              const mobileSpan = idx < 3 ? 'col-span-4' : 'col-span-3';
               return (
                 <button
                   key={sec.id}
@@ -349,7 +350,7 @@ export default function ConfigPage() {
                   title={sec.title}
                   aria-current={active ? 'true' : undefined}
                   onClick={() => jumpTo(sec.id)}
-                  className="h-9 px-2 text-xs sm:text-[13px] transition-all cursor-pointer truncate flex items-center justify-center hover:text-foreground"
+                  className={`${mobileSpan} sm:col-span-1 h-9 px-2 text-xs sm:text-[13px] transition-all cursor-pointer truncate flex items-center justify-center hover:text-foreground`}
                   style={{
                     borderRadius: 'var(--fz-r-cell)',
                     background: active ? 'var(--fz-accent-soft)' : 'var(--fz-fill-2)',
