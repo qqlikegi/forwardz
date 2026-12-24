@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	defaultRefreshInterval = 30 * time.Second
+	defaultRefreshInterval = 1 * time.Second
 	defaultCleanupInterval = 60 * time.Second
 )
 
@@ -101,9 +101,6 @@ func (p *cachedTrafficLimiter) In(ctx context.Context, key string, opts ...limit
 	}
 
 	limNew := p.limiter.In(ctx, key, opts...)
-	if limNew == nil {
-		limNew = lim
-	}
 	if item == nil || !p.equal(lim, limNew) {
 		p.inLimits.Set(key, cache.NewItem(limNew, p.options.refreshInterval))
 		return limNew
@@ -135,9 +132,6 @@ func (p *cachedTrafficLimiter) Out(ctx context.Context, key string, opts ...limi
 	}
 
 	limNew := p.limiter.Out(ctx, key, opts...)
-	if limNew == nil {
-		limNew = lim
-	}
 	if item == nil || !p.equal(lim, limNew) {
 		p.outLimits.Set(key, cache.NewItem(limNew, p.options.refreshInterval))
 		return limNew

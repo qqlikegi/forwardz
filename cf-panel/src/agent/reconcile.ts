@@ -17,7 +17,7 @@ import {
   limiterData,
   okIf,
   resultOk,
-  speedToMBps,
+  speedToLimitRate,
 } from "./commands";
 import { isNodePaused, loadNodePauseMap } from "./node-pause";
 
@@ -141,7 +141,7 @@ export function desiredStates(
     for (const ct of chains) {
       const s = states.get(ct.nodeId);
       if (s && nodes.has(ct.nodeId)) {
-        const d = limiterData(sp.id, speedToMBps(sp.speed));
+        const d = limiterData(sp.id, speedToLimitRate(sp.speed));
         s.limiters.set(String(d.name), d);
       }
     }
@@ -641,7 +641,10 @@ export async function ensureTunnelSynced(
     for (const limName of Array.from(neededLimiters).sort()) {
       if (touchedLim?.has(limName)) continue;
       const d = want.limiters.get(limName)!;
-      const r = okIf(await messenger.sendMsg(id, d, "AddLimiters"), "exists");
+      let r = await messenger.sendMsg(id, { limiter: limName, data: d }, "UpdateLimiters");
+      if (r.msg.includes("not found")) {
+        r = okIf(await messenger.sendMsg(id, d, "AddLimiters"), "exists");
+      }
       if (!resultOk(r)) {
         errs.push(`节点${id} 校验限速器 ${limName}: ${r.msg}`);
       }

@@ -183,7 +183,7 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 	for _, sp := range speeds {
 		for _, ct := range chainsByTunnel[sp.TunnelID] {
 			if s := get(ct.NodeID); s != nil && nodes[ct.NodeID] != nil {
-				d := limiterData(sp.ID, speedToMBps(sp.Speed))
+				d := limiterData(sp.ID, speedToLimitRate(sp.Speed))
 				s.limiters[d["name"].(string)] = d
 			}
 		}
@@ -712,7 +712,11 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 			if touchedLim != nil && touchedLim[limName] {
 				continue
 			}
-			r := okIf(sendMsg(id, want.limiters[limName], "AddLimiters"), "exists")
+			d := want.limiters[limName]
+			r := sendMsg(id, map[string]any{"limiter": limName, "data": d}, "UpdateLimiters")
+			if strings.Contains(r.Msg, "not found") {
+				r = okIf(sendMsg(id, d, "AddLimiters"), "exists")
+			}
 			if !r.ok() {
 				errs = append(errs, fmt.Sprintf("节点%d 校验限速器 %s: %s", id, limName, r.Msg))
 			}

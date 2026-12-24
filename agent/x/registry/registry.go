@@ -80,6 +80,17 @@ func (r *registry[T]) Unregister(name string) {
 	}
 }
 
+func (r *registry[T]) Replace(name string, v T) {
+	if name == "" {
+		return
+	}
+	if prev, loaded := r.m.Swap(name, v); loaded {
+		if closer, ok := prev.(io.Closer); ok {
+			closer.Close()
+		}
+	}
+}
+
 func (r *registry[T]) IsRegistered(name string) bool {
 	_, ok := r.m.Load(name)
 	return ok

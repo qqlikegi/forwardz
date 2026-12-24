@@ -275,3 +275,13 @@ export function speedToMBps(speed: number): string {
   const tenths = Math.floor((20 * speed + 8) / 16);
   return `${Math.floor(tenths / 10)}.${tenths % 10}`;
 }
+
+/**
+ * Mbps -> 整数字节每秒限速字符串（1 Mbps = 125000 B/s，如 100 Mbps -> "12500000B"）。
+ * Agent 侧底层使用 alecthomas/units.ParseBase2Bytes，旧版节点拒绝任何带小数点的速率（如 "12.5MB"/"10.0MB"），
+ * 统一下发整数 B/s 既精确无舍入误差，又能让所有存量旧版 Agent 立即生效。
+ */
+export function speedToLimitRate(speed: number): string {
+  const mbps = Math.max(1, Math.trunc(speed));
+  return `${mbps * 125_000}B`;
+}

@@ -3,9 +3,11 @@ import {
   agentAddChainService,
   agentDeleteChains,
   agentDeleteService,
+  agentUpdateLimiter,
   type AgentMessenger,
   chainRetries,
   resultOk,
+  speedToLimitRate,
 } from "../agent/commands";
 import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
 import { desiredStates, ensureTunnelSynced, newPushTouched, pushChanges } from "../agent/reconcile";
@@ -1319,7 +1321,21 @@ export async function handleUserTunnelUpdate(
     ut.id,
   );
 
-  if (!speedChanged) return ok();
+  if (!speedChanged) {
+    // 即使限速 ID 未变，若已绑定限速则顺带对在线入口节点自愈刷新限速器配置（零断流），
+    // 确保历史旧格式或重启丢失的限速器立即生效
+    if (newSpeed !== null) {
+      const sp = deps.db.getSpeedLimit(newSpeed);
+      if (sp) {
+        const rateStr = speedToLimitRate(sp.speed);
+        for (const ct of deps.db.entryChains(ut.tunnelId)) {
+          if (!deps.messenger.nodeOnline(ct.nodeId)) continue;
+          await agentUpdateLimiter(deps.messenger, ct.nodeId, sp.id, rateStr);
+        }
+      }
+    }
+    return ok();
+  }
   const failed: string[] = [];
   for (const f of deps.db.listForwards(
     "WHERE user_id = ? AND tunnel_id = ?",

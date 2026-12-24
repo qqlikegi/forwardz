@@ -6,10 +6,11 @@ import {
   agentPauseResume,
   agentUpdateLimiter,
   type AgentMessenger,
+  type AgentResult,
   chainRetries,
   forwardServiceNames,
   resultOk,
-  speedToMBps,
+  speedToLimitRate,
 } from "../agent/commands";
 import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
 import { type Claims, md5Hex } from "../crypto";
@@ -94,6 +95,17 @@ function isTunnelBlockedByPause(
   const { hops, outNodes } = groupChains(db.listChains("WHERE tunnel_id = ? ORDER BY id", tunnel.id));
   const downstreamStages = [...hops, outNodes].filter((s) => s.length > 0);
   return downstreamStages.some((s) => s.every((ct) => isNodePaused(pausedMap, ct.nodeId, nowMs)));
+}
+
+async function ensureNodeLimiter(
+  deps: ForwardRouteDeps,
+  nodeId: number,
+  limiterId: number | null,
+): Promise<AgentResult | null> {
+  if (limiterId === null) return null;
+  const sp = deps.db.getSpeedLimit(limiterId);
+  if (!sp) return null;
+  return agentUpdateLimiter(deps.messenger, nodeId, sp.id, speedToLimitRate(sp.speed));
 }
 
 function ownForward(db: PanelDB, id: number, a: Actor): ForwardRow | null {
@@ -298,6 +310,15 @@ export async function handleForwardCreate(
         node.id,
         p,
       );
+      const limRes = await ensureNodeLimiter(deps, node.id, perm.limiter);
+      if (limRes && !resultOk(limRes)) {
+        for (const n of okNodes) {
+          await agentDeleteService(deps.messenger, n, forwardServiceNames(svcName));
+        }
+        deps.db.sql.exec("DELETE FROM forward_port WHERE forward_id = ?", id);
+        deps.db.sql.exec("DELETE FROM forward WHERE id = ?", id);
+        return fail(limRes.msg);
+      }
       const r = await agentAddOrUpdateService(
         deps.messenger,
         svcName,
@@ -410,6 +431,8 @@ export async function applyForwardUpdate(
     for (const ct of chains) {
       const node = nodes.get(ct.nodeId)!;
       const p = ct.port ?? 0;
+      const limRes = await ensureNodeLimiter(deps, node.id, limiter);
+      if (limRes && !resultOk(limRes)) return limRes.msg;
       let r = await agentAddOrUpdateService(
         deps.messenger,
         svcName,
@@ -524,6 +547,12 @@ export async function applyForwardUpdate(
     const p = ct.port ?? 0;
     const isShared = oldNodeSet.has(node.id);
     const oldPort = byNode.get(node.id)?.port ?? 0;
+
+    const limRes = await ensureNodeLimiter(deps, node.id, limiter);
+    if (limRes && !resultOk(limRes)) {
+      await rollbackMigration();
+      return limRes.msg;
+    }
 
     if (isShared && !sameSvc) {
       // 共享节点但新旧 user_tunnel 不同导致 serviceName 不同：先删旧服务释放端口，再创建新服务
@@ -1065,11 +1094,12 @@ export async function handleSpeedCreate(
     now,
   );
   const id = deps.db.lastInsertId();
-  const speedStr = speedToMBps(numInt(speed));
+  const rateStr = speedToLimitRate(numInt(speed));
 
   const okNodes: number[] = [];
   for (const nodeId of deps.db.tunnelNodeIds(tid)) {
-    const r = await agentAddLimiter(deps.messenger, nodeId, id, speedStr);
+    if (!deps.messenger.nodeOnline(nodeId)) continue;
+    const r = await agentAddLimiter(deps.messenger, nodeId, id, rateStr);
     if (!resultOk(r)) {
       deps.db.sql.exec("DELETE FROM speed_limit WHERE id = ?", id);
       for (const n of okNodes) {
@@ -1100,9 +1130,10 @@ export async function handleSpeedUpdate(
 
   const l = deps.db.getSpeedLimit(numInt(id));
   if (!l) return fail("限速不存在");
-  const speedStr = speedToMBps(numInt(speed));
+  const rateStr = speedToLimitRate(numInt(speed));
   for (const nodeId of deps.db.tunnelNodeIds(l.tunnelId)) {
-    const r = await agentUpdateLimiter(deps.messenger, nodeId, l.id, speedStr);
+    if (!deps.messenger.nodeOnline(nodeId)) continue;
+    const r = await agentUpdateLimiter(deps.messenger, nodeId, l.id, rateStr);
     if (!resultOk(r)) return fail(r.msg);
   }
   deps.db.sql.exec(
@@ -1126,6 +1157,7 @@ export async function handleSpeedDelete(
     return fail("该限速规则还有用户在使用 请先取消分配");
   }
   for (const nodeId of deps.db.tunnelNodeIds(l.tunnelId)) {
+    if (!deps.messenger.nodeOnline(nodeId)) continue;
     const r = await agentDeleteLimiter(deps.messenger, nodeId, id);
     if (!resultOk(r)) return fail(r.msg);
   }

@@ -668,6 +668,18 @@ func userTunnelUpdate(c *Ctx) any {
 	mustExec("UPDATE user_tunnel SET flow = ?, num = ?, flow_reset_time = ?, exp_time = ?, status = ?, speed_id = ? WHERE id = ?",
 		d.Flow.Int(), d.Num.Int(), d.FlowResetTime.Int(), d.ExpTime.Int(), d.Status.Int(), newSpeed, ut.ID)
 	if !speedChanged {
+		// 即使限速 ID 未变，若已绑定限速则顺带对在线入口节点自愈刷新限速器配置（零断流）
+		if newSpeed != nil {
+			if sp := getSpeedLimit(*newSpeed); sp != nil {
+				rate := speedToLimitRate(sp.Speed)
+				for _, ct := range entryChains(ut.TunnelID) {
+					if !nodeOnline(ct.NodeID) {
+						continue
+					}
+					agentUpdateLimiter(ct.NodeID, sp.ID, rate)
+				}
+			}
+		}
 		return ok()
 	}
 	// 把新的限速规则同步到该用户在此隧道下的所有转发（端口与暂停状态保持不变）

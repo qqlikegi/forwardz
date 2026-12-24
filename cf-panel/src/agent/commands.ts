@@ -1,5 +1,5 @@
 import type { ChainTunnelRow, ForwardRow, NodeRow, TunnelRow } from "../db/queries";
-import { processServerAddress, speedToMBps } from "../utils/validation";
+import { processServerAddress, speedToLimitRate, speedToMBps } from "../utils/validation";
 
 export interface AgentResult {
   msg: string;
@@ -26,10 +26,12 @@ export function nodeIface(n: NodeRow | undefined | null): string {
   return (n?.interfaceName ?? "").trim();
 }
 
-export function limiterData(name: number, speed: string): Record<string, unknown> {
+export function limiterData(name: number, rate: string): Record<string, unknown> {
+  const trimmed = rate.trim();
+  const token = /[a-zA-Z]$/.test(trimmed) ? trimmed : `${trimmed}MB`;
   return {
     name: String(name),
-    limits: [`$ ${speed}MB ${speed}MB`],
+    limits: [`$ ${token} ${token}`],
   };
 }
 
@@ -37,22 +39,26 @@ export async function agentAddLimiter(
   m: AgentMessenger,
   nodeId: number,
   name: number,
-  speed: string,
+  rate: string,
 ): Promise<AgentResult> {
-  return okIf(await m.sendMsg(nodeId, limiterData(name, speed), "AddLimiters"), "exists");
+  return okIf(await m.sendMsg(nodeId, limiterData(name, rate), "AddLimiters"), "exists");
 }
 
 export async function agentUpdateLimiter(
   m: AgentMessenger,
   nodeId: number,
   name: number,
-  speed: string,
+  rate: string,
 ): Promise<AgentResult> {
-  return m.sendMsg(
+  const r = await m.sendMsg(
     nodeId,
-    { limiter: String(name), data: limiterData(name, speed) },
+    { limiter: String(name), data: limiterData(name, rate) },
     "UpdateLimiters",
   );
+  if (r.msg.includes("not found")) {
+    return agentAddLimiter(m, nodeId, name, rate);
+  }
+  return r;
 }
 
 export async function agentDeleteLimiter(
@@ -299,4 +305,4 @@ export async function agentPauseResume(
   return m.sendMsg(nodeId, { services: forwardServiceNames(name) }, method);
 }
 
-export { speedToMBps };
+export { speedToLimitRate, speedToMBps };

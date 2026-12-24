@@ -71,6 +71,17 @@ func isTunnelBlockedByPause(tunnel *Tunnel, pausedMap map[int64]int64, now int64
 	return false
 }
 
+func ensureNodeLimiter(nodeID int64, limiter *int64) *AgentResult {
+	if limiter == nil {
+		return nil
+	}
+	sp := getSpeedLimit(*limiter)
+	if sp == nil {
+		return nil
+	}
+	return agentUpdateLimiter(nodeID, sp.ID, speedToLimitRate(sp.Speed))
+}
+
 // ownForward 查询转发；普通用户只能操作自己的转发
 func ownForward(id int64, a actor) *Forward {
 	f := getForward(id)
@@ -301,6 +312,14 @@ func forwardCreate(c *Ctx) any {
 	for _, ct := range chains {
 		node := nodes[ct.NodeID]
 		mustExec("INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)", id, node.ID, ct.port())
+		if lr := ensureNodeLimiter(node.ID, limiter); lr != nil && !lr.ok() {
+			for _, n := range okNodes {
+				agentDeleteService(n, forwardServiceNames(name))
+			}
+			mustExec("DELETE FROM forward_port WHERE forward_id = ?", id)
+			mustExec("DELETE FROM forward WHERE id = ?", id)
+			return fail(lr.Msg)
+		}
 		r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
 		if !r.ok() {
 			// 回滚：删除已下发到节点的服务和数据库记录
@@ -468,6 +487,9 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 
 		for _, ct := range chains {
 			node := nodes[ct.NodeID]
+			if lr := ensureNodeLimiter(node.ID, limiter); lr != nil && !lr.ok() {
+				return lr.Msg
+			}
 			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
 			if strings.Contains(r.Msg, "not found") {
 				r = agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
@@ -568,6 +590,10 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 		var oldPort int64
 		if fp := byNode[node.ID]; fp != nil {
 			oldPort = fp.Port
+		}
+		if lr := ensureNodeLimiter(node.ID, limiter); lr != nil && !lr.ok() {
+			rollbackMigration()
+			return lr.Msg
 		}
 		if isShared && !sameSvc {
 			agentDeleteService(node.ID, forwardServiceNames(oldSvcName))
@@ -900,10 +926,13 @@ func speedCreate(c *Ctx) any {
 	res := mustExec("INSERT INTO speed_limit (name, speed, tunnel_id, tunnel_name, created_time, updated_time, status) VALUES (?, ?, ?, ?, ?, ?, 1)",
 		d.Name.V, d.Speed.Int(), d.TunnelID.Int(), d.TunnelName.V, now, now)
 	id, _ := res.LastInsertId()
-	speed := speedToMBps(d.Speed.Int())
+	rate := speedToLimitRate(d.Speed.Int())
 	var okNodes []int64
 	for _, nodeID := range tunnelNodeIDs(d.TunnelID.Int()) {
-		r := agentAddLimiter(nodeID, id, speed)
+		if !nodeOnline(nodeID) {
+			continue
+		}
+		r := agentAddLimiter(nodeID, id, rate)
 		if !r.ok() {
 			mustExec("DELETE FROM speed_limit WHERE id = ?", id)
 			for _, n := range okNodes {
@@ -948,9 +977,12 @@ func speedUpdate(c *Ctx) any {
 	if l == nil {
 		return fail("限速不存在")
 	}
-	speed := speedToMBps(d.Speed.Int())
+	rate := speedToLimitRate(d.Speed.Int())
 	for _, nodeID := range tunnelNodeIDs(l.TunnelID) {
-		if r := agentUpdateLimiter(nodeID, l.ID, speed); !r.ok() {
+		if !nodeOnline(nodeID) {
+			continue
+		}
+		if r := agentUpdateLimiter(nodeID, l.ID, rate); !r.ok() {
 			return fail(r.Msg)
 		}
 	}
@@ -968,6 +1000,9 @@ func speedDelete(c *Ctx) any {
 		return fail("该限速规则还有用户在使用 请先取消分配")
 	}
 	for _, nodeID := range tunnelNodeIDs(l.TunnelID) {
+		if !nodeOnline(nodeID) {
+			continue
+		}
 		if r := agentDeleteLimiter(nodeID, id); !r.ok() {
 			return fail(r.Msg)
 		}

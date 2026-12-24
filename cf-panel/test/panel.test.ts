@@ -8,7 +8,7 @@ import {
   generateToken,
   parseToken,
 } from "../src/crypto";
-import { processServerAddress, speedToMBps } from "../src/utils/validation";
+import { processServerAddress, speedToLimitRate, speedToMBps } from "../src/utils/validation";
 import { formatLocalWeekStart, localDayStartMs } from "../src/utils/timezone";
 import { computeUserFlowSummary } from "../src/routes/flow";
 import { parseReleaseAtom } from "../src/routes/node";
@@ -134,6 +134,9 @@ describe("Crypto & Utils", () => {
     );
     expect(processServerAddress("2001:db8::1:6365")).toBe("[2001:db8::1]:6365");
     expect(speedToMBps(100)).toBe("12.5");
+    expect(speedToLimitRate(1)).toBe("125000B");
+    expect(speedToLimitRate(10)).toBe("1250000B");
+    expect(speedToLimitRate(100)).toBe("12500000B");
   });
 
   it("parses GitHub releases.atom feed and rejects non-WS /system-info probes", async () => {
@@ -2602,5 +2605,222 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(pkgAfterReset.data.monthFlow).toBe(700_000);
 
     pkgAg.ws.close(1000, "done");
+  });
+
+  it("隧道限速全链路：整数速率下发、not found 自动补建、用户绑定同步与旧小数配置自动对账升级", async () => {
+    const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+    let adminToken = "";
+    if (st.data?.needSetup) {
+      const init = await apiPost<{ token: string }>("/api/v1/setup/init", {
+        username: "dnsadmin",
+        password: "DnsPassword#2026",
+      });
+      adminToken = init.data.token;
+    } else {
+      const login = await apiPost<{ token: string }>("/api/v1/user/login", {
+        username: "dnsadmin",
+        password: "DnsPassword#2026",
+      });
+      adminToken = login.data.token;
+    }
+
+    // 1. 建两个节点（在线入口 + 出口），创建隧道后让出口离线以验证离线节点不阻塞限速维护
+    expect(
+      (await apiPost("/api/v1/node/create", { name: "LimEntry", serverIp: "10.80.0.1", port: "35000-35020" }, adminToken))
+        .code,
+    ).toBe(0);
+    expect(
+      (await apiPost("/api/v1/node/create", { name: "LimExit", serverIp: "10.80.0.2", port: "35000-35020" }, adminToken))
+        .code,
+    ).toBe(0);
+    const nList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, adminToken);
+    const entryId = nList.data.find((n) => n.name === "LimEntry")!.id;
+    const exitId = nList.data.find((n) => n.name === "LimExit")!.id;
+    const entrySec = /-s (\S+)/.exec(
+      (await apiPost<string>("/api/v1/node/install", { id: entryId }, adminToken)).data,
+    )![1];
+    const exitSec = /-s (\S+)/.exec(
+      (await apiPost<string>("/api/v1/node/install", { id: exitId }, adminToken)).data,
+    )![1];
+
+    let failFirstUpdateLimiter = false;
+    const agEntry = await connectFakeAgent(entrySec, (cmd) => {
+      if (cmd.type === "UpdateLimiters" && failFirstUpdateLimiter) {
+        failFirstUpdateLimiter = false;
+        return { message: `limiter ${cmd.data?.limiter} not found` };
+      }
+      return { message: "OK" };
+    });
+    const agExit = await connectFakeAgent(exitSec);
+    await sleep(40);
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/tunnel/create",
+          {
+            name: "LimTunnel",
+            type: 2,
+            flow: 2,
+            trafficRatio: 1,
+            inNodeId: [{ nodeId: entryId, chainType: 1 }],
+            chainNodes: [],
+            outNodeId: [{ nodeId: exitId, chainType: 3, protocol: "tls", strategy: "round" }],
+          },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const tList = await apiPost<Array<{ id: number; name: string }>>("/api/v1/tunnel/list", {}, adminToken);
+    const limTunnelId = tList.data.find((t) => t.name === "LimTunnel")!.id;
+
+    // 令出口节点离线，验证创建/编辑限速规则不会因非在线节点报错阻塞
+    agExit.close();
+    await sleep(40);
+
+    // 2. 创建 100 Mbps 限速规则 -> 必须下发纯整数 "$ 12500000B 12500000B"（无小数点）
+    agEntry.received.length = 0;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/speed-limit/create",
+          { name: "百兆限速", speed: 100, tunnelId: limTunnelId, tunnelName: "LimTunnel" },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const spList = await apiPost<Array<{ id: number; name: string; speed: number }>>(
+      "/api/v1/speed-limit/list",
+      {},
+      adminToken,
+    );
+    const sp = spList.data.find((s) => s.name === "百兆限速")!;
+    expect(sp).toBeDefined();
+    const addLimCmd = agEntry.received.find((m) => m.type === "AddLimiters");
+    expect(addLimCmd?.data).toEqual({
+      name: String(sp.id),
+      limits: ["$ 12500000B 12500000B"],
+    });
+
+    // 3. 修改限速为 50 Mbps 时模拟节点返回 not found -> 必须自动回退 AddLimiters 补建 "$ 6250000B 6250000B"
+    agEntry.received.length = 0;
+    failFirstUpdateLimiter = true;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/speed-limit/update",
+          { id: sp.id, name: "五十兆限速", speed: 50 },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    expect(agEntry.received.some((m) => m.type === "UpdateLimiters")).toBe(true);
+    const fallbackAdd = agEntry.received.find((m) => m.type === "AddLimiters");
+    expect(fallbackAdd?.data).toEqual({
+      name: String(sp.id),
+      limits: ["$ 6250000B 6250000B"],
+    });
+
+    // 4. 创建普通用户并先分配不限速隧道 + 建一条转发，随后编辑用户隧道权限绑定该限速规则
+    const futureExp = Date.now() + 30 * 86_400_000;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/user/create",
+          { user: "lim_user", pwd: "LimUser#2026", flow: 100, num: 5, expTime: futureExp, flowResetTime: 0 },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const uList = await apiPost<Array<{ id: number; user: string }>>("/api/v1/user/list", {}, adminToken);
+    const limUser = uList.data.find((u) => u.user === "lim_user")!;
+    const limUserLogin = await apiPost<{ token: string }>("/api/v1/user/login", {
+      username: "lim_user",
+      password: "LimUser#2026",
+    });
+    const limUserToken = limUserLogin.data.token;
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/tunnel/user/assign",
+          {
+            userId: limUser.id,
+            tunnelId: limTunnelId,
+            flow: 100,
+            num: 5,
+            expTime: futureExp,
+            flowResetTime: 0,
+            speedId: null,
+          },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const utList = await apiPost<Array<{ id: number; tunnelId: number }>>(
+      "/api/v1/tunnel/user/list",
+      { userId: limUser.id },
+      adminToken,
+    );
+    const limUt = utList.data.find((ut) => ut.tunnelId === limTunnelId)!;
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/forward/create",
+          { name: "LimFwd1", tunnelId: limTunnelId, inPort: 35001, remoteAddr: "1.1.1.1:443", strategy: "fifo" },
+          limUserToken,
+        )
+      ).code,
+    ).toBe(0);
+
+    // 绑定限速规则到用户隧道 -> 必须先确保节点限速器就绪，再 UpdateService 携带 limiter=String(sp.id)
+    agEntry.received.length = 0;
+    expect(
+      (
+        await apiPost(
+          "/api/v1/tunnel/user/update",
+          {
+            id: limUt.id,
+            flow: 100,
+            num: 5,
+            expTime: futureExp,
+            flowResetTime: 0,
+            speedId: sp.id,
+            status: 1,
+          },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const limUpdIdx = agEntry.received.findIndex((m) => m.type === "UpdateLimiters");
+    const svcUpdIdx = agEntry.received.findIndex((m) => m.type === "UpdateService");
+    expect(limUpdIdx).toBeGreaterThanOrEqual(0);
+    expect(svcUpdIdx).toBeGreaterThan(limUpdIdx);
+    const updatedSvcs = agEntry.received[svcUpdIdx].data as Array<{ limiter?: string }>;
+    expect(updatedSvcs.every((s) => s.limiter === String(sp.id))).toBe(true);
+
+    // 5. 模拟存量旧节点通过 /flow/config 上报旧版小数限速 "$ 6.3MB 6.3MB" -> 自动对账升级为 "$ 6250000B 6250000B"
+    agEntry.received.length = 0;
+    const reconcileResp = await SELF.fetch(`https://panel.test/flow/config?secret=${entrySec}`, {
+      method: "POST",
+      body: encryptForNode(
+        entrySec,
+        JSON.stringify({
+          limiters: [{ name: String(sp.id), limits: ["$ 6.3MB 6.3MB"] }],
+          chains: [],
+          services: [],
+        }),
+      ),
+    });
+    expect(await reconcileResp.text()).toBe("ok");
+    await sleep(100);
+    const upgradedLim = agEntry.received.find((m) => m.type === "UpdateLimiters");
+    expect(upgradedLim?.data).toEqual({
+      limiter: String(sp.id),
+      data: { name: String(sp.id), limits: ["$ 6250000B 6250000B"] },
+    });
+
+    agEntry.close();
   });
 });

@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"io"
+	"math"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -112,7 +114,9 @@ func NewTrafficLimiter(opts ...Option) traffic.TrafficLimiter {
 	}
 
 	if err := lim.reload(ctx); err != nil {
-		options.logger.Warnf("reload: %v", err)
+		if options.logger != nil {
+			options.logger.Warnf("reload: %v", err)
+		}
 	}
 	if lim.options.period > 0 {
 		go lim.periodReload(ctx)
@@ -352,7 +356,7 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
 			if in != value.in {
 				for _, item := range l.connInLimits.Items() {
 					if v := item.Object; v != nil {
-						v.(traffic.Limiter).Set(in)
+						v.(traffic.Limiter).Set(value.in)
 					}
 				}
 			}
@@ -364,7 +368,7 @@ func (l *trafficLimiter) reload(ctx context.Context) error {
 			if out != value.out {
 				for _, item := range l.connOutLimits.Items() {
 					if v := item.Object; v != nil {
-						v.(traffic.Limiter).Set(out)
+						v.(traffic.Limiter).Set(value.out)
 					}
 				}
 			}
@@ -548,7 +552,9 @@ func (l *trafficLimiter) load(ctx context.Context) (values map[string]limitValue
 		}
 	}
 
-	l.options.logger.Debugf("load items %d", len(values))
+	if l.options.logger != nil {
+		l.options.logger.Debugf("load items %d", len(values))
+	}
 	return
 }
 
@@ -593,16 +599,72 @@ func (l *trafficLimiter) parseLimit(s string) (key string, in, out int) {
 	}
 
 	key = ss[0]
-	if v, _ := units.ParseBase2Bytes(ss[1]); v > 0 {
-		in = int(v)
+	if v, ok := parseRateBytes(ss[1]); ok && v > 0 {
+		in = v
 	}
 	if len(ss) > 2 {
-		if v, _ := units.ParseBase2Bytes(ss[2]); v > 0 {
-			out = int(v)
+		if v, ok := parseRateBytes(ss[2]); ok && v > 0 {
+			out = v
 		}
 	}
 
 	return
+}
+
+// parseRateBytes 解析带宽限速速率为每秒字节数：
+// 1. 优先使用 units.ParseBase2Bytes 解析标准整数格式（如 "12500000B"、"1024KB"、"10MB"）；
+// 2. 回退兼容小数格式（如历史面板下发的 "12.5MB"、"10.0MB"、"0.1MB"），避免 ParseBase2Bytes 拒绝小数点导致限速静默失效。
+func parseRateBytes(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	if v, err := units.ParseBase2Bytes(s); err == nil && v > 0 {
+		return int(v), true
+	}
+	i := 0
+	seenDot := false
+	for i < len(s) {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			i++
+			continue
+		}
+		if c == '.' && !seenDot {
+			seenDot = true
+			i++
+			continue
+		}
+		break
+	}
+	if i == 0 {
+		return 0, false
+	}
+	num, err := strconv.ParseFloat(s[:i], 64)
+	if err != nil || num <= 0 || math.IsNaN(num) || math.IsInf(num, 0) {
+		return 0, false
+	}
+	unit := strings.ToUpper(strings.TrimSpace(s[i:]))
+	var mult float64
+	switch unit {
+	case "", "B":
+		mult = 1
+	case "K", "KB", "KIB":
+		mult = 1024
+	case "M", "MB", "MIB":
+		mult = 1024 * 1024
+	case "G", "GB", "GIB":
+		mult = 1024 * 1024 * 1024
+	case "T", "TB", "TIB":
+		mult = 1024 * 1024 * 1024 * 1024
+	default:
+		return 0, false
+	}
+	val := math.Round(num * mult)
+	if val <= 0 || val > float64(math.MaxInt) {
+		return 0, false
+	}
+	return int(val), true
 }
 
 func (l *trafficLimiter) Close() error {

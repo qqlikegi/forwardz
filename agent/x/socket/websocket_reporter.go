@@ -919,7 +919,7 @@ func (w *WebSocketReporter) handleUpdateLimiter(data interface{}) error {
 	}
 
 	// 尝试解析为更新请求格式
-	if err := json.Unmarshal(jsonData, &updateReq); err != nil {
+	if err := json.Unmarshal(jsonData, &updateReq); err != nil || updateReq.Limiter == "" {
 		// 如果失败，可能是直接的LimiterConfig，从name字段获取limiter名称
 		var limiterConfig config.LimiterConfig
 		if err := json.Unmarshal(jsonData, &limiterConfig); err != nil {

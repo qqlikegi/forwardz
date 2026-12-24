@@ -2,10 +2,12 @@ package socket
 
 import (
 	"errors"
+	"strings"
+
 	"github.com/qqlikegi/forwardz/agent/x/config"
 	parser "github.com/qqlikegi/forwardz/agent/x/config/parsing/limiter"
+	"github.com/qqlikegi/forwardz/agent/x/lib/core/limiter/traffic"
 	"github.com/qqlikegi/forwardz/agent/x/registry"
-	"strings"
 )
 
 func createLimiter(req createLimiterRequest) error {
@@ -45,18 +47,28 @@ func updateLimiter(req updateLimiterRequest) error {
 
 	v := parser.ParseTrafficLimiter(&req.Data)
 
-	registry.TrafficLimiterRegistry().Unregister(name)
-
-	if err := registry.TrafficLimiterRegistry().Register(name, v); err != nil {
-		return errors.New("limiter " + name + " already exists")
+	if replacer, ok := registry.TrafficLimiterRegistry().(interface {
+		Replace(name string, v traffic.TrafficLimiter)
+	}); ok {
+		replacer.Replace(name, v)
+	} else {
+		registry.TrafficLimiterRegistry().Unregister(name)
+		if err := registry.TrafficLimiterRegistry().Register(name, v); err != nil {
+			return errors.New("limiter " + name + " already exists")
+		}
 	}
 
 	config.OnUpdate(func(c *config.Config) error {
+		found := false
 		for i := range c.Limiters {
 			if c.Limiters[i].Name == name {
 				c.Limiters[i] = &req.Data
+				found = true
 				break
 			}
+		}
+		if !found {
+			c.Limiters = append(c.Limiters, &req.Data)
 		}
 		return nil
 	})

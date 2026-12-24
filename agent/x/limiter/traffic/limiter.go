@@ -14,9 +14,25 @@ type llimiter struct {
 	limiter *rate.Limiter
 }
 
+const minLimiterBurst = 64 * 1024
+
+func limiterBurst(r int) int {
+	if r <= 0 {
+		return 0
+	}
+	b := r / 4
+	if b < minLimiterBurst {
+		b = minLimiterBurst
+	}
+	if b > r {
+		b = r
+	}
+	return b
+}
+
 func NewLimiter(r int) limiter.Limiter {
 	return &llimiter{
-		limiter: rate.NewLimiter(rate.Limit(r), r),
+		limiter: rate.NewLimiter(rate.Limit(r), limiterBurst(r)),
 	}
 }
 
@@ -34,7 +50,7 @@ func (l *llimiter) Limit() int {
 
 func (l *llimiter) Set(n int) {
 	l.limiter.SetLimit(rate.Limit(n))
-	l.limiter.SetBurst(n)
+	l.limiter.SetBurst(limiterBurst(n))
 }
 
 func (l *llimiter) String() string {

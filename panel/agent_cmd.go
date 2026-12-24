@@ -17,19 +17,30 @@ func okIf(r *AgentResult, contains string) *AgentResult {
 	return r
 }
 
-func limiterData(name int64, speed string) map[string]any {
+func limiterData(name int64, rate string) map[string]any {
+	token := strings.TrimSpace(rate)
+	if len(token) > 0 {
+		last := token[len(token)-1]
+		if !((last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z')) {
+			token += "MB"
+		}
+	}
 	return map[string]any{
 		"name":   strconv.FormatInt(name, 10),
-		"limits": []string{"$ " + speed + "MB " + speed + "MB"},
+		"limits": []string{"$ " + token + " " + token},
 	}
 }
 
-func agentAddLimiter(nodeID, name int64, speed string) *AgentResult {
-	return okIf(sendMsg(nodeID, limiterData(name, speed), "AddLimiters"), "exists")
+func agentAddLimiter(nodeID, name int64, rate string) *AgentResult {
+	return okIf(sendMsg(nodeID, limiterData(name, rate), "AddLimiters"), "exists")
 }
 
-func agentUpdateLimiter(nodeID, name int64, speed string) *AgentResult {
-	return sendMsg(nodeID, map[string]any{"limiter": strconv.FormatInt(name, 10), "data": limiterData(name, speed)}, "UpdateLimiters")
+func agentUpdateLimiter(nodeID, name int64, rate string) *AgentResult {
+	r := sendMsg(nodeID, map[string]any{"limiter": strconv.FormatInt(name, 10), "data": limiterData(name, rate)}, "UpdateLimiters")
+	if strings.Contains(r.Msg, "not found") {
+		return agentAddLimiter(nodeID, name, rate)
+	}
+	return r
 }
 
 func agentDeleteLimiter(nodeID, name int64) *AgentResult {
@@ -239,4 +250,13 @@ func strOr(p *string, def string) string {
 func speedToMBps(speed int64) string {
 	tenths := (20*speed + 8) / 16 // = round_half_up(speed / 8 * 10)
 	return fmt.Sprintf("%d.%d", tenths/10, tenths%10)
+}
+
+// speedToLimitRate Mbps -> 整数字节每秒限速字符串（1 Mbps = 125000 B/s，如 100 Mbps -> "12500000B"），
+// 兼容所有版本 Agent 的 alecthomas/units.ParseBase2Bytes（拒绝带小数点的速率）。
+func speedToLimitRate(speed int64) string {
+	if speed < 1 {
+		speed = 1
+	}
+	return fmt.Sprintf("%dB", speed*125000)
 }
