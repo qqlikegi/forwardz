@@ -3,11 +3,9 @@ import {
   agentAddChainService,
   agentDeleteChains,
   agentDeleteService,
-  agentUpdateLimiter,
   type AgentMessenger,
   chainRetries,
   resultOk,
-  speedToLimitRate,
 } from "../agent/commands";
 import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
 import { desiredStates, ensureTunnelSynced, newPushTouched, pushChanges } from "../agent/reconcile";
@@ -18,6 +16,7 @@ import {
   groupChains,
   type NodeRow,
   type PanelDB,
+  resolveEffectiveSpeedLimit,
   type TunnelRow,
 } from "../db/queries";
 import {
@@ -632,6 +631,7 @@ export async function deleteTunnelInternal(deps: TunnelRouteDeps, id: number): P
   }
   deps.db.sql.exec("DELETE FROM forward WHERE tunnel_id = ?", id);
   deps.db.sql.exec("DELETE FROM user_tunnel WHERE tunnel_id = ?", id);
+  deps.db.sql.exec("DELETE FROM tunnel_speed_rule WHERE tunnel_id = ?", id);
   deps.db.sql.exec("DELETE FROM tunnel_latency WHERE tunnel_id = ?", id);
   purgeLatencyKey(deps.db, `t:${id}`);
   await cleanupTunnelDnsPolicyOnDelete(deps.db, id, deps.fetchImpl);
@@ -1232,35 +1232,44 @@ export function handleUserTunnelAssign(db: PanelDB, body: Record<string, unknown
 export function handleUserTunnelList(db: PanelDB, body: Record<string, unknown>): R {
   const userId = parseNum(body.userId);
   if (!userId.valid) throwValid("不能为null");
+  const uid = numInt(userId);
+  const userObj = db.getUser(uid);
+  const speedRules = db.listTunnelSpeedRules("WHERE user_id = ?", uid);
+  const nowMs = Date.now();
   const rows = db.sql
     .exec<Record<string, SqlStorageValue>>(
       `SELECT ut.id, ut.user_id, ut.tunnel_id, ut.flow, ut.in_flow, ut.out_flow, ut.num,
               ut.flow_reset_time, ut.exp_time, ut.speed_id, ut.status,
-              t.name AS tunnel_name, t.flow AS tunnel_flow, sl.name AS speed_name, sl.speed
+              t.name AS tunnel_name, t.flow AS tunnel_flow
        FROM user_tunnel ut
        LEFT JOIN tunnel t ON ut.tunnel_id = t.id
-       LEFT JOIN speed_limit sl ON ut.speed_id = sl.id
        WHERE ut.user_id = ? ORDER BY ut.id`,
-      numInt(userId),
+      uid,
     )
     .toArray();
-  const list = rows.map((r) => ({
-    id: r.id,
-    userId: r.user_id,
-    tunnelId: r.tunnel_id,
-    flow: r.flow,
-    num: r.num,
-    flowResetTime: r.flow_reset_time,
-    expTime: r.exp_time,
-    speedId: r.speed_id ?? null,
-    speedLimitName: r.speed_name ?? null,
-    speed: r.speed ?? null,
-    tunnelName: r.tunnel_name ?? null,
-    tunnelFlow: r.tunnel_flow ?? null,
-    inFlow: r.in_flow,
-    outFlow: r.out_flow,
-    status: r.status,
-  }));
+  const list = rows.map((r) => {
+    const tid = Number(r.tunnel_id);
+    const eff = resolveEffectiveSpeedLimit(uid, userObj, tid, speedRules, nowMs);
+    return {
+      id: r.id,
+      userId: r.user_id,
+      tunnelId: tid,
+      flow: r.flow,
+      num: r.num,
+      flowResetTime: r.flow_reset_time,
+      expTime: r.exp_time,
+      speedId: r.speed_id ?? null,
+      speedLimitName: eff
+        ? `${eff.speedMbps} Mbps (${eff.source === "user" ? "全局上限" : "隧道限速"})`
+        : null,
+      speed: eff ? eff.speedMbps : null,
+      tunnelName: r.tunnel_name ?? null,
+      tunnelFlow: r.tunnel_flow ?? null,
+      inFlow: r.in_flow,
+      outFlow: r.out_flow,
+      status: r.status,
+    };
+  });
   return ok(list);
 }
 
@@ -1308,7 +1317,6 @@ export async function handleUserTunnelUpdate(
   const ut = deps.db.getUserTunnelById(numInt(id));
   if (!ut) return fail("隧道不存在");
   const newSpeed = numPtr(speedId);
-  const speedChanged = ut.speedId !== newSpeed;
 
   deps.db.sql.exec(
     "UPDATE user_tunnel SET flow = ?, num = ?, flow_reset_time = ?, exp_time = ?, status = ?, speed_id = ? WHERE id = ?",
@@ -1320,33 +1328,5 @@ export async function handleUserTunnelUpdate(
     newSpeed,
     ut.id,
   );
-
-  if (!speedChanged) {
-    // 即使限速 ID 未变，若已绑定限速则顺带对在线入口节点自愈刷新限速器配置（零断流），
-    // 确保历史旧格式或重启丢失的限速器立即生效
-    if (newSpeed !== null) {
-      const sp = deps.db.getSpeedLimit(newSpeed);
-      if (sp) {
-        const rateStr = speedToLimitRate(sp.speed);
-        for (const ct of deps.db.entryChains(ut.tunnelId)) {
-          if (!deps.messenger.nodeOnline(ct.nodeId)) continue;
-          await agentUpdateLimiter(deps.messenger, ct.nodeId, sp.id, rateStr);
-        }
-      }
-    }
-    return ok();
-  }
-  const failed: string[] = [];
-  for (const f of deps.db.listForwards(
-    "WHERE user_id = ? AND tunnel_id = ?",
-    ut.userId,
-    ut.tunnelId,
-  )) {
-    const msg = await deps.syncForward(f, null);
-    if (msg) failed.push(`${f.name}：${msg}`);
-  }
-  if (failed.length > 0) {
-    return fail(`权限已保存，但以下转发的限速同步失败：${failed.join("；")}`);
-  }
   return ok();
 }

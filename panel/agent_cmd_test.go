@@ -25,12 +25,50 @@ func TestSpeedToLimitRateAndLimiterData(t *testing.T) {
 		}
 	}
 
-	got := limiterData(7, speedToLimitRate(100))
-	if got["name"] != "7" {
-		t.Fatalf("limiterData name = %v, want 7", got["name"])
+	got := limiterData("u_7_t_3", speedToLimitRate(100))
+	if got["name"] != "u_7_t_3" {
+		t.Fatalf("limiterData name = %v, want u_7_t_3", got["name"])
 	}
 	wantLimits := []string{"$ 12500000B 12500000B"}
 	if !reflect.DeepEqual(got["limits"], wantLimits) {
 		t.Fatalf("limiterData limits = %#v, want %#v", got["limits"], wantLimits)
+	}
+}
+
+func TestResolveEffectiveSpeedLimit(t *testing.T) {
+	now := int64(1_800_000_000_000)
+	admin := &User{ID: 1, RoleID: 0, SpeedLimit: 50}
+	uGlobal := &User{ID: 2, RoleID: 1, SpeedLimit: 50}
+	uFree := &User{ID: 3, RoleID: 1, SpeedLimit: 0}
+
+	rules := []*TunnelSpeedRule{
+		{ID: 1, TunnelID: 10, UserID: 1, Speed: 80, ExpireTime: 0},
+		{ID: 2, TunnelID: 10, UserID: 2, Speed: 80, ExpireTime: 0},         // 高于全局 50 -> 受全局上限封顶
+		{ID: 3, TunnelID: 11, UserID: 2, Speed: 30, ExpireTime: now + 60000}, // 低于全局 50 -> 取隧道 30
+		{ID: 4, TunnelID: 12, UserID: 3, Speed: 40, ExpireTime: now - 1000},  // 已过期
+	}
+
+	// 管理员无隧道规则时不受全局上限影响（默认不限）
+	if eff := resolveEffectiveSpeedLimit(1, admin, 99, rules, now); eff != nil {
+		t.Fatalf("admin without rule = %+v, want nil", eff)
+	}
+	// 管理员在隧道 10 设置 80 Mbps
+	if eff := resolveEffectiveSpeedLimit(1, admin, 10, rules, now); eff == nil || eff.SpeedMbps != 80 || eff.LimiterName != "u_1_t_10" {
+		t.Fatalf("admin on tunnel 10 = %+v, want 80/u_1_t_10", eff)
+	}
+	// 普通用户隧道限速 80 > 全局上限 50 -> 实际 50 (u_2)
+	if eff := resolveEffectiveSpeedLimit(2, uGlobal, 10, rules, now); eff == nil || eff.SpeedMbps != 50 || eff.LimiterName != "u_2" || eff.Source != "user" {
+		t.Fatalf("uGlobal on tunnel 10 = %+v, want 50/u_2", eff)
+	}
+	// 普通用户隧道限速 30 < 全局上限 50 -> 实际 30 (u_2_t_11)
+	if eff := resolveEffectiveSpeedLimit(2, uGlobal, 11, rules, now); eff == nil || eff.SpeedMbps != 30 || eff.LimiterName != "u_2_t_11" || eff.Source != "tunnel" {
+		t.Fatalf("uGlobal on tunnel 11 = %+v, want 30/u_2_t_11", eff)
+	}
+	// 普通用户已到期规则在 now 时生效为 nil，但在 nowMs=0（before 快照）时仍计入
+	if eff := resolveEffectiveSpeedLimit(3, uFree, 12, rules, now); eff != nil {
+		t.Fatalf("expired rule at now = %+v, want nil", eff)
+	}
+	if eff := resolveEffectiveSpeedLimit(3, uFree, 12, rules, 0); eff == nil || eff.SpeedMbps != 40 || eff.LimiterName != "u_3_t_12" {
+		t.Fatalf("expired rule with nowMs=0 = %+v, want 40/u_3_t_12", eff)
 	}
 }

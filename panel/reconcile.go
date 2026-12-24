@@ -40,10 +40,14 @@ var reconcileMu sync.Mutex
 
 // desiredStates 计算指定节点（nil 表示全部节点）应有的配置
 func desiredStates(nodeIDs []int64) map[int64]*nodeState {
-	return desiredStatesWithForcePaused(nodeIDs, nil)
+	return desiredStatesWithOptions(nodeIDs, nil, nowMs())
 }
 
 func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) map[int64]*nodeState {
+	return desiredStatesWithOptions(nodeIDs, forcePaused, nowMs())
+}
+
+func desiredStatesWithOptions(nodeIDs []int64, forcePaused map[int64]bool, speedNowMs int64) map[int64]*nodeState {
 	nodeList, err := queryList(scanNode, "SELECT "+nodeCols+" FROM node")
 	must(err)
 	nodes := map[int64]*Node{}
@@ -177,19 +181,15 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 		}
 	}
 
-	// 限速器：下发到隧道涉及的所有节点（与新建限速时一致）
-	speeds, err := queryList(scanSpeed, "SELECT "+speedCols+" FROM speed_limit")
+	// 转发与限速器：按「用户全局上限」与「隧道单用户规则」取 min 下发到入口节点，已暂停的转发保持暂停
+	userList, err := queryList(scanUser, "SELECT "+userCols+" FROM user")
 	must(err)
-	for _, sp := range speeds {
-		for _, ct := range chainsByTunnel[sp.TunnelID] {
-			if s := get(ct.NodeID); s != nil && nodes[ct.NodeID] != nil {
-				d := limiterData(sp.ID, speedToLimitRate(sp.Speed))
-				s.limiters[d["name"].(string)] = d
-			}
-		}
+	usersByID := map[int64]*User{}
+	for _, u := range userList {
+		usersByID[u.ID] = u
 	}
+	speedRules := listTunnelSpeedRules("ORDER BY id ASC")
 
-	// 转发：入口节点上的 tcp/udp 服务，已暂停的转发保持暂停
 	uts, err := queryList(scanUserTunnel, "SELECT "+userTunnelCols+" FROM user_tunnel")
 	must(err)
 	utByKey := map[[2]int64]*UserTunnel{}
@@ -209,9 +209,10 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 			continue
 		}
 		ut := utByKey[[2]int64{f.UserID, f.TunnelID}]
-		var limiter *int64
-		if ut != nil {
-			limiter = ut.SpeedID
+		eff := resolveEffectiveSpeedLimit(f.UserID, usersByID[f.UserID], f.TunnelID, speedRules, speedNowMs)
+		limiterName := ""
+		if eff != nil {
+			limiterName = eff.LimiterName
 		}
 		name := serviceName(f.ID, f.UserID, ut)
 		retries := 0
@@ -228,8 +229,11 @@ func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) m
 			if s == nil || node == nil || !hasPort {
 				continue
 			}
+			if eff != nil {
+				s.limiters[eff.LimiterName] = limiterData(eff.LimiterName, speedToLimitRate(eff.SpeedMbps))
+			}
 			tunnelPaused := tunnelBlockedByPause[f.TunnelID]
-			for _, svc := range forwardServicesData(name, limiter, node, f, port, t, retries) {
+			for _, svc := range forwardServicesData(name, limiterName, node, f, port, t, retries) {
 				n := svc["name"].(string)
 				s.services[n] = svc
 				s.paused[n] = f.Status == 0 || tunnelPaused
@@ -387,7 +391,7 @@ func limiterFP(raw map[string]any) string {
 var (
 	panelServiceRe = regexp.MustCompile(`^(\d+_\d+_\d+_(tcp|udp)|\d+_tls)$`)
 	panelChainRe   = regexp.MustCompile(`^chains_\d+$`)
-	panelLimiterRe = regexp.MustCompile(`^\d+$`)
+	panelLimiterRe = regexp.MustCompile(`^(\d+|u_\d+(_t_\d+)?)$`)
 )
 
 func sortedKeys[V any](m map[string]V) []string {

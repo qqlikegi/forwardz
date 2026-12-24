@@ -39,16 +39,17 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     tcp_listen_addr VARCHAR(100) NOT NULL DEFAULT '[::]',
     udp_listen_addr VARCHAR(100) NOT NULL DEFAULT '[::]'
   )`,
-  `CREATE TABLE IF NOT EXISTS speed_limit (
+  `CREATE TABLE IF NOT EXISTS tunnel_speed_rule (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name VARCHAR(100) NOT NULL,
-    speed INTEGER NOT NULL,
     tunnel_id INTEGER NOT NULL,
-    tunnel_name VARCHAR(100) NOT NULL,
+    user_id INTEGER NOT NULL,
+    speed INTEGER NOT NULL,
+    expire_time INTEGER NOT NULL DEFAULT 0,
     created_time INTEGER NOT NULL,
-    updated_time INTEGER,
-    status INTEGER NOT NULL
+    updated_time INTEGER NOT NULL,
+    UNIQUE(tunnel_id, user_id)
   )`,
+  `CREATE INDEX IF NOT EXISTS idx_tunnel_speed_rule_expire ON tunnel_speed_rule (expire_time)`,
   `CREATE TABLE IF NOT EXISTS statistics_flow (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -90,6 +91,7 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
     out_flow INTEGER NOT NULL DEFAULT 0,
     flow_reset_time INTEGER NOT NULL,
     num INTEGER NOT NULL,
+    speed_limit INTEGER NOT NULL DEFAULT 0,
     created_time INTEGER NOT NULL,
     updated_time INTEGER,
     status INTEGER NOT NULL
@@ -162,8 +164,43 @@ export function initDatabase(sql: SqlStorage): void {
   for (const stmt of SCHEMA_STATEMENTS) {
     sql.exec(stmt);
   }
+  // 保留兼容旧表 speed_limit（供历史迁移接口读取）
+  sql.exec(`CREATE TABLE IF NOT EXISTS speed_limit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name VARCHAR(100) NOT NULL,
+    speed INTEGER NOT NULL,
+    tunnel_id INTEGER NOT NULL,
+    tunnel_name VARCHAR(100) NOT NULL,
+    created_time INTEGER NOT NULL,
+    updated_time INTEGER,
+    status INTEGER NOT NULL
+  )`);
   for (const stmt of SEED_STATEMENTS) {
     sql.exec(stmt);
+  }
+
+  // 平滑迁移存量数据库：为 user 补列 speed_limit，并一次性将历史 user_tunnel.speed_id 迁移到 tunnel_speed_rule
+  const userCols = sql
+    .exec<{ name: string }>('PRAGMA table_info("user")')
+    .toArray()
+    .map((r) => r.name);
+  if (!userCols.includes("speed_limit")) {
+    sql.exec("ALTER TABLE user ADD COLUMN speed_limit INTEGER NOT NULL DEFAULT 0");
+  }
+  const existingRuleCount = Number(
+    sql.exec<{ c: number }>("SELECT COUNT(*) AS c FROM tunnel_speed_rule").one().c,
+  );
+  if (existingRuleCount === 0) {
+    const now = Date.now();
+    sql.exec(
+      `INSERT OR IGNORE INTO tunnel_speed_rule (tunnel_id, user_id, speed, expire_time, created_time, updated_time)
+       SELECT ut.tunnel_id, ut.user_id, sl.speed, 0, ?, ?
+       FROM user_tunnel ut
+       JOIN speed_limit sl ON ut.speed_id = sl.id
+       WHERE ut.speed_id IS NOT NULL AND sl.speed > 0`,
+      now,
+      now,
+    );
   }
 
   // 初始化 setup 状态：若管理员已改过默认密码则直接视为已初始化

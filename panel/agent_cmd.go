@@ -2,13 +2,12 @@ package main
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 )
 
-// 下发给节点端的配置，名称规则与 Java 版保持一致：
+// 下发给节点端的配置，名称规则与 CF 面板保持一致：
 //   转发服务  {forwardId}_{userId}_{userTunnelId}_{tcp|udp}
-//   隧道服务  {tunnelId}_tls      转发链  chains_{tunnelId}      限速器  {speedLimitId}
+//   隧道服务  {tunnelId}_tls      转发链  chains_{tunnelId}      限速器  u_{userId} / u_{userId}_t_{tunnelId}
 
 func okIf(r *AgentResult, contains string) *AgentResult {
 	if strings.Contains(r.Msg, contains) {
@@ -17,7 +16,7 @@ func okIf(r *AgentResult, contains string) *AgentResult {
 	return r
 }
 
-func limiterData(name int64, rate string) map[string]any {
+func limiterData(name string, rate string) map[string]any {
 	token := strings.TrimSpace(rate)
 	if len(token) > 0 {
 		last := token[len(token)-1]
@@ -26,25 +25,25 @@ func limiterData(name int64, rate string) map[string]any {
 		}
 	}
 	return map[string]any{
-		"name":   strconv.FormatInt(name, 10),
+		"name":   name,
 		"limits": []string{"$ " + token + " " + token},
 	}
 }
 
-func agentAddLimiter(nodeID, name int64, rate string) *AgentResult {
+func agentAddLimiter(nodeID int64, name, rate string) *AgentResult {
 	return okIf(sendMsg(nodeID, limiterData(name, rate), "AddLimiters"), "exists")
 }
 
-func agentUpdateLimiter(nodeID, name int64, rate string) *AgentResult {
-	r := sendMsg(nodeID, map[string]any{"limiter": strconv.FormatInt(name, 10), "data": limiterData(name, rate)}, "UpdateLimiters")
+func agentUpdateLimiter(nodeID int64, name, rate string) *AgentResult {
+	r := sendMsg(nodeID, map[string]any{"limiter": name, "data": limiterData(name, rate)}, "UpdateLimiters")
 	if strings.Contains(r.Msg, "not found") {
 		return agentAddLimiter(nodeID, name, rate)
 	}
 	return r
 }
 
-func agentDeleteLimiter(nodeID, name int64) *AgentResult {
-	return okIf(sendMsg(nodeID, map[string]any{"limiter": strconv.FormatInt(name, 10)}, "DeleteLimiters"), "not found")
+func agentDeleteLimiter(nodeID int64, name string) *AgentResult {
+	return okIf(sendMsg(nodeID, map[string]any{"limiter": name}, "DeleteLimiters"), "not found")
 }
 
 const (
@@ -171,7 +170,7 @@ func agentAddChainService(nodeID int64, ct *ChainTunnel, nodes map[int64]*Node, 
 }
 
 // forwardServicesData 入口节点上的转发服务配置（tcp + udp 两个服务）
-func forwardServicesData(name string, limiter *int64, node *Node, f *Forward, port int64, tunnel *Tunnel, retries int) []map[string]any {
+func forwardServicesData(name string, limiter string, node *Node, f *Forward, port int64, tunnel *Tunnel, retries int) []map[string]any {
 	var services []map[string]any
 	for _, proto := range []string{"tcp", "udp"} {
 		listenAddr := node.TCPListenAddr
@@ -187,8 +186,8 @@ func forwardServicesData(name string, limiter *int64, node *Node, f *Forward, po
 			meta["interface"] = node.iface()
 		}
 		svc["metadata"] = meta
-		if limiter != nil {
-			svc["limiter"] = strconv.FormatInt(*limiter, 10)
+		if limiter != "" {
+			svc["limiter"] = limiter
 		}
 		h := map[string]any{"type": proto}
 		if tunnel.Type == 2 {
@@ -210,7 +209,7 @@ func forwardServicesData(name string, limiter *int64, node *Node, f *Forward, po
 }
 
 // agentAddOrUpdateService 入口节点上的转发服务（tcp + udp），method 为 AddService / UpdateService
-func agentAddOrUpdateService(name string, limiter *int64, node *Node, f *Forward, port int64, tunnel *Tunnel, method string, retries int) *AgentResult {
+func agentAddOrUpdateService(name string, limiter string, node *Node, f *Forward, port int64, tunnel *Tunnel, method string, retries int) *AgentResult {
 	return okIf(sendMsg(node.ID, forwardServicesData(name, limiter, node, f, port, tunnel, retries), method), "exists")
 }
 

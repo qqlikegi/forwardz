@@ -26,7 +26,7 @@ export function nodeIface(n: NodeRow | undefined | null): string {
   return (n?.interfaceName ?? "").trim();
 }
 
-export function limiterData(name: number, rate: string): Record<string, unknown> {
+export function limiterData(name: string | number, rate: string): Record<string, unknown> {
   const trimmed = rate.trim();
   const token = /[a-zA-Z]$/.test(trimmed) ? trimmed : `${trimmed}MB`;
   return {
@@ -38,7 +38,7 @@ export function limiterData(name: number, rate: string): Record<string, unknown>
 export async function agentAddLimiter(
   m: AgentMessenger,
   nodeId: number,
-  name: number,
+  name: string | number,
   rate: string,
 ): Promise<AgentResult> {
   return okIf(await m.sendMsg(nodeId, limiterData(name, rate), "AddLimiters"), "exists");
@@ -47,7 +47,7 @@ export async function agentAddLimiter(
 export async function agentUpdateLimiter(
   m: AgentMessenger,
   nodeId: number,
-  name: number,
+  name: string | number,
   rate: string,
 ): Promise<AgentResult> {
   const r = await m.sendMsg(
@@ -64,7 +64,7 @@ export async function agentUpdateLimiter(
 export async function agentDeleteLimiter(
   m: AgentMessenger,
   nodeId: number,
-  name: number,
+  name: string | number,
 ): Promise<AgentResult> {
   return okIf(await m.sendMsg(nodeId, { limiter: String(name) }, "DeleteLimiters"), "not found");
 }
@@ -221,7 +221,7 @@ export function forwarderData(remoteAddr: string, strategy: string): Record<stri
 
 export function forwardServicesData(
   name: string,
-  limiter: number | null,
+  limiter: string | number | null,
   node: NodeRow,
   f: ForwardRow,
   port: number,
@@ -266,7 +266,7 @@ export function forwardServicesData(
 export async function agentAddOrUpdateService(
   m: AgentMessenger,
   name: string,
-  limiter: number | null,
+  limiter: string | number | null,
   node: NodeRow,
   f: ForwardRow,
   port: number,

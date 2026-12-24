@@ -1,5 +1,12 @@
+import type { AgentMessenger } from "../agent/commands";
+import { desiredStates, pushChanges } from "../agent/reconcile";
 import { type Claims, generateToken, md5Hex } from "../crypto";
-import { type ForwardRow, type PanelDB, sanitizeUser } from "../db/queries";
+import {
+  type ForwardRow,
+  type PanelDB,
+  resolveEffectiveSpeedLimit,
+  sanitizeUser,
+} from "../db/queries";
 import { SETUP_DONE_KEY } from "../db/schema";
 import { computeUserFlowSummary } from "./flow";
 import {
@@ -14,12 +21,15 @@ import {
   parseStr,
   type R,
   strBlank,
+  throwBiz,
 } from "../utils/validation";
 
 export interface UserRouteDeps {
   db: PanelDB;
   jwtSecret: string;
   tzOffsetMin: number;
+  messenger: AgentMessenger;
+  withLock<T>(fn: () => Promise<T>): Promise<T>;
   deleteForwardInternal(f: ForwardRow): Promise<void>;
 }
 
@@ -118,6 +128,7 @@ function validateUserForm(body: Record<string, unknown>, update: boolean) {
   const expTime = parseNum(body.expTime);
   const flowResetTime = parseNum(body.flowResetTime);
   const status = parseNum(body.status);
+  const speedLimit = parseNum(body.speedLimit);
 
   if (update) notNull(id, "用户ID不能为空");
   notBlank(user, "用户名不能为空");
@@ -128,7 +139,13 @@ function validateUserForm(body: Record<string, unknown>, update: boolean) {
   minVal(num, 0, "转发数量不能小于0");
   notNull(expTime, "过期时间不能为空");
   notNull(flowResetTime, "流量重置时间不能为空");
-  return { id, user, pwd, flow, num, expTime, flowResetTime, status };
+  if (speedLimit.valid) {
+    const rounded = Math.round(speedLimit.v);
+    if (Math.abs(speedLimit.v - rounded) > 1e-9 || rounded < 0 || rounded > 100_000) {
+      throwBiz("全局限速上限必须为 0-100000 之间的整数（单位 Mbps，0 表示不限速）");
+    }
+  }
+  return { id, user, pwd, flow, num, expTime, flowResetTime, status, speedLimit };
 }
 
 export function handleUserCreate(db: PanelDB, body: Record<string, unknown>): R {
@@ -137,15 +154,17 @@ export function handleUserCreate(db: PanelDB, body: Record<string, unknown>): R 
     return fail("用户名已存在");
   }
   const now = Date.now();
+  const speedLim = d.speedLimit.valid ? Math.max(0, Math.round(d.speedLimit.v)) : 0;
   db.sql.exec(
-    `INSERT INTO user (user, pwd, role_id, exp_time, flow, in_flow, out_flow, flow_reset_time, num, created_time, updated_time, status)
-     VALUES (?, ?, 1, ?, ?, 0, 0, ?, ?, ?, ?, 1)`,
+    `INSERT INTO user (user, pwd, role_id, exp_time, flow, in_flow, out_flow, flow_reset_time, num, speed_limit, created_time, updated_time, status)
+     VALUES (?, ?, 1, ?, ?, 0, 0, ?, ?, ?, ?, ?, 1)`,
     d.user.v,
     md5Hex(d.pwd.v),
     numInt(d.expTime),
     numInt(d.flow),
     numInt(d.flowResetTime),
     numInt(d.num),
+    speedLim,
     now,
     now,
   );
@@ -157,48 +176,75 @@ export function handleUserList(db: PanelDB): R {
   return ok(list);
 }
 
-export function handleUserUpdate(db: PanelDB, body: Record<string, unknown>): R {
+export async function handleUserUpdate(deps: UserRouteDeps, body: Record<string, unknown>): Promise<R> {
   const d = validateUserForm(body, true);
   const uid = numInt(d.id);
-  const u = db.getUser(uid);
-  if (!u) return fail("用户不存在");
-  if (u.roleId === 0) return fail("请不要作死");
-  if (db.countOf("SELECT COUNT(*) FROM user WHERE user = ? AND id != ?", d.user.v, uid) > 0) {
-    return fail("用户名已存在");
-  }
+  return deps.withLock(async () => {
+    const u = deps.db.getUser(uid);
+    if (!u) return fail("用户不存在");
+    if (u.roleId === 0) return fail("请不要作死");
+    if (deps.db.countOf("SELECT COUNT(*) FROM user WHERE user = ? AND id != ?", d.user.v, uid) > 0) {
+      return fail("用户名已存在");
+    }
 
-  const sets = [
-    "user = ?",
-    "flow = ?",
-    "num = ?",
-    "exp_time = ?",
-    "flow_reset_time = ?",
-    "updated_time = ?",
-  ];
-  const args: unknown[] = [
-    d.user.v,
-    numInt(d.flow),
-    numInt(d.num),
-    numInt(d.expTime),
-    numInt(d.flowResetTime),
-    Date.now(),
-  ];
-  if (!strBlank(d.pwd)) {
-    sets.push("pwd = ?");
-    args.push(md5Hex(d.pwd.v));
-  }
-  if (d.status.valid) {
-    sets.push("status = ?");
-    args.push(numInt(d.status));
-  }
-  args.push(uid);
-  db.sql.exec(`UPDATE user SET ${sets.join(", ")} WHERE id = ?`, ...args);
+    const nextSpeedLimit = d.speedLimit.valid ? Math.max(0, Math.round(d.speedLimit.v)) : u.speedLimit;
+    const speedChanged = nextSpeedLimit !== u.speedLimit;
 
-  const syncTunnelExpTime = body.syncTunnelExpTime === true;
-  if (syncTunnelExpTime && numInt(d.expTime) !== u.expTime) {
-    db.sql.exec("UPDATE user_tunnel SET exp_time = ? WHERE user_id = ?", numInt(d.expTime), u.id);
-  }
-  return ok();
+    const affectedNodeSet = new Set<number>();
+    if (speedChanged) {
+      for (const f of deps.db.listForwards("WHERE user_id = ?", u.id)) {
+        for (const ct of deps.db.entryChains(f.tunnelId)) {
+          if (deps.db.getNode(ct.nodeId)) affectedNodeSet.add(ct.nodeId);
+        }
+      }
+    }
+    const affectedNodes = Array.from(affectedNodeSet);
+    const before =
+      speedChanged && affectedNodes.length > 0 ? desiredStates(deps.db, affectedNodes) : null;
+
+    const sets = [
+      "user = ?",
+      "flow = ?",
+      "num = ?",
+      "exp_time = ?",
+      "flow_reset_time = ?",
+      "speed_limit = ?",
+      "updated_time = ?",
+    ];
+    const args: unknown[] = [
+      d.user.v,
+      numInt(d.flow),
+      numInt(d.num),
+      numInt(d.expTime),
+      numInt(d.flowResetTime),
+      nextSpeedLimit,
+      Date.now(),
+    ];
+    if (!strBlank(d.pwd)) {
+      sets.push("pwd = ?");
+      args.push(md5Hex(d.pwd.v));
+    }
+    if (d.status.valid) {
+      sets.push("status = ?");
+      args.push(numInt(d.status));
+    }
+    args.push(uid);
+    deps.db.sql.exec(`UPDATE user SET ${sets.join(", ")} WHERE id = ?`, ...args);
+
+    const syncTunnelExpTime = body.syncTunnelExpTime === true;
+    if (syncTunnelExpTime && numInt(d.expTime) !== u.expTime) {
+      deps.db.sql.exec("UPDATE user_tunnel SET exp_time = ? WHERE user_id = ?", numInt(d.expTime), u.id);
+    }
+
+    if (speedChanged && before && affectedNodes.length > 0) {
+      const after = desiredStates(deps.db, affectedNodes);
+      const errs = await pushChanges(deps.messenger, before, after);
+      if (errs.length > 0) {
+        return fail(`用户已更新，但以下限速同步失败（节点重连后自动恢复）：${errs.join("；")}`);
+      }
+    }
+    return ok();
+  });
 }
 
 export async function handleUserDelete(
@@ -212,6 +258,7 @@ export async function handleUserDelete(
   for (const f of deps.db.listForwards("WHERE user_id = ?", id)) {
     await deps.deleteForwardInternal(f);
   }
+  deps.db.sql.exec("DELETE FROM tunnel_speed_rule WHERE user_id = ?", id);
   deps.db.sql.exec("DELETE FROM forward WHERE user_id = ?", id);
   deps.db.sql.exec("DELETE FROM user_tunnel WHERE user_id = ?", id);
   deps.db.sql.exec("DELETE FROM statistics_flow WHERE user_id = ?", id);
@@ -232,6 +279,7 @@ export function handleUserPackage(deps: UserRouteDeps, claims: Claims): R {
     inFlow: u.inFlow,
     outFlow: u.outFlow,
     num: u.num,
+    speedLimit: u.speedLimit,
     expTime: u.expTime,
     flowResetTime: u.flowResetTime,
     createdTime: u.createdTime,
@@ -250,22 +298,30 @@ export function handleUserPackage(deps: UserRouteDeps, claims: Claims): R {
       u.id,
     )
     .toArray();
-  const tunnels = tunnelRows.map((r) => ({
-    id: r.id,
-    userId: r.user_id,
-    tunnelId: r.tunnel_id,
-    tunnelName: r.tunnel_name ?? null,
-    tunnelFlow: r.tunnel_flow ?? null,
-    flow: r.flow,
-    inFlow: r.in_flow,
-    outFlow: r.out_flow,
-    num: r.num,
-    flowResetTime: r.flow_reset_time ?? null,
-    expTime: r.exp_time ?? null,
-    speedId: r.speed_id ?? null,
-    speedLimitName: r.speed_name ?? null,
-    speed: r.speed ?? null,
-  }));
+  const speedRules = deps.db.listTunnelSpeedRules("WHERE user_id = ?", u.id);
+  const nowMs = Date.now();
+  const tunnels = tunnelRows.map((r) => {
+    const tid = Number(r.tunnel_id);
+    const eff = resolveEffectiveSpeedLimit(u.id, u, tid, speedRules, nowMs);
+    return {
+      id: r.id,
+      userId: r.user_id,
+      tunnelId: tid,
+      tunnelName: r.tunnel_name ?? null,
+      tunnelFlow: r.tunnel_flow ?? null,
+      flow: r.flow,
+      inFlow: r.in_flow,
+      outFlow: r.out_flow,
+      num: r.num,
+      flowResetTime: r.flow_reset_time ?? null,
+      expTime: r.exp_time ?? null,
+      speedId: r.speed_id ?? null,
+      speedLimitName: eff
+        ? `${eff.speedMbps} Mbps (${eff.source === "user" ? "全局上限" : "隧道限速"})`
+        : null,
+      speed: eff ? eff.speedMbps : null,
+    };
+  });
 
   const fwRows = deps.db.sql
     .exec<Record<string, SqlStorageValue>>(

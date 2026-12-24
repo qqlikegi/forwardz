@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -42,14 +43,15 @@ func userLogin(c *Ctx) any {
 }
 
 type userForm struct {
-	ID            Num `json:"id"`
-	User          Str `json:"user"`
-	Pwd           Str `json:"pwd"`
-	Flow          Num `json:"flow"`
-	Num           Num `json:"num"`
+	ID                Num  `json:"id"`
+	User              Str  `json:"user"`
+	Pwd               Str  `json:"pwd"`
+	Flow              Num  `json:"flow"`
+	Num               Num  `json:"num"`
 	ExpTime           Num  `json:"expTime"`
 	FlowResetTime     Num  `json:"flowResetTime"`
 	Status            Num  `json:"status"`
+	SpeedLimit        Num  `json:"speedLimit"`
 	SyncTunnelExpTime bool `json:"syncTunnelExpTime"`
 }
 
@@ -67,6 +69,12 @@ func (d *userForm) validate(update bool) {
 	minVal(d.Num, 0, "转发数量不能小于0")
 	notNull(d.ExpTime, "过期时间不能为空")
 	notNull(d.FlowResetTime, "流量重置时间不能为空")
+	if d.SpeedLimit.Valid {
+		rounded := math.Round(d.SpeedLimit.V)
+		if math.IsNaN(d.SpeedLimit.V) || math.IsInf(d.SpeedLimit.V, 0) || math.Abs(d.SpeedLimit.V-rounded) > 1e-9 || rounded < 0 || rounded > 100000 {
+			throw("全局限速上限必须为 0-100000 之间的整数（单位 Mbps，0 表示不限速）")
+		}
+	}
 }
 
 func userCreate(c *Ctx) any {
@@ -77,9 +85,13 @@ func userCreate(c *Ctx) any {
 		return fail("用户名已存在")
 	}
 	now := nowMs()
-	mustExec(`INSERT INTO user (user, pwd, role_id, exp_time, flow, in_flow, out_flow, flow_reset_time, num, created_time, updated_time, status)
-		VALUES (?, ?, 1, ?, ?, 0, 0, ?, ?, ?, ?, 1)`,
-		d.User.V, md5Hex(d.Pwd.V), d.ExpTime.Int(), d.Flow.Int(), d.FlowResetTime.Int(), d.Num.Int(), now, now)
+	var speedLim int64
+	if d.SpeedLimit.Valid && d.SpeedLimit.Int() > 0 {
+		speedLim = d.SpeedLimit.Int()
+	}
+	mustExec(`INSERT INTO user (user, pwd, role_id, exp_time, flow, in_flow, out_flow, flow_reset_time, num, speed_limit, created_time, updated_time, status)
+		VALUES (?, ?, 1, ?, ?, 0, 0, ?, ?, ?, ?, ?, 1)`,
+		d.User.V, md5Hex(d.Pwd.V), d.ExpTime.Int(), d.Flow.Int(), d.FlowResetTime.Int(), d.Num.Int(), speedLim, now, now)
 	return ok()
 }
 
@@ -93,6 +105,9 @@ func userUpdate(c *Ctx) any {
 	var d userForm
 	c.bind(&d)
 	d.validate(true)
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+
 	u := getUser(d.ID.Int())
 	if u == nil {
 		return fail("用户不存在")
@@ -103,8 +118,35 @@ func userUpdate(c *Ctx) any {
 	if countOf("SELECT COUNT(*) FROM user WHERE user = ? AND id != ?", d.User.V, d.ID.Int()) > 0 {
 		return fail("用户名已存在")
 	}
-	sets := []string{"user = ?", "flow = ?", "num = ?", "exp_time = ?", "flow_reset_time = ?", "updated_time = ?"}
-	args := []any{d.User.V, d.Flow.Int(), d.Num.Int(), d.ExpTime.Int(), d.FlowResetTime.Int(), nowMs()}
+
+	nextSpeedLimit := u.SpeedLimit
+	if d.SpeedLimit.Valid {
+		nextSpeedLimit = d.SpeedLimit.Int()
+		if nextSpeedLimit < 0 {
+			nextSpeedLimit = 0
+		}
+	}
+	speedChanged := nextSpeedLimit != u.SpeedLimit
+
+	var affectedNodes []int64
+	var before map[int64]*nodeState
+	if speedChanged {
+		seen := map[int64]bool{}
+		for _, f := range listForwards("WHERE user_id = ?", u.ID) {
+			for _, ct := range entryChains(f.TunnelID) {
+				if !seen[ct.NodeID] && getNode(ct.NodeID) != nil {
+					seen[ct.NodeID] = true
+					affectedNodes = append(affectedNodes, ct.NodeID)
+				}
+			}
+		}
+		if len(affectedNodes) > 0 {
+			before = desiredStates(affectedNodes)
+		}
+	}
+
+	sets := []string{"user = ?", "flow = ?", "num = ?", "exp_time = ?", "flow_reset_time = ?", "speed_limit = ?", "updated_time = ?"}
+	args := []any{d.User.V, d.Flow.Int(), d.Num.Int(), d.ExpTime.Int(), d.FlowResetTime.Int(), nextSpeedLimit, nowMs()}
 	if !d.Pwd.Blank() {
 		sets = append(sets, "pwd = ?")
 		args = append(args, md5Hex(d.Pwd.V))
@@ -118,6 +160,12 @@ func userUpdate(c *Ctx) any {
 	// 仅当管理员显式确认同步时，才将修改后的账号到期时间同步到该用户已有的全部隧道权限
 	if d.SyncTunnelExpTime && d.ExpTime.Int() != u.ExpTime {
 		mustExec("UPDATE user_tunnel SET exp_time = ? WHERE user_id = ?", d.ExpTime.Int(), u.ID)
+	}
+	if speedChanged && before != nil && len(affectedNodes) > 0 {
+		after := desiredStates(affectedNodes)
+		if errs := pushChanges(before, after); len(errs) > 0 {
+			return fail("用户已更新，但以下限速同步失败（节点重连后自动恢复）：" + strings.Join(errs, "；"))
+		}
 	}
 	return ok()
 }
@@ -134,6 +182,7 @@ func userDelete(c *Ctx) any {
 	for _, f := range listForwards("WHERE user_id = ?", id) {
 		deleteForwardInternal(f)
 	}
+	mustExec("DELETE FROM tunnel_speed_rule WHERE user_id = ?", id)
 	mustExec("DELETE FROM forward WHERE user_id = ?", id)
 	mustExec("DELETE FROM user_tunnel WHERE user_id = ?", id)
 	mustExec("DELETE FROM statistics_flow WHERE user_id = ?", id)
@@ -150,23 +199,34 @@ func userPackage(c *Ctx) any {
 	userInfo := map[string]any{
 		"id": u.ID, "name": nil, "user": u.User, "status": u.Status, "flow": u.Flow,
 		"inFlow": u.InFlow, "outFlow": u.OutFlow, "num": u.Num, "expTime": u.ExpTime,
-		"flowResetTime": u.FlowResetTime, "createdTime": u.CreatedTime, "updatedTime": u.UpdatedTime,
+		"flowResetTime": u.FlowResetTime, "speedLimit": u.SpeedLimit, "createdTime": u.CreatedTime, "updatedTime": u.UpdatedTime,
 	}
 
-	// 隧道权限
+	speedRules := listTunnelSpeedRules("WHERE user_id = ? ORDER BY id ASC", u.ID)
+	now := nowMs()
+
+	// 隧道权限（实时计算生效限速：用户全局上限与隧道单用户限速取 min）
 	rows, err := db.Query(`SELECT ut.id, ut.user_id, ut.tunnel_id, t.name, t.flow, ut.flow, ut.in_flow, ut.out_flow, ut.num,
-			ut.flow_reset_time, ut.exp_time, ut.speed_id, sl.name, sl.speed
-		FROM user_tunnel ut LEFT JOIN tunnel t ON ut.tunnel_id = t.id LEFT JOIN speed_limit sl ON ut.speed_id = sl.id
+			ut.flow_reset_time, ut.exp_time, ut.speed_id
+		FROM user_tunnel ut LEFT JOIN tunnel t ON ut.tunnel_id = t.id
 		WHERE ut.user_id = ? ORDER BY ut.id`, u.ID)
 	must(err)
 	tunnels := []map[string]any{}
 	for rows.Next() {
 		var id, userID, tunnelID, flow, inFlow, outFlow, num int64
-		var tunnelName, speedName *string
-		var tunnelFlow, resetTime, expTime, speedID, speed *int64
-		if err := rows.Scan(&id, &userID, &tunnelID, &tunnelName, &tunnelFlow, &flow, &inFlow, &outFlow, &num, &resetTime, &expTime, &speedID, &speedName, &speed); err != nil {
+		var tunnelName *string
+		var tunnelFlow, resetTime, expTime, speedID *int64
+		if err := rows.Scan(&id, &userID, &tunnelID, &tunnelName, &tunnelFlow, &flow, &inFlow, &outFlow, &num, &resetTime, &expTime, &speedID); err != nil {
 			rows.Close()
 			must(err)
+		}
+		var speed *int64
+		var speedName *string
+		if eff := resolveEffectiveSpeedLimit(u.ID, u, tunnelID, speedRules, now); eff != nil {
+			v := eff.SpeedMbps
+			s := fmt.Sprintf("%d Mbps", v)
+			speed = &v
+			speedName = &s
 		}
 		tunnels = append(tunnels, map[string]any{
 			"id": id, "userId": userID, "tunnelId": tunnelID, "tunnelName": tunnelName, "tunnelFlow": tunnelFlow,

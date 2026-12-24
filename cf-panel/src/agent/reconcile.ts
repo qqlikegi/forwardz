@@ -3,8 +3,10 @@ import {
   groupChains,
   type NodeRow,
   type PanelDB,
+  resolveEffectiveSpeedLimit,
   serviceName,
   type TunnelRow,
+  type UserRow,
   type UserTunnelRow,
 } from "../db/queries";
 import {
@@ -41,6 +43,7 @@ export function desiredStates(
   db: PanelDB,
   nodeIds: number[] | null,
   forcePausedIds?: ReadonlySet<number>,
+  speedNowMs = Date.now(),
 ): Map<number, NodeState> {
   const nodes = new Map<number, NodeRow>();
   for (const n of db.listNodes()) {
@@ -135,19 +138,12 @@ export function desiredStates(
     }
   }
 
-  // 2. 限速器
-  for (const sp of db.listSpeedLimits()) {
-    const chains = chainsByTunnel.get(sp.tunnelId) ?? [];
-    for (const ct of chains) {
-      const s = states.get(ct.nodeId);
-      if (s && nodes.has(ct.nodeId)) {
-        const d = limiterData(sp.id, speedToLimitRate(sp.speed));
-        s.limiters.set(String(d.name), d);
-      }
-    }
+  // 2. 转发服务与按 (用户全局上限 + 隧道用户限速) 计算的最终生效限速器
+  const users = new Map<number, UserRow>();
+  for (const u of db.listUsers()) {
+    users.set(u.id, u);
   }
-
-  // 3. 转发服务
+  const speedRules = db.listTunnelSpeedRules();
   const utByKey = new Map<string, UserTunnelRow>();
   for (const ut of db.listUserTunnels()) {
     utByKey.set(`${ut.userId}:${ut.tunnelId}`, ut);
@@ -166,7 +162,14 @@ export function desiredStates(
     const t = tunnels.get(f.tunnelId);
     if (!t) continue;
     const ut = utByKey.get(`${f.userId}:${f.tunnelId}`) ?? null;
-    const limiter = ut ? ut.speedId : null;
+    const eff = resolveEffectiveSpeedLimit(
+      f.userId,
+      users.get(f.userId) ?? null,
+      f.tunnelId,
+      speedRules,
+      speedNowMs,
+    );
+    const limiter = eff ? eff.limiterName : null;
     const name = serviceName(f.id, f.userId, ut);
     const retries = t.type === 2 ? (entryRetriesByTunnel.get(f.tunnelId) ?? 0) : 0;
     const chains = chainsByTunnel.get(f.tunnelId) ?? [];
@@ -176,6 +179,10 @@ export function desiredStates(
       const node = nodes.get(ct.nodeId);
       const port = portsByForward.get(f.id)?.get(ct.nodeId);
       if (!s || !node || port === undefined) continue;
+      if (eff) {
+        const d = limiterData(eff.limiterName, speedToLimitRate(eff.speedMbps));
+        s.limiters.set(String(d.name), d);
+      }
       const tunnelPaused = tunnelBlockedByPause.has(f.tunnelId);
       for (const svc of forwardServicesData(name, limiter, node, f, port, t, retries)) {
         const n = String(svc.name);
@@ -293,7 +300,7 @@ function limiterFP(m: Record<string, unknown>): string {
 
 const PANEL_SERVICE_RE = /^(\d+_\d+_\d+_(tcp|udp)|\d+_tls)$/;
 const PANEL_CHAIN_RE = /^chains_\d+$/;
-const PANEL_LIMITER_RE = /^\d+$/;
+const PANEL_LIMITER_RE = /^(\d+|u_\d+(_t_\d+)?)$/;
 
 function sortedKeys<V>(m: Map<string, V>): string[] {
   return Array.from(m.keys()).sort();

@@ -1,7 +1,5 @@
 import {
-  agentAddLimiter,
   agentAddOrUpdateService,
-  agentDeleteLimiter,
   agentDeleteService,
   agentPauseResume,
   agentUpdateLimiter,
@@ -12,16 +10,20 @@ import {
   resultOk,
   speedToLimitRate,
 } from "../agent/commands";
+import { desiredStates, pushChanges } from "../agent/reconcile";
 import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
 import { type Claims, md5Hex } from "../crypto";
 import {
   type ChainTunnelRow,
+  type EffectiveSpeedLimit,
   type ForwardRow,
   groupChains,
   type NodeRow,
   type PanelDB,
+  resolveEffectiveSpeedLimit,
   serviceName,
   type TunnelRow,
+  type UserRow,
   type UserTunnelRow,
 } from "../db/queries";
 import {
@@ -76,6 +78,7 @@ export interface ForwardRouteDeps {
   db: PanelDB;
   messenger: AgentMessenger;
   withLock<T>(fn: () => Promise<T>): Promise<T>;
+  onSpeedRulesChanged?: () => Promise<void> | void;
 }
 
 function tunnelEntryRetries(db: PanelDB, tunnel: TunnelRow): number {
@@ -97,15 +100,33 @@ function isTunnelBlockedByPause(
   return downstreamStages.some((s) => s.every((ct) => isNodePaused(pausedMap, ct.nodeId, nowMs)));
 }
 
-async function ensureNodeLimiter(
+async function ensureEffectiveNodeLimiter(
   deps: ForwardRouteDeps,
   nodeId: number,
-  limiterId: number | null,
+  eff: EffectiveSpeedLimit | null,
 ): Promise<AgentResult | null> {
-  if (limiterId === null) return null;
-  const sp = deps.db.getSpeedLimit(limiterId);
-  if (!sp) return null;
-  return agentUpdateLimiter(deps.messenger, nodeId, sp.id, speedToLimitRate(sp.speed));
+  if (!eff) return null;
+  return agentUpdateLimiter(
+    deps.messenger,
+    nodeId,
+    eff.limiterName,
+    speedToLimitRate(eff.speedMbps),
+  );
+}
+
+function effectiveLimitFor(
+  db: PanelDB,
+  userId: number,
+  tunnelId: number,
+  nowMs = Date.now(),
+): EffectiveSpeedLimit | null {
+  return resolveEffectiveSpeedLimit(
+    userId,
+    db.getUser(userId),
+    tunnelId,
+    db.listTunnelSpeedRules("WHERE tunnel_id = ? AND user_id = ?", tunnelId, userId),
+    nowMs,
+  );
 }
 
 function ownForward(db: PanelDB, id: number, a: Actor): ForwardRow | null {
@@ -298,6 +319,8 @@ export async function handleForwardCreate(
     const id = deps.db.lastInsertId();
     const f = deps.db.getForward(id)!;
     const svcName = serviceName(id, a.userId, perm.ut);
+    const effLim = effectiveLimitFor(deps.db, a.userId, tunnel.id);
+    const limiterName = effLim ? effLim.limiterName : null;
 
     const entryRetries = tunnelEntryRetries(deps.db, tunnel);
     const okNodes: number[] = [];
@@ -310,7 +333,7 @@ export async function handleForwardCreate(
         node.id,
         p,
       );
-      const limRes = await ensureNodeLimiter(deps, node.id, perm.limiter);
+      const limRes = await ensureEffectiveNodeLimiter(deps, node.id, effLim);
       if (limRes && !resultOk(limRes)) {
         for (const n of okNodes) {
           await agentDeleteService(deps.messenger, n, forwardServiceNames(svcName));
@@ -322,7 +345,7 @@ export async function handleForwardCreate(
       const r = await agentAddOrUpdateService(
         deps.messenger,
         svcName,
-        perm.limiter,
+        limiterName,
         node,
         f,
         p,
@@ -378,7 +401,8 @@ export async function applyForwardUpdate(
       return "该转发所属用户没有目标隧道权限，请先在用户管理中分配隧道";
     }
   }
-  const limiter = ut ? ut.speedId : null;
+  const effLim = effectiveLimitFor(deps.db, f.userId, tunnel.id);
+  const limiter = effLim ? effLim.limiterName : null;
   const svcName = serviceName(f.id, f.userId, ut);
   const chains = deps.db.entryChains(tunnel.id);
   if (chains.length === 0) return "隧道没有入口节点";
@@ -431,7 +455,7 @@ export async function applyForwardUpdate(
     for (const ct of chains) {
       const node = nodes.get(ct.nodeId)!;
       const p = ct.port ?? 0;
-      const limRes = await ensureNodeLimiter(deps, node.id, limiter);
+      const limRes = await ensureEffectiveNodeLimiter(deps, node.id, effLim);
       if (limRes && !resultOk(limRes)) return limRes.msg;
       let r = await agentAddOrUpdateService(
         deps.messenger,
@@ -482,7 +506,8 @@ export async function applyForwardUpdate(
   const oldTunnel = deps.db.getTunnel(oldTunnelId);
   const oldUt = deps.db.getUserTunnel(f.userId, oldTunnelId);
   const oldSvcName = serviceName(f.id, f.userId, oldUt);
-  const oldLimiter = oldUt ? oldUt.speedId : null;
+  const oldEffLim = effectiveLimitFor(deps.db, f.userId, oldTunnelId);
+  const oldLimiter = oldEffLim ? oldEffLim.limiterName : null;
   const oldEntryRetries = oldTunnel ? tunnelEntryRetries(deps.db, oldTunnel) : 0;
 
   const oldNodeIds: number[] = [];
@@ -548,7 +573,7 @@ export async function applyForwardUpdate(
     const isShared = oldNodeSet.has(node.id);
     const oldPort = byNode.get(node.id)?.port ?? 0;
 
-    const limRes = await ensureNodeLimiter(deps, node.id, limiter);
+    const limRes = await ensureEffectiveNodeLimiter(deps, node.id, effLim);
     if (limRes && !resultOk(limRes)) {
       await rollbackMigration();
       return limRes.msg;
@@ -1065,104 +1090,207 @@ export function handleForwardUpdateOrder(
   return ok();
 }
 
-// ---------- 限速规则 ----------
+// ---------- 隧道限速管理（每条隧道默认 1 张限速卡片，按用户配置 1 Mbps 整数粒度限速与北京时间定时取消） ----------
 
-export async function handleSpeedCreate(
-  deps: ForwardRouteDeps,
-  body: Record<string, unknown>,
-): Promise<R> {
-  const name = parseStr(body.name);
-  const speed = parseNum(body.speed);
-  const tunnelId = parseNum(body.tunnelId);
-  const tunnelName = parseStr(body.tunnelName);
-  notBlank(name, "限速规则名称不能为空");
-  notNull(speed, "速度限制不能为空");
-  minVal(speed, 1, "速度限制必须大于0");
-  notNull(tunnelId, "隧道ID不能为空");
-  notBlank(tunnelName, "隧道名称不能为空");
-
-  const tid = numInt(tunnelId);
-  if (!deps.db.getTunnel(tid)) return fail("隧道不存在");
-  const now = Date.now();
-  deps.db.sql.exec(
-    "INSERT INTO speed_limit (name, speed, tunnel_id, tunnel_name, created_time, updated_time, status) VALUES (?, ?, ?, ?, ?, ?, 1)",
-    name.v,
-    numInt(speed),
-    tid,
-    tunnelName.v,
-    now,
-    now,
-  );
-  const id = deps.db.lastInsertId();
-  const rateStr = speedToLimitRate(numInt(speed));
-
-  const okNodes: number[] = [];
-  for (const nodeId of deps.db.tunnelNodeIds(tid)) {
-    if (!deps.messenger.nodeOnline(nodeId)) continue;
-    const r = await agentAddLimiter(deps.messenger, nodeId, id, rateStr);
-    if (!resultOk(r)) {
-      deps.db.sql.exec("DELETE FROM speed_limit WHERE id = ?", id);
-      for (const n of okNodes) {
-        await agentDeleteLimiter(deps.messenger, n, id);
-      }
-      return fail(r.msg);
+function collectEntryNodesForTunnels(db: PanelDB, tunnelIds: Iterable<number>): number[] {
+  const set = new Set<number>();
+  for (const tid of tunnelIds) {
+    if (!Number.isFinite(tid) || tid <= 0) continue;
+    for (const ct of db.entryChains(tid)) {
+      if (db.getNode(ct.nodeId)) set.add(ct.nodeId);
     }
-    okNodes.push(nodeId);
   }
-  return ok();
+  return Array.from(set);
 }
 
-export function handleSpeedList(db: PanelDB): R {
-  return ok(db.listSpeedLimits());
+/** 返回最近一条未到期隧道限速规则的到期时间戳（UTC ms），无定时到期时返回 +Infinity */
+export function nextSpeedRuleExpireMs(db: PanelDB, nowMs = Date.now()): number {
+  const row = db.sql
+    .exec<{ m: number | null }>(
+      "SELECT MIN(expire_time) AS m FROM tunnel_speed_rule WHERE expire_time > 0",
+    )
+    .toArray()[0];
+  const m = Number(row?.m ?? 0);
+  if (!Number.isFinite(m) || m <= 0) return Number.POSITIVE_INFINITY;
+  return Math.max(nowMs + 1_000, m);
 }
 
-export async function handleSpeedUpdate(
+/** 扫描并自动移除已到期的隧道限速条目，同时把最新有效限速同步到入口节点（无到期项时零写开销） */
+export async function cleanupExpiredSpeedRules(
   deps: ForwardRouteDeps,
-  body: Record<string, unknown>,
-): Promise<R> {
-  const id = parseNum(body.id);
-  const name = parseStr(body.name);
-  const speed = parseNum(body.speed);
-  notNull(id, "ID不能为空");
-  notBlank(name, "限速规则名称不能为空");
-  notNull(speed, "速度限制不能为空");
-  minVal(speed, 1, "速度限制必须大于0");
+  nowMs = Date.now(),
+): Promise<number> {
+  const dueCheck = deps.db.sql
+    .exec<{ id: number; tunnel_id: number }>(
+      "SELECT id, tunnel_id FROM tunnel_speed_rule WHERE expire_time > 0 AND expire_time <= ?",
+      nowMs,
+    )
+    .toArray();
+  if (dueCheck.length === 0) return 0;
 
-  const l = deps.db.getSpeedLimit(numInt(id));
-  if (!l) return fail("限速不存在");
-  const rateStr = speedToLimitRate(numInt(speed));
-  for (const nodeId of deps.db.tunnelNodeIds(l.tunnelId)) {
-    if (!deps.messenger.nodeOnline(nodeId)) continue;
-    const r = await agentUpdateLimiter(deps.messenger, nodeId, l.id, rateStr);
-    if (!resultOk(r)) return fail(r.msg);
-  }
-  deps.db.sql.exec(
-    "UPDATE speed_limit SET name = ?, speed = ?, updated_time = ? WHERE id = ?",
-    name.v,
-    numInt(speed),
-    Date.now(),
-    l.id,
+  return deps.withLock(async () => {
+    const dueRows = deps.db.sql
+      .exec<{ id: number; tunnel_id: number }>(
+        "SELECT id, tunnel_id FROM tunnel_speed_rule WHERE expire_time > 0 AND expire_time <= ?",
+        nowMs,
+      )
+      .toArray();
+    if (dueRows.length === 0) return 0;
+
+    const affectedTunnels = new Set<number>();
+    for (const r of dueRows) affectedTunnels.add(Number(r.tunnel_id));
+    const affectedNodes = collectEntryNodesForTunnels(deps.db, affectedTunnels);
+
+    // speedNowMs=0 让 before 快照包含刚刚到期的规则，确保 pushChanges 精确下发移除/回退指令
+    const before = desiredStates(deps.db, affectedNodes, undefined, 0);
+    deps.db.sql.exec(
+      "DELETE FROM tunnel_speed_rule WHERE expire_time > 0 AND expire_time <= ?",
+      nowMs,
+    );
+    const after = desiredStates(deps.db, affectedNodes, undefined, nowMs);
+    const errs = await pushChanges(deps.messenger, before, after);
+    if (errs.length > 0) {
+      console.error(JSON.stringify({ event: "speed_expire_sync_failed", errs }));
+    }
+    return dueRows.length;
+  });
+}
+
+export function handleSpeedUsers(db: PanelDB): R {
+  const users = db.listUsers("ORDER BY role_id ASC, id ASC");
+  return ok(
+    users.map((u) => ({
+      id: u.id,
+      user: u.user,
+      roleId: u.roleId,
+      speedLimit: u.speedLimit,
+      status: u.status,
+      expTime: u.expTime,
+    })),
   );
-  return ok();
 }
 
-export async function handleSpeedDelete(
+export async function handleSpeedList(deps: ForwardRouteDeps): Promise<R> {
+  await cleanupExpiredSpeedRules(deps);
+  const tunnels = deps.db.listTunnels("ORDER BY id ASC");
+  const usersById = new Map<number, UserRow>();
+  for (const u of deps.db.listUsers("ORDER BY role_id ASC, id ASC")) {
+    usersById.set(u.id, u);
+  }
+  const rulesByTunnel = new Map<number, ReturnType<PanelDB["listTunnelSpeedRules"]>>();
+  for (const r of deps.db.listTunnelSpeedRules("ORDER BY id ASC")) {
+    const arr = rulesByTunnel.get(r.tunnelId) ?? [];
+    arr.push(r);
+    rulesByTunnel.set(r.tunnelId, arr);
+  }
+
+  const cards = tunnels.map((t) => {
+    const rawRules = rulesByTunnel.get(t.id) ?? [];
+    const rules = rawRules
+      .filter((r) => usersById.has(r.userId))
+      .map((r) => {
+        const u = usersById.get(r.userId)!;
+        const userGlobalSpeed = u.roleId !== 0 && u.speedLimit > 0 ? u.speedLimit : 0;
+        const effectiveSpeed = userGlobalSpeed > 0 ? Math.min(userGlobalSpeed, r.speed) : r.speed;
+        return {
+          id: r.id,
+          tunnelId: r.tunnelId,
+          userId: r.userId,
+          userName: u.user,
+          roleId: u.roleId,
+          userGlobalSpeed,
+          speed: r.speed,
+          effectiveSpeed,
+          cappedByGlobal: userGlobalSpeed > 0 && r.speed > userGlobalSpeed,
+          expireTime: r.expireTime,
+        };
+      });
+    return {
+      tunnelId: t.id,
+      tunnelName: t.name,
+      tunnelType: t.type,
+      tunnelStatus: t.status,
+      rules,
+    };
+  });
+  return ok(cards);
+}
+
+export async function handleTunnelSpeedSave(
   deps: ForwardRouteDeps,
   body: Record<string, unknown>,
 ): Promise<R> {
-  const id = paramInt(body, "id");
-  const l = deps.db.getSpeedLimit(id);
-  if (!l) return fail("限速规则不存在");
-  if (deps.db.countOf("SELECT COUNT(*) FROM user_tunnel WHERE speed_id = ?", id) !== 0) {
-    return fail("该限速规则还有用户在使用 请先取消分配");
+  const tunnelIdNum = parseNum(body.tunnelId);
+  notNull(tunnelIdNum, "隧道ID不能为空");
+  const tunnelId = numInt(tunnelIdNum);
+  const rawRules = Array.isArray(body.rules) ? body.rules : [];
+
+  const now = Date.now();
+  const parsed: Array<{ userId: number; speed: number; expireTime: number }> = [];
+  const seenUsers = new Set<number>();
+
+  for (const item of rawRules) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return fail("限速条目格式错误");
+    }
+    const m = item as Record<string, unknown>;
+    const uidNum = parseNum(m.userId);
+    const speedNum = parseNum(m.speed);
+    const expNum = parseNum(m.expireTime);
+    notNull(uidNum, "用户不能为空");
+    notNull(speedNum, "限速值不能为空");
+    const uid = numInt(uidNum);
+    if (seenUsers.has(uid)) {
+      return fail("同一隧道内同一用户只能设置一条限速规则");
+    }
+    if (!deps.db.getUser(uid)) {
+      return fail(`用户(ID:${uid})不存在`);
+    }
+    const roundedSpeed = Math.round(speedNum.v);
+    if (!Number.isFinite(speedNum.v) || Math.abs(speedNum.v - roundedSpeed) > 1e-9 || roundedSpeed < 1) {
+      return fail("限速值必须为 ≥1 的整数（单位 Mbps）");
+    }
+    if (roundedSpeed > 100_000) {
+      return fail("限速值不能超过 100000 Mbps");
+    }
+    const exp = expNum.valid ? Math.max(0, numInt(expNum)) : 0;
+    if (exp > 0 && exp <= now) {
+      return fail("到期时间必须晚于当前北京时间");
+    }
+    seenUsers.add(uid);
+    parsed.push({ userId: uid, speed: roundedSpeed, expireTime: exp });
   }
-  for (const nodeId of deps.db.tunnelNodeIds(l.tunnelId)) {
-    if (!deps.messenger.nodeOnline(nodeId)) continue;
-    const r = await agentDeleteLimiter(deps.messenger, nodeId, id);
-    if (!resultOk(r)) return fail(r.msg);
-  }
-  deps.db.sql.exec("DELETE FROM speed_limit WHERE id = ?", id);
-  return ok();
+
+  return deps.withLock(async () => {
+    if (!deps.db.getTunnel(tunnelId)) {
+      return fail("隧道不存在");
+    }
+    const affectedNodes = collectEntryNodesForTunnels(deps.db, [tunnelId]);
+    const before = desiredStates(deps.db, affectedNodes, undefined, 0);
+
+    deps.db.sql.exec("DELETE FROM tunnel_speed_rule WHERE tunnel_id = ?", tunnelId);
+    const saveNow = Date.now();
+    for (const r of parsed) {
+      deps.db.sql.exec(
+        `INSERT INTO tunnel_speed_rule (tunnel_id, user_id, speed, expire_time, created_time, updated_time)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        tunnelId,
+        r.userId,
+        r.speed,
+        r.expireTime,
+        saveNow,
+        saveNow,
+      );
+    }
+
+    const after = desiredStates(deps.db, affectedNodes, undefined, saveNow);
+    const errs = await pushChanges(deps.messenger, before, after);
+    await deps.onSpeedRulesChanged?.();
+    if (errs.length > 0) {
+      return fail(`隧道限速已保存，但部分节点同步失败（重连后自动恢复）：${errs.join("；")}`);
+    }
+    return ok();
+  });
 }
 
 // ---------- Sub-Store 订阅信息 ----------

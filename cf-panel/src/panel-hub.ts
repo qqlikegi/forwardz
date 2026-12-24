@@ -41,6 +41,7 @@ import {
 } from "./routes/flow";
 import {
   changeForwardStatus,
+  cleanupExpiredSpeedRules,
   collectAllForwardsLatencySamples,
   deleteForwardInternal,
   type ForwardRouteDeps,
@@ -54,10 +55,10 @@ import {
   handleForwardUpdate,
   handleForwardUpdateOrder,
   handleOpenSubStore,
-  handleSpeedCreate,
-  handleSpeedDelete,
   handleSpeedList,
-  handleSpeedUpdate,
+  handleSpeedUsers,
+  handleTunnelSpeedSave,
+  nextSpeedRuleExpireMs,
   syncForward,
 } from "./routes/forward";
 import {
@@ -403,6 +404,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       db: this.db,
       messenger: this,
       withLock: (fn) => this.withLock(fn),
+      onSpeedRulesChanged: () => this.scheduleNextAlarm(),
     };
   }
 
@@ -538,6 +540,8 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       db: this.db,
       jwtSecret: this.getJwtSecret(),
       tzOffsetMin: this.tzOffsetMin,
+      messenger: this,
+      withLock: (fn) => this.withLock(fn),
       deleteForwardInternal: (f) => deleteForwardInternal(fDeps, f),
     };
   }
@@ -565,6 +569,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
   async runScheduledNodeResume(): Promise<number> {
     const resumed = await resumeDuePausedNodes(this.nodeDeps());
+    await cleanupExpiredSpeedRules(this.forwardDeps());
     await this.dnsEngine.checkHealthAndFailover(this.dnsHost());
     return resumed;
   }
@@ -635,7 +640,8 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     const probeNext =
       intervalSec > 0 && intervalSec < 60 ? now + intervalSec * 1000 : Number.POSITIVE_INFINITY;
     const pauseResumeNext = nextNodePauseDueMs(loadNodePauseMap(this.db), now);
-    const target = Math.min(backupNext, probeNext, pauseResumeNext);
+    const speedExpireNext = nextSpeedRuleExpireMs(this.db, now);
+    const target = Math.min(backupNext, probeNext, pauseResumeNext, speedExpireNext);
     if (!Number.isFinite(target)) {
       await this.ctx.storage.deleteAlarm();
       return;
@@ -1047,7 +1053,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       "/api/v1/user/login": { level: "public", fn: (b) => handleUserLogin(this.userDeps(), b) },
       "/api/v1/user/create": { level: "admin", fn: (b) => handleUserCreate(this.db, b) },
       "/api/v1/user/list": { level: "admin", fn: () => handleUserList(this.db) },
-      "/api/v1/user/update": { level: "admin", fn: (b) => handleUserUpdate(this.db, b) },
+      "/api/v1/user/update": { level: "admin", fn: (b) => handleUserUpdate(this.userDeps(), b) },
       "/api/v1/user/delete": { level: "admin", fn: (b) => handleUserDelete(this.userDeps(), b) },
       "/api/v1/user/package": { level: "user", fn: (_b, c) => handleUserPackage(this.userDeps(), c!) },
       "/api/v1/user/updatePassword": {
@@ -1209,19 +1215,18 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         fn: (b, c) => handleForwardUpdateOrder(this.db, c!, b),
       },
 
-      // 限速
-      "/api/v1/speed-limit/create": {
+      // 限速（每条隧道默认 1 张卡片，按用户配置限速与北京时间定时到期自动取消）
+      "/api/v1/speed-limit/list": {
         level: "admin",
-        fn: (b) => handleSpeedCreate(this.forwardDeps(), b),
+        fn: () => handleSpeedList(this.forwardDeps()),
       },
-      "/api/v1/speed-limit/list": { level: "admin", fn: () => handleSpeedList(this.db) },
-      "/api/v1/speed-limit/update": {
+      "/api/v1/speed-limit/users": {
         level: "admin",
-        fn: (b) => handleSpeedUpdate(this.forwardDeps(), b),
+        fn: () => handleSpeedUsers(this.db),
       },
-      "/api/v1/speed-limit/delete": {
+      "/api/v1/speed-limit/tunnel/save": {
         level: "admin",
-        fn: (b) => handleSpeedDelete(this.forwardDeps(), b),
+        fn: (b) => handleTunnelSpeedSave(this.forwardDeps(), b),
       },
       "/api/v1/speed-limit/tunnels": { level: "admin", fn: () => handleTunnelList(this.db) },
 

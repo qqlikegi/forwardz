@@ -212,12 +212,11 @@ func newRouter() http.Handler {
 		"POST /api/v1/forward/latency-history": user(forwardLatencyHistory),
 		"POST /api/v1/forward/probe-now":       user(forwardProbeNow),
 		"POST /api/v1/forward/update-order":    user(forwardUpdateOrder),
-		// 限速
-		"POST /api/v1/speed-limit/create":  admin(speedCreate),
-		"POST /api/v1/speed-limit/list":    admin(speedList),
-		"POST /api/v1/speed-limit/update":  admin(speedUpdate),
-		"POST /api/v1/speed-limit/delete":  admin(speedDelete),
-		"POST /api/v1/speed-limit/tunnels": admin(tunnelList),
+		// 限速（每条隧道默认 1 张卡片，按用户配置限速与北京时间定时到期）
+		"POST /api/v1/speed-limit/list":        admin(speedList),
+		"POST /api/v1/speed-limit/users":       admin(speedUsers),
+		"POST /api/v1/speed-limit/tunnel/save": admin(tunnelSpeedSave),
+		"POST /api/v1/speed-limit/tunnels":     admin(tunnelList),
 		// 首次部署设置管理员
 		"POST /api/v1/setup/status": public(setupStatus),
 		"POST /api/v1/setup/init":   public(setupInit),

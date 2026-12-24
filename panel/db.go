@@ -46,6 +46,68 @@ func openDB(path string) error {
 			}
 		}
 	}
+	if err := migrateSpeedLimitSchema(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateSpeedLimitSchema 为旧库平滑补齐 user.speed_limit 列，并将旧 user_tunnel.speed_id 规则一次性迁移到 tunnel_speed_rule
+func migrateSpeedLimitSchema() error {
+	rows, err := db.Query("PRAGMA table_info(user)")
+	if err != nil {
+		return fmt.Errorf("检查 user 表结构失败: %w", err)
+	}
+	hasSpeedLimit := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err == nil && name == "speed_limit" {
+			hasSpeedLimit = true
+		}
+	}
+	rows.Close()
+	if !hasSpeedLimit {
+		if _, err := db.Exec("ALTER TABLE user ADD COLUMN speed_limit INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("升级 user.speed_limit 列失败: %w", err)
+		}
+	}
+
+	var migrated string
+	err = db.QueryRow("SELECT value FROM system_setting WHERE name = 'speed_limit_v2_migrated'").Scan(&migrated)
+	if err != nil || migrated != "true" {
+		type legacyRow struct {
+			tunnelID int64
+			userID   int64
+			speed    int64
+		}
+		var legacy []legacyRow
+		lRows, lErr := db.Query(`SELECT ut.tunnel_id, ut.user_id, sl.speed
+			FROM user_tunnel ut
+			JOIN speed_limit sl ON ut.speed_id = sl.id
+			WHERE ut.speed_id IS NOT NULL AND sl.speed > 0`)
+		if lErr == nil {
+			for lRows.Next() {
+				var item legacyRow
+				if lRows.Scan(&item.tunnelID, &item.userID, &item.speed) == nil {
+					legacy = append(legacy, item)
+				}
+			}
+			lRows.Close()
+		}
+		now := nowMs()
+		for _, item := range legacy {
+			if item.speed < 1 {
+				item.speed = 1
+			}
+			_, _ = db.Exec(`INSERT OR IGNORE INTO tunnel_speed_rule (tunnel_id, user_id, speed, expire_time, created_time, updated_time)
+				VALUES (?, ?, ?, 0, ?, ?)`, item.tunnelID, item.userID, item.speed, now, now)
+		}
+		_, _ = db.Exec("INSERT OR REPLACE INTO system_setting (name, value) VALUES ('speed_limit_v2_migrated', 'true')")
+	}
 	return nil
 }
 
@@ -105,13 +167,14 @@ type User struct {
 	OutFlow       int64  `json:"outFlow"`
 	Num           int64  `json:"num"`
 	FlowResetTime int64  `json:"flowResetTime"`
+	SpeedLimit    int64  `json:"speedLimit"`
 }
 
-const userCols = "id, created_time, updated_time, status, user, pwd, role_id, exp_time, flow, in_flow, out_flow, num, flow_reset_time"
+const userCols = "id, created_time, updated_time, status, user, pwd, role_id, exp_time, flow, in_flow, out_flow, num, flow_reset_time, speed_limit"
 
 func scanUser(s scanner) (*User, error) {
 	u := &User{}
-	return u, s.Scan(&u.ID, &u.CreatedTime, &u.UpdatedTime, &u.Status, &u.User, &u.Pwd, &u.RoleID, &u.ExpTime, &u.Flow, &u.InFlow, &u.OutFlow, &u.Num, &u.FlowResetTime)
+	return u, s.Scan(&u.ID, &u.CreatedTime, &u.UpdatedTime, &u.Status, &u.User, &u.Pwd, &u.RoleID, &u.ExpTime, &u.Flow, &u.InFlow, &u.OutFlow, &u.Num, &u.FlowResetTime, &u.SpeedLimit)
 }
 
 type Node struct {
@@ -279,6 +342,73 @@ func scanSpeed(s scanner) (*SpeedLimit, error) {
 	return l, s.Scan(&l.ID, &l.CreatedTime, &l.UpdatedTime, &l.Status, &l.Name, &l.Speed, &l.TunnelID, &l.TunnelName)
 }
 
+type TunnelSpeedRule struct {
+	ID          int64 `json:"id"`
+	TunnelID    int64 `json:"tunnelId"`
+	UserID      int64 `json:"userId"`
+	Speed       int64 `json:"speed"`
+	ExpireTime  int64 `json:"expireTime"`
+	CreatedTime int64 `json:"createdTime"`
+	UpdatedTime int64 `json:"updatedTime"`
+}
+
+const tunnelSpeedRuleCols = "id, tunnel_id, user_id, speed, expire_time, created_time, updated_time"
+
+func scanTunnelSpeedRule(s scanner) (*TunnelSpeedRule, error) {
+	r := &TunnelSpeedRule{}
+	return r, s.Scan(&r.ID, &r.TunnelID, &r.UserID, &r.Speed, &r.ExpireTime, &r.CreatedTime, &r.UpdatedTime)
+}
+
+type EffectiveSpeedLimit struct {
+	SpeedMbps   int64
+	LimiterName string
+	Source      string // "user" | "tunnel"
+}
+
+// resolveEffectiveSpeedLimit 计算某用户在某隧道下的实际生效限速：
+// - 用户管理中的 speed_limit 为全局限速上限（主限速，普通用户有效；管理员默认无全局上限）；
+// - 隧道限速卡片中可为任意用户（含管理员）设置单隧道限速及北京时间定时到期；
+// - 两者同时存在时取较小值 min(全局上限, 隧道限速)，保证绝不超过用户管理设定的全局上限；
+// - nowMs <= 0 时忽略 expire_time 过滤（用于到期清理前采集 before 快照）。
+func resolveEffectiveSpeedLimit(
+	userID int64,
+	user *User,
+	tunnelID int64,
+	rules []*TunnelSpeedRule,
+	nowMs int64,
+) *EffectiveSpeedLimit {
+	var userCap int64
+	if user != nil && user.RoleID != 0 && user.SpeedLimit > 0 {
+		userCap = user.SpeedLimit
+	}
+	var tunnelSpeed int64
+	for _, r := range rules {
+		if r.TunnelID != tunnelID || r.UserID != userID || r.Speed <= 0 {
+			continue
+		}
+		if nowMs > 0 && r.ExpireTime > 0 && r.ExpireTime <= nowMs {
+			continue
+		}
+		tunnelSpeed = r.Speed
+		break
+	}
+	if userCap <= 0 && tunnelSpeed <= 0 {
+		return nil
+	}
+	if userCap > 0 && (tunnelSpeed <= 0 || tunnelSpeed >= userCap) {
+		return &EffectiveSpeedLimit{
+			SpeedMbps:   userCap,
+			LimiterName: fmt.Sprintf("u_%d", userID),
+			Source:      "user",
+		}
+	}
+	return &EffectiveSpeedLimit{
+		SpeedMbps:   tunnelSpeed,
+		LimiterName: fmt.Sprintf("u_%d_t_%d", userID, tunnelID),
+		Source:      "tunnel",
+	}
+}
+
 type UserTunnel struct {
 	ID            int64  `json:"id"`
 	UserID        int64  `json:"userId"`
@@ -401,6 +531,12 @@ func getUserTunnel(userID, tunnelID int64) *UserTunnel {
 
 func getSpeedLimit(id int64) *SpeedLimit {
 	l, err := queryOne(scanSpeed, "SELECT "+speedCols+" FROM speed_limit WHERE id = ?", id)
+	must(err)
+	return l
+}
+
+func listTunnelSpeedRules(query string, args ...any) []*TunnelSpeedRule {
+	l, err := queryList(scanTunnelSpeedRule, "SELECT "+tunnelSpeedRuleCols+" FROM tunnel_speed_rule "+query, args...)
 	must(err)
 	return l
 }

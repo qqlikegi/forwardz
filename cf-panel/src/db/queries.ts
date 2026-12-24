@@ -18,6 +18,7 @@ export interface UserRow {
   outFlow: number;
   num: number;
   flowResetTime: number;
+  speedLimit: number;
 }
 
 export interface NodeRow {
@@ -95,6 +96,22 @@ export interface SpeedLimitRow {
   tunnelName: string;
 }
 
+export interface TunnelSpeedRuleRow {
+  id: number;
+  tunnelId: number;
+  userId: number;
+  speed: number;
+  expireTime: number; // 0 = 永久（跟随用户到期日），>0 = UTC 毫秒时间戳（北京时间指定日期/时间）
+  createdTime: number;
+  updatedTime: number;
+}
+
+export interface EffectiveSpeedLimit {
+  speedMbps: number;
+  limiterName: string;
+  source: "user" | "tunnel";
+}
+
 export interface UserTunnelRow {
   id: number;
   userId: number;
@@ -169,6 +186,7 @@ export function mapUser(r: Record<string, unknown>): UserRow {
     outFlow: asInt(r.out_flow),
     num: asInt(r.num),
     flowResetTime: asInt(r.flow_reset_time),
+    speedLimit: Math.max(0, asInt(r.speed_limit, 0)),
   };
 }
 
@@ -261,6 +279,61 @@ export function mapSpeed(r: Record<string, unknown>): SpeedLimitRow {
     speed: asInt(r.speed),
     tunnelId: asInt(r.tunnel_id),
     tunnelName: asStr(r.tunnel_name),
+  };
+}
+
+export function mapTunnelSpeedRule(r: Record<string, unknown>): TunnelSpeedRuleRow {
+  return {
+    id: asInt(r.id),
+    tunnelId: asInt(r.tunnel_id),
+    userId: asInt(r.user_id),
+    speed: asInt(r.speed),
+    expireTime: Math.max(0, asInt(r.expire_time, 0)),
+    createdTime: asInt(r.created_time),
+    updatedTime: asInt(r.updated_time),
+  };
+}
+
+/**
+ * 计算 (userId, tunnelId) 的最终生效限速：
+ * - 用户管理中的 speedLimit 为全局主限速上限（管理员 roleId=0 无全局上限，默认不限速）；
+ * - 隧道限速卡片中针对该用户的未过期规则为隧道限速；
+ * - 两者同时存在时取 min(用户全局上限, 隧道限速) —— 永不超过用户管理设定的最大值，同时不突破隧道限速；
+ * - 传 nowMs = 0 时视为忽略过期判断（用于到期清理前计算 before 快照）。
+ */
+export function resolveEffectiveSpeedLimit(
+  userId: number,
+  user: UserRow | null,
+  tunnelId: number,
+  rules: readonly TunnelSpeedRuleRow[],
+  nowMs = Date.now(),
+): EffectiveSpeedLimit | null {
+  const userCap =
+    user && user.roleId !== 0 && user.speedLimit > 0 ? Math.trunc(user.speedLimit) : null;
+
+  let tunnelSpeed: number | null = null;
+  for (const r of rules) {
+    if (r.tunnelId !== tunnelId || r.userId !== userId || r.speed <= 0) continue;
+    if (nowMs > 0 && r.expireTime > 0 && r.expireTime <= nowMs) continue;
+    if (tunnelSpeed === null || r.speed < tunnelSpeed) {
+      tunnelSpeed = Math.trunc(r.speed);
+    }
+  }
+
+  if (userCap === null && tunnelSpeed === null) {
+    return null;
+  }
+  if (userCap !== null && (tunnelSpeed === null || tunnelSpeed >= userCap)) {
+    return {
+      speedMbps: userCap,
+      limiterName: `u_${userId}`,
+      source: "user",
+    };
+  }
+  return {
+    speedMbps: tunnelSpeed!,
+    limiterName: `u_${userId}_t_${tunnelId}`,
+    source: "tunnel",
   };
 }
 
@@ -437,6 +510,13 @@ export class PanelDB {
       .exec<Record<string, SqlStorageValue>>("SELECT * FROM speed_limit")
       .toArray()
       .map(mapSpeed);
+  }
+
+  listTunnelSpeedRules(where = "", ...args: unknown[]): TunnelSpeedRuleRow[] {
+    return this.sql
+      .exec<Record<string, SqlStorageValue>>(`SELECT * FROM tunnel_speed_rule ${where}`, ...args)
+      .toArray()
+      .map(mapTunnelSpeedRule);
   }
 
   getUserTunnelById(id: number): UserTunnelRow | null {

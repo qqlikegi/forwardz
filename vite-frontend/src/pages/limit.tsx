@@ -1,208 +1,250 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { Card, CardBody, CardHeader } from "@heroui/card";
 import { Button } from "@heroui/button";
-import { Input } from "@heroui/input";
 import { NumberInput, isValidNumber } from "@/components/number-input";
 import { Select, SelectItem } from "@heroui/select";
 import { Modal, ModalContent, ModalHeader, ModalBody, ModalFooter } from "@heroui/modal";
 import { Chip } from "@heroui/chip";
 import { Spinner } from "@heroui/spinner";
-import toast from 'react-hot-toast';
+import toast from "react-hot-toast";
 
-
-import { 
-  createSpeedLimit, 
-  getSpeedLimitList, 
-  updateSpeedLimit, 
-  deleteSpeedLimit, 
-  getTunnelList 
+import {
+  getSpeedLimitList,
+  getSpeedLimitUsers,
+  saveTunnelSpeedLimits,
 } from "@/api";
+import type { SpeedLimitUserOption, TunnelSpeedCard } from "@/types";
 
-interface SpeedLimitRule {
-  id: number;
-  name: string;
-  speed: number;
-  status: number;
-  tunnelId: number;
-  tunnelName: string;
-  createdTime: string;
-  updatedTime: string;
+const BJ_OFFSET_MS = 8 * 3600 * 1000;
+
+/** UTC ms -> 北京时间 YYYY-MM-DD 与 HH:mm（不依赖浏览器本地时区） */
+function utcMsToBeijingParts(ms: number): { date: string; time: string } {
+  if (!ms || ms <= 0) return { date: "", time: "23:59" };
+  const d = new Date(ms + BJ_OFFSET_MS);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mi = String(d.getUTCMinutes()).padStart(2, "0");
+  return { date: `${yyyy}-${mm}-${dd}`, time: `${hh}:${mi}` };
 }
 
-interface Tunnel {
-  id: number;
-  name: string;
+/** 北京时间 YYYY-MM-DD + HH:mm -> UTC ms（日期留空返回 0 表示永久） */
+function beijingPartsToUtcMs(dateStr: string, timeStr: string): number {
+  const d = dateStr.trim();
+  if (!d) return 0;
+  const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d);
+  if (!dm) return -1;
+  const t = (timeStr || "23:59").trim();
+  const tm = /^(\d{2}):(\d{2})$/.exec(t);
+  if (!tm) return -1;
+  const year = Number(dm[1]);
+  const month = Number(dm[2]);
+  const day = Number(dm[3]);
+  const hour = Number(tm[1]);
+  const minute = Number(tm[2]);
+  return Date.UTC(year, month - 1, day, hour, minute, 0, 0) - BJ_OFFSET_MS;
 }
 
-interface SpeedLimitForm {
-  id?: number;
-  name: string;
+function todayBeijingDate(): string {
+  return utcMsToBeijingParts(Date.now()).date;
+}
+
+function formatBeijingExpire(ms: number): string {
+  if (!ms || ms <= 0) return "永久";
+  const { date, time } = utcMsToBeijingParts(ms);
+  return `${date.replace(/-/g, "/")} ${time}`;
+}
+
+interface DraftRuleRow {
+  userId: number;
+  userName: string;
+  roleId: number;
+  userGlobalSpeed: number; // 0 表示不限速（管理员恒为 0）
   speed: number;
-  tunnelId: number | null;
-  tunnelName: string;
-  status: number;
+  expireDate: string; // "" 表示永久，否则为北京时间 YYYY-MM-DD
+  expireTime: string; // HH:mm，默认 23:59
 }
 
 export default function LimitPage() {
   const [loading, setLoading] = useState(true);
-  const [rules, setRules] = useState<SpeedLimitRule[]>([]);
-  const [tunnels, setTunnels] = useState<Tunnel[]>([]);
-  
-  // 模态框状态
+  const [cards, setCards] = useState<TunnelSpeedCard[]>([]);
+  const [allUsers, setAllUsers] = useState<SpeedLimitUserOption[]>([]);
+  const [filterMode, setFilterMode] = useState<"all" | "limited">("all");
+
+  // 编辑模态框状态
   const [modalOpen, setModalOpen] = useState(false);
-  const [deleteModalOpen, setDeleteModalOpen] = useState(false);
-  const [isEdit, setIsEdit] = useState(false);
+  const [editingCard, setEditingCard] = useState<TunnelSpeedCard | null>(null);
+  const [draftRules, setDraftRules] = useState<DraftRuleRow[]>([]);
+  const [selectedAddUserId, setSelectedAddUserId] = useState<string>("");
   const [submitLoading, setSubmitLoading] = useState(false);
-  const [deleteLoading, setDeleteLoading] = useState(false);
-  const [ruleToDelete, setRuleToDelete] = useState<SpeedLimitRule | null>(null);
-  
-  // 表单状态
-  const [form, setForm] = useState<SpeedLimitForm>({
-    name: '',
-    speed: 100,
-    tunnelId: null,
-    tunnelName: '',
-    status: 1
-  });
-  
-  // 表单验证错误
-  const [errors, setErrors] = useState<{[key: string]: string}>({});
 
   useEffect(() => {
     loadData();
   }, []);
 
-  // 加载所有数据
   const loadData = async () => {
     setLoading(true);
     try {
-      const [rulesRes, tunnelsRes] = await Promise.all([
+      const [cardsRes, usersRes] = await Promise.all([
         getSpeedLimitList(),
-        getTunnelList()
+        getSpeedLimitUsers(),
       ]);
-      
-      if (rulesRes.code === 0) {
-        setRules(rulesRes.data || []);
+      if (cardsRes.code === 0) {
+        setCards(Array.isArray(cardsRes.data) ? cardsRes.data : []);
       } else {
-        toast.error(rulesRes.msg || '获取限速规则失败');
+        toast.error(cardsRes.msg || "获取隧道限速列表失败");
       }
-      
-      if (tunnelsRes.code === 0) {
-        setTunnels(tunnelsRes.data || []);
+      if (usersRes.code === 0) {
+        setAllUsers(Array.isArray(usersRes.data) ? usersRes.data : []);
       } else {
-        console.warn('获取隧道列表失败:', tunnelsRes.msg);
+        toast.error(usersRes.msg || "获取用户列表失败");
       }
     } catch (error) {
-      console.error('加载数据失败:', error);
-      toast.error('加载数据失败');
+      console.error("加载限速数据失败:", error);
+      toast.error("加载限速数据失败");
     } finally {
       setLoading(false);
     }
   };
 
-  // 表单验证
-  const validateForm = (): boolean => {
-    const newErrors: {[key: string]: string} = {};
-    
-    if (!form.name.trim()) {
-      newErrors.name = '请输入规则名称';
-    } else if (form.name.length < 2 || form.name.length > 50) {
-      newErrors.name = '规则名称长度应在2-50个字符之间';
-    }
-    
-    if (!form.speed || form.speed < 1) {
-      newErrors.speed = '请输入有效的速度限制（≥1 Mbps）';
-    }
-    
-    if (!form.tunnelId) {
-      newErrors.tunnelId = '请选择要绑定的隧道';
-    }
-    
-    setErrors(newErrors);
-    return Object.keys(newErrors).length === 0;
-  };
+  const userMap = useMemo(() => {
+    const map = new Map<number, SpeedLimitUserOption>();
+    for (const u of allUsers) map.set(u.id, u);
+    return map;
+  }, [allUsers]);
 
-  // 新增规则
-  const handleAdd = () => {
-    setIsEdit(false);
-    setForm({
-      name: '',
-      speed: 100,
-      tunnelId: null,
-      tunnelName: '',
-      status: 1
-    });
-    setErrors({});
+  const limitedCount = useMemo(
+    () => cards.filter((c) => c.rules.length > 0).length,
+    [cards],
+  );
+
+  const visibleCards = useMemo(() => {
+    if (filterMode === "limited") {
+      return cards.filter((c) => c.rules.length > 0);
+    }
+    return cards;
+  }, [cards, filterMode]);
+
+  const availableUsersToAdd = useMemo(() => {
+    const chosen = new Set(draftRules.map((r) => r.userId));
+    return allUsers.filter((u) => !chosen.has(u.id));
+  }, [allUsers, draftRules]);
+
+  const handleEdit = (card: TunnelSpeedCard) => {
+    setEditingCard(card);
+    setDraftRules(
+      card.rules.map((r) => {
+        const bj = utcMsToBeijingParts(r.expireTime);
+        const u = userMap.get(r.userId);
+        const globalCap = u ? (u.roleId !== 0 && u.speedLimit > 0 ? u.speedLimit : 0) : r.userGlobalSpeed;
+        return {
+          userId: r.userId,
+          userName: r.userName,
+          roleId: r.roleId,
+          userGlobalSpeed: globalCap,
+          speed: r.speed,
+          expireDate: bj.date,
+          expireTime: bj.time,
+        };
+      }),
+    );
+    setSelectedAddUserId("");
     setModalOpen(true);
   };
 
-  // 编辑规则
-  const handleEdit = (rule: SpeedLimitRule) => {
-    setIsEdit(true);
-    setForm({
-      id: rule.id,
-      name: rule.name,
-      speed: rule.speed,
-      tunnelId: rule.tunnelId,
-      tunnelName: rule.tunnelName,
-      status: rule.status
-    });
-    setErrors({});
-    setModalOpen(true);
+  const handleAddUserRow = () => {
+    const uid = Number(selectedAddUserId);
+    if (!uid) return;
+    const u = userMap.get(uid);
+    if (!u) return;
+    if (draftRules.some((r) => r.userId === uid)) return;
+    const globalCap = u.roleId !== 0 && u.speedLimit > 0 ? u.speedLimit : 0;
+    const defaultSpeed = globalCap > 0 ? Math.min(globalCap, 100) : 100;
+    setDraftRules((prev) => [
+      ...prev,
+      {
+        userId: u.id,
+        userName: u.user,
+        roleId: u.roleId,
+        userGlobalSpeed: globalCap,
+        speed: defaultSpeed,
+        expireDate: "",
+        expireTime: "23:59",
+      },
+    ]);
+    setSelectedAddUserId("");
   };
 
-  // 显示删除确认
-  const handleDelete = (rule: SpeedLimitRule) => {
-    setRuleToDelete(rule);
-    setDeleteModalOpen(true);
+  const handleRemoveUserRow = (userId: number) => {
+    setDraftRules((prev) => prev.filter((r) => r.userId !== userId));
   };
 
-  // 确认删除规则
-  const confirmDelete = async () => {
-    if (!ruleToDelete) return;
-    
-    setDeleteLoading(true);
-    try {
-      const res = await deleteSpeedLimit(ruleToDelete.id);
-      if (res.code === 0) {
-        toast.success('删除成功');
-        setDeleteModalOpen(false);
-        loadData();
-      } else {
-        toast.error(res.msg || '删除失败');
+  const updateDraftRow = (userId: number, patch: Partial<DraftRuleRow>) => {
+    setDraftRules((prev) =>
+      prev.map((r) => (r.userId === userId ? { ...r, ...patch } : r)),
+    );
+  };
+
+  const hasInvalidDraft = useMemo(() => {
+    const now = Date.now();
+    for (const r of draftRules) {
+      if (!isValidNumber(r.speed, 1, 100000) || !Number.isInteger(r.speed)) {
+        return true;
       }
-    } catch (error) {
-      console.error('删除失败:', error);
-      toast.error('删除失败');
-    } finally {
-      setDeleteLoading(false);
+      if (r.expireDate.trim()) {
+        const ms = beijingPartsToUtcMs(r.expireDate, r.expireTime);
+        if (ms <= now) return true;
+      }
     }
-  };
+    return false;
+  }, [draftRules]);
 
-  // 提交表单
   const handleSubmit = async () => {
-    if (!validateForm()) return;
-    
+    if (!editingCard) return;
+    const now = Date.now();
+    const payloadRules: Array<{ userId: number; speed: number; expireTime: number }> = [];
+
+    for (const r of draftRules) {
+      if (!isValidNumber(r.speed, 1, 100000) || !Number.isInteger(r.speed)) {
+        toast.error(`用户 ${r.userName} 的限速值必须为 1–100000 之间的整数（Mbps）`);
+        return;
+      }
+      let expireTime = 0;
+      if (r.expireDate.trim()) {
+        expireTime = beijingPartsToUtcMs(r.expireDate, r.expireTime);
+        if (expireTime <= 0) {
+          toast.error(`用户 ${r.userName} 的取消时间格式不正确`);
+          return;
+        }
+        if (expireTime <= now) {
+          toast.error(`用户 ${r.userName} 的取消时间必须晚于当前北京时间`);
+          return;
+        }
+      }
+      payloadRules.push({
+        userId: r.userId,
+        speed: r.speed,
+        expireTime,
+      });
+    }
+
     setSubmitLoading(true);
     try {
-      let res;
-      if (isEdit) {
-        res = await updateSpeedLimit(form);
-      } else {
-        const { id, ...createData } = form;
-        res = await createSpeedLimit(createData);
-      }
-      
+      const res = await saveTunnelSpeedLimits({
+        tunnelId: editingCard.tunnelId,
+        rules: payloadRules,
+      });
       if (res.code === 0) {
-        toast.success(isEdit ? '修改成功' : '创建成功');
+        toast.success("限速配置已保存并同步");
         setModalOpen(false);
-        loadData();
+        await loadData();
       } else {
-        toast.error(res.msg || '操作失败');
+        toast.error(res.msg || "保存失败");
       }
     } catch (error) {
-      console.error('提交失败:', error);
-      toast.error('操作失败');
+      console.error("保存隧道限速失败:", error);
+      toast.error("保存隧道限速失败");
     } finally {
       setSubmitLoading(false);
     }
@@ -210,266 +252,440 @@ export default function LimitPage() {
 
   if (loading) {
     return (
-      
-        <div className="flex items-center justify-center h-64">
-          <div className="flex items-center gap-3">
-            <Spinner size="sm" />
-            <span className="text-default-600">正在加载...</span>
-          </div>
+      <div className="flex items-center justify-center h-64">
+        <div className="flex items-center gap-3">
+          <Spinner size="sm" />
+          <span className="text-default-600">正在加载...</span>
         </div>
-      
+      </div>
     );
   }
 
+  const bjToday = todayBeijingDate();
+
   return (
     <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
-      {/* 紧凑工作栏：限速统计 + 新增限速 */}
+      {/* 紧凑工作栏：按隧道自动生成的限速卡片统计 */}
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="fz-segment flex-shrink-0" role="group" aria-label="限速规则统计">
-          <button type="button" data-active="true" className="cursor-default whitespace-nowrap">
-            全部 {rules.length}
+        <div className="fz-segment flex-shrink-0" role="group" aria-label="隧道限速筛选">
+          <button
+            type="button"
+            data-active={filterMode === "all" ? "true" : "false"}
+            className="whitespace-nowrap"
+            onClick={() => setFilterMode("all")}
+          >
+            全部隧道 {cards.length}
+          </button>
+          <button
+            type="button"
+            data-active={filterMode === "limited" ? "true" : "false"}
+            className="whitespace-nowrap"
+            onClick={() => setFilterMode("limited")}
+          >
+            已限速 {limitedCount}
           </button>
         </div>
 
-        <Button size="sm" color="primary" onPress={handleAdd} className="flex-shrink-0">
-          新增
-        </Button>
+        <p className="hidden sm:block text-xs text-default-500">
+          卡片随隧道自动同步 · 1 Mbps 整数粒度 · 以用户全局限速为上限
+        </p>
       </div>
 
-        {/* 统一卡片网格 */}
-        {rules.length > 0 ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
-            {rules.map((rule) => (
-              <Card key={rule.id} className="fz-card">
-                <CardHeader className="pb-3">
-                  <div className="flex justify-between items-start w-full">
-                    <div>
-                      <h3 className="font-semibold text-foreground">{rule.name}</h3>
-                    </div>
-                    <Chip 
-                      color={rule.status === 1 ? "success" : "danger"} 
-                      variant="flat" 
-                      size="sm"
-                    >
-                      {rule.status === 1 ? '运行' : '异常'}
-                    </Chip>
-                  </div>
-                </CardHeader>
-                <CardBody className="pt-0">
-                  <div className="space-y-3">
-                    <div className="flex justify-between items-center">
-                      <span className="text-small text-default-600">速度限制</span>
-                      <Chip color="secondary" variant="flat" size="sm">
-                        {rule.speed} Mbps
+      {/* 每条隧道 1 张限速卡片 */}
+      {visibleCards.length > 0 ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
+          {visibleCards.map((card) => (
+            <Card key={card.tunnelId} className="fz-card">
+              <CardHeader className="pb-2">
+                <div className="flex items-center justify-between gap-2 w-full min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <h3 className="font-semibold text-foreground text-sm truncate">
+                      {card.tunnelName}
+                    </h3>
+                    {card.tunnelStatus !== 1 && (
+                      <Chip size="sm" variant="flat" color="danger" className="text-[11px] h-5">
+                        已禁用
                       </Chip>
-                    </div>
-                    <div className="flex justify-between items-center">
-                      <span className="text-small text-default-600">绑定隧道</span>
-                      {rule.tunnelName ? (
-                        <Chip color="primary" variant="flat" size="sm">
-                          {rule.tunnelName}
-                        </Chip>
-                      ) : (
-                        <span className="text-default-400 text-small">未绑定</span>
-                      )}
-                    </div>
+                    )}
                   </div>
-                  
-                  <div className="flex gap-2 mt-4">
-                    <Button
-                      size="sm"
-                      variant="flat"
-                      color="primary"
-                      onPress={() => handleEdit(rule)}
-                      className="flex-1"
-                      startContent={
-                        <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-                          <path d="M13.586 3.586a2 2 0 112.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793L3 14.172V17h2.828l8.38-8.379-2.83-2.828z" />
-                        </svg>
-                      }
-                    >
-                      编辑
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="flat"
-                      color="danger"
-                      onPress={() => handleDelete(rule)}
-                      className="flex-1"
-                      startContent={
-                        <svg className="w-4 h-4" fill="currentColor" viewBox="0 0 20 20">
-                          <path fillRule="evenodd" d="M9 2a1 1 0 000 2h2a1 1 0 100-2H9z" clipRule="evenodd" />
-                          <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zM8 7a1 1 0 012 0v4a1 1 0 11-2 0V7zM12 7a1 1 0 012 0v4a1 1 0 11-2 0V7z" clipRule="evenodd" />
-                        </svg>
-                      }
-                    >
-                      删除
-                    </Button>
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <Chip size="sm" variant="flat" color="default" className="text-[11px] h-5">
+                      {card.tunnelType === 1 ? "端口转发" : "隧道转发"}
+                    </Chip>
+                    {card.rules.length > 0 && (
+                      <Chip size="sm" variant="flat" color="primary" className="text-[11px] h-5">
+                        {card.rules.length} 人
+                      </Chip>
+                    )}
                   </div>
-                </CardBody>
-              </Card>
-            ))}
-          </div>
-        ) : (
-          /* 空状态 */
-          <Card className="fz-card">
-            <CardBody className="text-center py-16">
-              <div className="flex flex-col items-center gap-4">
-                <div className="w-16 h-16 bg-default-100 rounded-full flex items-center justify-center">
-                  <svg className="w-8 h-8 text-default-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M12 6v6l4 2m6-6a9 9 0 11-18 0 9 9 0 0118 0z" />
-                  </svg>
                 </div>
-                <div>
-                  <h3 className="text-lg font-semibold text-foreground">暂无限速规则</h3>
-                  <p className="text-default-500 text-sm mt-1">还没有创建任何限速规则，点击上方按钮开始创建</p>
-                </div>
-              </div>
-            </CardBody>
-          </Card>
-        )}
+              </CardHeader>
 
-        {/* 新增/编辑模态框 */}
-        <Modal 
-          isOpen={modalOpen}
-          onOpenChange={setModalOpen}
-          size="2xl"
-        scrollBehavior="outside"
-        backdrop="blur"
-        placement="center"
-        >
-          <ModalContent>
-            {(onClose) => (
-              <>
-                <ModalHeader className="flex flex-col gap-1">
-                  <h2 className="text-xl font-bold">
-                    {isEdit ? '编辑限速规则' : '新增限速规则'}
-                  </h2>
-                  <p className="text-small text-default-500">
-                    {isEdit ? '修改现有限速规则的配置信息' : '创建新的限速规则并绑定到隧道'}
-                  </p>
-                </ModalHeader>
-                <ModalBody>
-                  <div className="space-y-4">
-                    <Input
-                      label="规则名称"
-                      placeholder="请输入限速规则名称"
-                      value={form.name}
-                      onChange={(e) => setForm(prev => ({ ...prev, name: e.target.value }))}
-                      isInvalid={!!errors.name}
-                      errorMessage={errors.name}
-                      variant="bordered"
-                    />
-                    
-                    <NumberInput
-                      label="速度限制"
-                      placeholder="请输入速度限制"
-                      value={form.speed}
-                      onValueChange={(value) => setForm(prev => ({ ...prev, speed: value }))}
-                      min={1}
-                      isInvalid={!!errors.speed}
-                      errorMessage={errors.speed}
-                      variant="bordered"
-                      endContent={
-                        <div className="pointer-events-none flex items-center">
-                          <span className="text-default-400 text-small">Mbps</span>
+              <CardBody className="pt-0 pb-3 flex flex-col justify-between gap-3">
+                {card.rules.length > 0 ? (
+                  <div className="space-y-1.5">
+                    {card.rules.map((r) => (
+                      <div
+                        key={r.userId}
+                        className="fz-cell px-2.5 py-2 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-xs font-medium text-foreground truncate">
+                              {r.userName}
+                            </span>
+                            {r.roleId === 0 && (
+                              <Chip
+                                size="sm"
+                                variant="flat"
+                                color="secondary"
+                                className="text-[10px] h-4 px-1"
+                              >
+                                管理员
+                              </Chip>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-default-500 mt-0.5 truncate">
+                            {r.expireTime > 0 ? (
+                              <span className="text-warning-600 dark:text-warning-400">
+                                北京时间 {formatBeijingExpire(r.expireTime)} 取消
+                              </span>
+                            ) : (
+                              <span>永久（跟随用户到期日）</span>
+                            )}
+                          </div>
                         </div>
-                      }
-                    />
-                    
-                    <Select
-                      label="绑定隧道"
-                      placeholder="请选择要绑定的隧道"
-                      selectedKeys={form.tunnelId ? [form.tunnelId.toString()] : []}
-                      onSelectionChange={(keys) => {
-                        const selectedKey = Array.from(keys)[0] as string;
-                        if (selectedKey) {
-                          const selectedTunnel = tunnels.find(tunnel => tunnel.id === parseInt(selectedKey));
-                          setForm(prev => ({ 
-                            ...prev, 
-                            tunnelId: parseInt(selectedKey),
-                            tunnelName: selectedTunnel?.name || ''
-                          }));
-                        } else {
-                          setForm(prev => ({ 
-                            ...prev, 
-                            tunnelId: null,
-                            tunnelName: ''
-                          }));
-                        }
-                      }}
-                      isInvalid={!!errors.tunnelId}
-                      errorMessage={errors.tunnelId}
-                      variant="bordered"
-                      isDisabled={isEdit}
-                      description={isEdit ? "编辑时无法修改绑定隧道" : undefined}
-                    >
-                      {tunnels.map((tunnel) => (
-                        <SelectItem key={tunnel.id}>
-                          {tunnel.name}
-                        </SelectItem>
-                      ))}
-                    </Select>
-                  </div>
-                </ModalBody>
-                <ModalFooter>
-                  <Button variant="light" onPress={onClose}>
-                    取消
-                  </Button>
-                  <Button 
-                    color="primary" 
-                    onPress={handleSubmit}
-                    isLoading={submitLoading}
-                    isDisabled={!isValidNumber(form.speed, 1)}
-                  >
-                    {isEdit ? '保存修改' : '创建规则'}
-                  </Button>
-                </ModalFooter>
-              </>
-            )}
-          </ModalContent>
-        </Modal>
 
-        {/* 删除确认模态框 */}
-        <Modal 
-          isOpen={deleteModalOpen}
-          onOpenChange={setDeleteModalOpen}
-          size="2xl"
+                        <div className="flex flex-col items-end flex-shrink-0">
+                          <Chip
+                            color={r.cappedByGlobal ? "warning" : "primary"}
+                            variant="flat"
+                            size="sm"
+                            className="text-xs h-5 font-mono"
+                          >
+                            {r.speed} Mbps
+                          </Chip>
+                          {r.cappedByGlobal && (
+                            <span className="text-[10px] text-warning-600 dark:text-warning-400 mt-0.5">
+                              实效 {r.effectiveSpeed}M（全局上限）
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="fz-cell px-3 py-4 text-center text-xs text-default-400">
+                    暂未设置单隧道限速（默认按用户全局上限生效）
+                  </div>
+                )}
+
+                <Button
+                  size="sm"
+                  variant="flat"
+                  color="primary"
+                  onPress={() => handleEdit(card)}
+                  className="w-full"
+                  startContent={
+                    <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 20 20">
+                      <path d="M13.586 3.586a2 2 0 112.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793L3 14.172V17h2.828l8.38-8.379-2.83-2.828z" />
+                    </svg>
+                  }
+                >
+                  编辑
+                </Button>
+              </CardBody>
+            </Card>
+          ))}
+        </div>
+      ) : (
+        <Card className="fz-card">
+          <CardBody className="text-center py-14">
+            <div className="flex flex-col items-center gap-3">
+              <div
+                className="w-14 h-14 bg-default-100 flex items-center justify-center"
+                style={{ borderRadius: "var(--fz-r-card)" }}
+              >
+                <svg
+                  className="w-7 h-7 text-default-400"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={1.5}
+                    d="M12 6v6l4 2m6-6a9 9 0 11-18 0 9 9 0 0118 0z"
+                  />
+                </svg>
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-foreground">
+                  {cards.length === 0 ? "暂无隧道" : "暂无已设置单隧道限速的隧道"}
+                </h3>
+                <p className="text-default-500 text-xs mt-1">
+                  {cards.length === 0
+                    ? "请先在「隧道」中创建隧道，创建后此处会自动生成对应的限速卡片"
+                    : "切换到「全部隧道」可为任意隧道配置用户限速"}
+                </p>
+              </div>
+            </div>
+          </CardBody>
+        </Card>
+      )}
+
+      {/* 编辑单条隧道限速模态框 */}
+      <Modal
+        isOpen={modalOpen}
+        onOpenChange={setModalOpen}
+        size="2xl"
         scrollBehavior="outside"
         backdrop="blur"
         placement="center"
-        >
-          <ModalContent>
-            {(onClose) => (
-              <>
-                <ModalHeader className="flex flex-col gap-1">
-                  <h2 className="text-lg font-bold text-danger">确认删除</h2>
-                </ModalHeader>
-                <ModalBody>
-                  <p className="text-default-600">
-                    确定要删除限速规则 <span className="font-semibold text-foreground">"{ruleToDelete?.name}"</span> 吗？
-                  </p>
-                  <p className="text-small text-default-500 mt-2">
-                    此操作无法撤销，删除后该规则将永久消失。
-                  </p>
-                </ModalBody>
-                <ModalFooter>
-                  <Button variant="light" onPress={onClose}>
-                    取消
-                  </Button>
-                  <Button 
-                    color="danger" 
-                    onPress={confirmDelete}
-                    isLoading={deleteLoading}
+      >
+        <ModalContent>
+          {(onClose) => (
+            <>
+              <ModalHeader className="flex flex-col gap-1 pb-2">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-lg font-bold">
+                    编辑隧道限速 - {editingCard?.tunnelName}
+                  </h2>
+                  {editingCard && (
+                    <Chip size="sm" variant="flat" color="default" className="text-xs">
+                      {editingCard.tunnelType === 1 ? "端口转发" : "隧道转发"}
+                    </Chip>
+                  )}
+                </div>
+                <p className="text-xs font-normal text-default-500">
+                  按 1 Mbps 整数配置；最终生效取「用户全局上限」与「隧道限速」的较小值；管理员默认不限速，添加后即按设定生效。
+                </p>
+              </ModalHeader>
+
+              <ModalBody className="space-y-4">
+                {/* 添加用户行 */}
+                <div className="flex items-end gap-2">
+                  <Select
+                    label="添加用户限速"
+                    placeholder={
+                      availableUsersToAdd.length > 0
+                        ? "选择要限速的用户（包含管理员）"
+                        : "全部用户均已添加"
+                    }
+                    selectedKeys={selectedAddUserId ? [selectedAddUserId] : []}
+                    onSelectionChange={(keys) => {
+                      const k = Array.from(keys)[0] as string;
+                      setSelectedAddUserId(k || "");
+                    }}
+                    variant="bordered"
+                    size="sm"
+                    isDisabled={availableUsersToAdd.length === 0}
+                    className="flex-1"
                   >
-                    确认删除
+                    {availableUsersToAdd.map((u) => {
+                      const suffix =
+                        u.roleId === 0
+                          ? "管理员 · 默认不限"
+                          : u.speedLimit > 0
+                            ? `全局上限 ${u.speedLimit} Mbps`
+                            : "全局不限";
+                      return (
+                        <SelectItem key={String(u.id)} textValue={`${u.user} (${suffix})`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-sm">{u.user}</span>
+                            <span className="text-xs text-default-500">{suffix}</span>
+                          </div>
+                        </SelectItem>
+                      );
+                    })}
+                  </Select>
+                  <Button
+                    color="primary"
+                    size="md"
+                    onPress={handleAddUserRow}
+                    isDisabled={!selectedAddUserId}
+                    className="h-12 px-4 flex-shrink-0"
+                  >
+                    添加
                   </Button>
-                </ModalFooter>
-              </>
-            )}
-          </ModalContent>
-        </Modal>
-      </div>
-    
+                </div>
+
+                {/* 已配置的用户限速列表 */}
+                {draftRules.length === 0 ? (
+                  <div className="fz-cell py-8 px-4 text-center text-xs text-default-500">
+                    当前隧道暂未指定用户限速；点击上方下拉框可添加任意用户（含管理员），直接保存将清空本隧道单隧道限速。
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {draftRules.map((row) => {
+                      const speedValid =
+                        isValidNumber(row.speed, 1, 100000) && Number.isInteger(row.speed);
+                      const effSpeed =
+                        speedValid && row.userGlobalSpeed > 0
+                          ? Math.min(row.speed, row.userGlobalSpeed)
+                          : speedValid
+                            ? row.speed
+                            : 0;
+                      const isCapped =
+                        speedValid && row.userGlobalSpeed > 0 && row.speed > row.userGlobalSpeed;
+                      const expMs = row.expireDate.trim()
+                        ? beijingPartsToUtcMs(row.expireDate, row.expireTime)
+                        : 0;
+                      const expPast = row.expireDate.trim() !== "" && expMs <= Date.now();
+
+                      return (
+                        <div key={row.userId} className="fz-cell p-3 space-y-2.5">
+                          {/* 用户头行 */}
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-sm font-semibold text-foreground truncate">
+                                {row.userName}
+                              </span>
+                              {row.roleId === 0 ? (
+                                <Chip size="sm" variant="flat" color="secondary" className="text-[11px] h-5">
+                                  管理员
+                                </Chip>
+                              ) : (
+                                <span className="text-xs text-default-500">
+                                  {row.userGlobalSpeed > 0
+                                    ? `全局上限 ${row.userGlobalSpeed} Mbps`
+                                    : "全局不限"}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              {speedValid && (
+                                <Chip
+                                  size="sm"
+                                  variant="flat"
+                                  color={isCapped ? "warning" : "success"}
+                                  className="text-[11px] h-5 font-mono"
+                                >
+                                  {isCapped
+                                    ? `实效 ${effSpeed} Mbps（受全局上限）`
+                                    : `实效 ${effSpeed} Mbps`}
+                                </Chip>
+                              )}
+                              <Button
+                                size="sm"
+                                variant="light"
+                                color="danger"
+                                onPress={() => handleRemoveUserRow(row.userId)}
+                                className="h-6 min-w-0 px-2 text-xs"
+                              >
+                                移除
+                              </Button>
+                            </div>
+                          </div>
+
+                          {/* 速度 + 北京时间到期设置 */}
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-start">
+                            <div className="sm:col-span-5">
+                              <NumberInput
+                                label="最大速度 (整数)"
+                                placeholder="例如 50"
+                                value={row.speed}
+                                onValueChange={(val) =>
+                                  updateDraftRow(row.userId, { speed: val })
+                                }
+                                min={1}
+                                max={100000}
+                                variant="bordered"
+                                size="sm"
+                                endContent={
+                                  <span className="text-default-400 text-xs">Mbps</span>
+                                }
+                              />
+                            </div>
+
+                            <div className="sm:col-span-7 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs text-default-600">
+                                  自动取消时间（北京时间）
+                                </span>
+                                {row.expireDate && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      updateDraftRow(row.userId, {
+                                        expireDate: "",
+                                        expireTime: "23:59",
+                                      })
+                                    }
+                                    className="text-xs text-primary hover:underline"
+                                  >
+                                    设为永久
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="date"
+                                  min={bjToday}
+                                  value={row.expireDate}
+                                  onChange={(e) =>
+                                    updateDraftRow(row.userId, {
+                                      expireDate: e.target.value,
+                                      expireTime: row.expireTime || "23:59",
+                                    })
+                                  }
+                                  className="flex-1 min-w-0 h-9 px-2.5 text-xs bg-transparent text-foreground border border-default-300 dark:border-default-200/60 focus:border-primary outline-none"
+                                  style={{ borderRadius: "var(--fz-r-cell)" }}
+                                  aria-label={`${row.userName} 北京时间到期日期`}
+                                />
+                                <input
+                                  type="time"
+                                  value={row.expireTime}
+                                  disabled={!row.expireDate}
+                                  onChange={(e) =>
+                                    updateDraftRow(row.userId, {
+                                      expireTime: e.target.value || "23:59",
+                                    })
+                                  }
+                                  className="w-24 h-9 px-2 text-xs bg-transparent text-foreground border border-default-300 dark:border-default-200/60 focus:border-primary outline-none disabled:opacity-40"
+                                  style={{ borderRadius: "var(--fz-r-cell)" }}
+                                  aria-label={`${row.userName} 北京时间到期时刻`}
+                                />
+                              </div>
+                              <p
+                                className={`text-[11px] ${
+                                  expPast ? "text-danger" : "text-default-400"
+                                }`}
+                              >
+                                {expPast
+                                  ? "所选北京时间已过期，请选择晚于当前的时间或留空"
+                                  : row.expireDate
+                                    ? `将于北京时间 ${row.expireDate.replace(/-/g, "/")} ${row.expireTime || "23:59"} 到期后自动移除`
+                                    : "留空为永久生效（跟随用户到期日）"}
+                              </p>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </ModalBody>
+
+              <ModalFooter>
+                <Button variant="light" onPress={onClose}>
+                  取消
+                </Button>
+                <Button
+                  color="primary"
+                  onPress={handleSubmit}
+                  isLoading={submitLoading}
+                  isDisabled={hasInvalidDraft}
+                >
+                  保存
+                </Button>
+              </ModalFooter>
+            </>
+          )}
+        </ModalContent>
+      </Modal>
+    </div>
   );
-} 
+}

@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"log"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,15 +73,17 @@ func isTunnelBlockedByPause(tunnel *Tunnel, pausedMap map[int64]int64, now int64
 	return false
 }
 
-func ensureNodeLimiter(nodeID int64, limiter *int64) *AgentResult {
-	if limiter == nil {
+func effectiveLimitFor(userID, tunnelID int64) *EffectiveSpeedLimit {
+	user := getUser(userID)
+	rules := listTunnelSpeedRules("WHERE tunnel_id = ? AND user_id = ?", tunnelID, userID)
+	return resolveEffectiveSpeedLimit(userID, user, tunnelID, rules, nowMs())
+}
+
+func ensureEffectiveNodeLimiter(nodeID int64, eff *EffectiveSpeedLimit) *AgentResult {
+	if eff == nil {
 		return nil
 	}
-	sp := getSpeedLimit(*limiter)
-	if sp == nil {
-		return nil
-	}
-	return agentUpdateLimiter(nodeID, sp.ID, speedToLimitRate(sp.Speed))
+	return agentUpdateLimiter(nodeID, eff.LimiterName, speedToLimitRate(eff.SpeedMbps))
 }
 
 // ownForward 查询转发；普通用户只能操作自己的转发
@@ -136,42 +140,42 @@ func forwardList(c *Ctx) any {
 	return ok(out)
 }
 
-// checkPermission 普通用户创建/修改转发前的权限与配额检查，返回限速器 ID 和用户隧道
-func checkPermission(a actor, tunnel *Tunnel, excludeForwardID int64) (limiter *int64, ut *UserTunnel, errMsg string) {
+// checkPermission 普通用户创建/修改转发前的权限与配额检查，返回用户隧道
+func checkPermission(a actor, tunnel *Tunnel, excludeForwardID int64) (ut *UserTunnel, errMsg string) {
 	if a.roleID == 0 {
-		return nil, nil, ""
+		return nil, ""
 	}
 	u := getUser(a.userID)
 	if u == nil {
-		return nil, nil, "用户不存在"
+		return nil, "用户不存在"
 	}
 	now := nowMs()
 	if u.ExpTime <= now {
-		return nil, nil, "当前账号已到期"
+		return nil, "当前账号已到期"
 	}
 	ut = getUserTunnel(a.userID, tunnel.ID)
 	if ut == nil {
-		return nil, nil, "你没有该隧道权限"
+		return nil, "你没有该隧道权限"
 	}
 	if ut.Status != 1 {
-		return nil, nil, "隧道被禁用"
+		return nil, "隧道被禁用"
 	}
 	if ut.ExpTime <= now {
-		return nil, nil, "该隧道权限已到期"
+		return nil, "该隧道权限已到期"
 	}
 	if u.Flow <= 0 {
-		return nil, nil, "用户总流量已用完"
+		return nil, "用户总流量已用完"
 	}
 	if ut.Flow <= 0 {
-		return nil, nil, "该隧道流量已用完"
+		return nil, "该隧道流量已用完"
 	}
 	if n := countOf("SELECT COUNT(*) FROM forward WHERE user_id = ? AND id != ?", a.userID, excludeForwardID); n >= u.Num {
-		return nil, nil, fmt.Sprintf("用户总转发数量已达上限，当前限制：%d个", u.Num)
+		return nil, fmt.Sprintf("用户总转发数量已达上限，当前限制：%d个", u.Num)
 	}
 	if n := countOf("SELECT COUNT(*) FROM forward WHERE user_id = ? AND tunnel_id = ? AND id != ?", a.userID, tunnel.ID, excludeForwardID); n >= ut.Num {
-		return nil, nil, fmt.Sprintf("该隧道转发数量已达上限，当前限制：%d个", ut.Num)
+		return nil, fmt.Sprintf("该隧道转发数量已达上限，当前限制：%d个", ut.Num)
 	}
-	return ut.SpeedID, ut, ""
+	return ut, ""
 }
 
 // availablePorts 节点上可用于转发的端口
@@ -278,9 +282,14 @@ func forwardCreate(c *Ctx) any {
 	if tunnel.Status != 1 {
 		return fail("隧道已禁用，无法创建转发")
 	}
-	limiter, ut, msg := checkPermission(a, tunnel, 0)
+	ut, msg := checkPermission(a, tunnel, 0)
 	if msg != "" {
 		return fail(msg)
+	}
+	effLimit := effectiveLimitFor(a.userID, tunnel.ID)
+	limiterName := ""
+	if effLimit != nil {
+		limiterName = effLimit.LimiterName
 	}
 	chains := entryChains(tunnel.ID)
 	if len(chains) == 0 {
@@ -312,7 +321,7 @@ func forwardCreate(c *Ctx) any {
 	for _, ct := range chains {
 		node := nodes[ct.NodeID]
 		mustExec("INSERT INTO forward_port (forward_id, node_id, port) VALUES (?, ?, ?)", id, node.ID, ct.port())
-		if lr := ensureNodeLimiter(node.ID, limiter); lr != nil && !lr.ok() {
+		if lr := ensureEffectiveNodeLimiter(node.ID, effLimit); lr != nil && !lr.ok() {
 			for _, n := range okNodes {
 				agentDeleteService(n, forwardServiceNames(name))
 			}
@@ -320,7 +329,7 @@ func forwardCreate(c *Ctx) any {
 			mustExec("DELETE FROM forward WHERE id = ?", id)
 			return fail(lr.Msg)
 		}
-		r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+		r := agentAddOrUpdateService(name, limiterName, node, f, ct.port(), tunnel, "AddService", entryRetries)
 		if !r.ok() {
 			// 回滚：删除已下发到节点的服务和数据库记录
 			for _, n := range okNodes {
@@ -398,7 +407,7 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 	if tunnelChanged && tunnel.Status != 1 {
 		return "目标隧道已禁用，无法切换"
 	}
-	if _, _, msg := checkPermission(a, tunnel, f.ID); msg != "" {
+	if _, msg := checkPermission(a, tunnel, f.ID); msg != "" {
 		return msg
 	}
 	ut := getUserTunnel(f.UserID, tunnel.ID)
@@ -411,9 +420,10 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 			return "该转发所属用户没有目标隧道权限，请先在用户管理中分配隧道"
 		}
 	}
-	var limiter *int64
-	if ut != nil {
-		limiter = ut.SpeedID // 限速取转发所属用户的隧道权限
+	effLimit := effectiveLimitFor(f.UserID, tunnel.ID)
+	limiterName := ""
+	if effLimit != nil {
+		limiterName = effLimit.LimiterName
 	}
 	name := serviceName(f.ID, f.UserID, ut)
 	chains := entryChains(tunnel.ID)
@@ -487,12 +497,12 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 
 		for _, ct := range chains {
 			node := nodes[ct.NodeID]
-			if lr := ensureNodeLimiter(node.ID, limiter); lr != nil && !lr.ok() {
+			if lr := ensureEffectiveNodeLimiter(node.ID, effLimit); lr != nil && !lr.ok() {
 				return lr.Msg
 			}
-			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
+			r := agentAddOrUpdateService(name, limiterName, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
 			if strings.Contains(r.Msg, "not found") {
-				r = agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+				r = agentAddOrUpdateService(name, limiterName, node, f, ct.port(), tunnel, "AddService", entryRetries)
 			}
 			if !r.ok() {
 				return r.Msg
@@ -515,9 +525,10 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 	oldTunnel := getTunnel(oldTunnelID)
 	oldUt := getUserTunnel(f.UserID, oldTunnelID)
 	oldSvcName := serviceName(f.ID, f.UserID, oldUt)
-	var oldLimiter *int64
-	if oldUt != nil {
-		oldLimiter = oldUt.SpeedID
+	oldEffLimit := effectiveLimitFor(f.UserID, oldTunnelID)
+	oldLimiterName := ""
+	if oldEffLimit != nil {
+		oldLimiterName = oldEffLimit.LimiterName
 	}
 	oldEntryRetries := tunnelEntryRetries(oldTunnel)
 
@@ -575,7 +586,8 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 				if item.replacedDiffSvc {
 					method = "AddService"
 				}
-				r := agentAddOrUpdateService(oldSvcName, oldLimiter, item.node, &oldForward, item.oldPort, oldTunnel, method, oldEntryRetries)
+				ensureEffectiveNodeLimiter(item.node.ID, oldEffLimit)
+				r := agentAddOrUpdateService(oldSvcName, oldLimiterName, item.node, &oldForward, item.oldPort, oldTunnel, method, oldEntryRetries)
 				if r.ok() && wasPaused {
 					agentPauseResume(item.node.ID, oldSvcName, "PauseService")
 				}
@@ -591,13 +603,13 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 		if fp := byNode[node.ID]; fp != nil {
 			oldPort = fp.Port
 		}
-		if lr := ensureNodeLimiter(node.ID, limiter); lr != nil && !lr.ok() {
+		if lr := ensureEffectiveNodeLimiter(node.ID, effLimit); lr != nil && !lr.ok() {
 			rollbackMigration()
 			return lr.Msg
 		}
 		if isShared && !sameSvc {
 			agentDeleteService(node.ID, forwardServiceNames(oldSvcName))
-			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+			r := agentAddOrUpdateService(name, limiterName, node, f, ct.port(), tunnel, "AddService", entryRetries)
 			if !r.ok() {
 				touchedSharedNodes = append(touchedSharedNodes, touchedShared{node: node, oldPort: oldPort, replacedDiffSvc: true})
 				rollbackMigration()
@@ -605,9 +617,9 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 			}
 			touchedSharedNodes = append(touchedSharedNodes, touchedShared{node: node, oldPort: oldPort, replacedDiffSvc: true})
 		} else if isShared && sameSvc {
-			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
+			r := agentAddOrUpdateService(name, limiterName, node, f, ct.port(), tunnel, "UpdateService", entryRetries)
 			if strings.Contains(r.Msg, "not found") {
-				r = agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+				r = agentAddOrUpdateService(name, limiterName, node, f, ct.port(), tunnel, "AddService", entryRetries)
 			}
 			if !r.ok() {
 				rollbackMigration()
@@ -615,7 +627,7 @@ func applyForwardUpdate(f *Forward, a actor, inPort *int64, targetTunnelID *int6
 			}
 			touchedSharedNodes = append(touchedSharedNodes, touchedShared{node: node, oldPort: oldPort, replacedDiffSvc: false})
 		} else {
-			r := agentAddOrUpdateService(name, limiter, node, f, ct.port(), tunnel, "AddService", entryRetries)
+			r := agentAddOrUpdateService(name, limiterName, node, f, ct.port(), tunnel, "AddService", entryRetries)
 			if !r.ok() {
 				rollbackMigration()
 				return r.Msg
@@ -904,110 +916,198 @@ func forwardUpdateOrder(c *Ctx) any {
 	return ok()
 }
 
-// ---------- 限速规则 ----------
+// ---------- 隧道限速管理（每条隧道默认 1 张限速卡片，按用户配置 1 Mbps 整数粒度限速与北京时间定时取消） ----------
 
-func speedCreate(c *Ctx) any {
-	var d struct {
-		Name       Str `json:"name"`
-		Speed      Num `json:"speed"`
-		TunnelID   Num `json:"tunnelId"`
-		TunnelName Str `json:"tunnelName"`
-	}
-	c.bind(&d)
-	notBlank(d.Name, "限速规则名称不能为空")
-	notNull(d.Speed, "速度限制不能为空")
-	minVal(d.Speed, 1, "速度限制必须大于0")
-	notNull(d.TunnelID, "隧道ID不能为空")
-	notBlank(d.TunnelName, "隧道名称不能为空")
-	if getTunnel(d.TunnelID.Int()) == nil {
-		return fail("隧道不存在")
-	}
-	now := nowMs()
-	res := mustExec("INSERT INTO speed_limit (name, speed, tunnel_id, tunnel_name, created_time, updated_time, status) VALUES (?, ?, ?, ?, ?, ?, 1)",
-		d.Name.V, d.Speed.Int(), d.TunnelID.Int(), d.TunnelName.V, now, now)
-	id, _ := res.LastInsertId()
-	rate := speedToLimitRate(d.Speed.Int())
-	var okNodes []int64
-	for _, nodeID := range tunnelNodeIDs(d.TunnelID.Int()) {
-		if !nodeOnline(nodeID) {
+func collectEntryNodesForTunnels(tunnelIDs []int64) []int64 {
+	seen := map[int64]bool{}
+	var ids []int64
+	for _, tid := range tunnelIDs {
+		if tid <= 0 {
 			continue
 		}
-		r := agentAddLimiter(nodeID, id, rate)
-		if !r.ok() {
-			mustExec("DELETE FROM speed_limit WHERE id = ?", id)
-			for _, n := range okNodes {
-				agentDeleteLimiter(n, id)
+		for _, ct := range entryChains(tid) {
+			if !seen[ct.NodeID] && getNode(ct.NodeID) != nil {
+				seen[ct.NodeID] = true
+				ids = append(ids, ct.NodeID)
 			}
-			return fail(r.Msg)
-		}
-		okNodes = append(okNodes, nodeID)
-	}
-	return ok()
-}
-
-// tunnelNodeIDs 隧道涉及的所有（仍存在的）节点
-func tunnelNodeIDs(tunnelID int64) []int64 {
-	var ids []int64
-	for _, ct := range listChains("WHERE tunnel_id = ? ORDER BY id", tunnelID) {
-		if getNode(ct.NodeID) != nil {
-			ids = append(ids, ct.NodeID)
 		}
 	}
 	return ids
 }
 
-func speedList(c *Ctx) any {
-	list, err := queryList(scanSpeed, "SELECT "+speedCols+" FROM speed_limit")
-	must(err)
-	return ok(list)
+// cleanupExpiredTunnelSpeedRules 自动移除已到期的隧道限速条目，并将最新限速同步到入口节点
+func cleanupExpiredTunnelSpeedRules() int {
+	now := nowMs()
+	if countOf("SELECT COUNT(*) FROM tunnel_speed_rule WHERE expire_time > 0 AND expire_time <= ?", now) == 0 {
+		return 0
+	}
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+
+	due := listTunnelSpeedRules("WHERE expire_time > 0 AND expire_time <= ?", now)
+	if len(due) == 0 {
+		return 0
+	}
+	tunnelSet := map[int64]bool{}
+	var tids []int64
+	for _, r := range due {
+		if !tunnelSet[r.TunnelID] {
+			tunnelSet[r.TunnelID] = true
+			tids = append(tids, r.TunnelID)
+		}
+	}
+	affectedNodes := collectEntryNodesForTunnels(tids)
+	// speedNowMs=0 让 before 快照包含刚刚到期的规则，确保 pushChanges 精确下发移除/回退指令
+	before := desiredStatesWithOptions(affectedNodes, nil, 0)
+	mustExec("DELETE FROM tunnel_speed_rule WHERE expire_time > 0 AND expire_time <= ?", now)
+	after := desiredStatesWithOptions(affectedNodes, nil, now)
+	if errs := pushChanges(before, after); len(errs) > 0 {
+		log.Printf("隧道限速到期自动移除后节点同步失败: %s", strings.Join(errs, "；"))
+	}
+	return len(due)
 }
 
-func speedUpdate(c *Ctx) any {
+func speedUsers(c *Ctx) any {
+	users, err := queryList(scanUser, "SELECT "+userCols+" FROM user ORDER BY role_id ASC, id ASC")
+	must(err)
+	out := make([]map[string]any, 0, len(users))
+	for _, u := range users {
+		out = append(out, map[string]any{
+			"id":         u.ID,
+			"user":       u.User,
+			"roleId":     u.RoleID,
+			"speedLimit": u.SpeedLimit,
+			"status":     u.Status,
+			"expTime":    u.ExpTime,
+		})
+	}
+	return ok(out)
+}
+
+func speedList(c *Ctx) any {
+	cleanupExpiredTunnelSpeedRules()
+	tunnels, err := queryList(scanTunnel, "SELECT "+tunnelCols+" FROM tunnel ORDER BY id ASC")
+	must(err)
+	users, err := queryList(scanUser, "SELECT "+userCols+" FROM user ORDER BY role_id ASC, id ASC")
+	must(err)
+	usersByID := map[int64]*User{}
+	for _, u := range users {
+		usersByID[u.ID] = u
+	}
+	rulesByTunnel := map[int64][]*TunnelSpeedRule{}
+	for _, r := range listTunnelSpeedRules("ORDER BY id ASC") {
+		rulesByTunnel[r.TunnelID] = append(rulesByTunnel[r.TunnelID], r)
+	}
+
+	cards := make([]map[string]any, 0, len(tunnels))
+	for _, t := range tunnels {
+		rulesOut := []map[string]any{}
+		for _, r := range rulesByTunnel[t.ID] {
+			u := usersByID[r.UserID]
+			if u == nil {
+				continue
+			}
+			var userGlobalSpeed int64
+			if u.RoleID != 0 && u.SpeedLimit > 0 {
+				userGlobalSpeed = u.SpeedLimit
+			}
+			effectiveSpeed := r.Speed
+			if userGlobalSpeed > 0 && userGlobalSpeed < effectiveSpeed {
+				effectiveSpeed = userGlobalSpeed
+			}
+			rulesOut = append(rulesOut, map[string]any{
+				"id":              r.ID,
+				"tunnelId":        r.TunnelID,
+				"userId":          r.UserID,
+				"userName":        u.User,
+				"roleId":          u.RoleID,
+				"userGlobalSpeed": userGlobalSpeed,
+				"speed":           r.Speed,
+				"effectiveSpeed":  effectiveSpeed,
+				"cappedByGlobal":  userGlobalSpeed > 0 && r.Speed > userGlobalSpeed,
+				"expireTime":      r.ExpireTime,
+			})
+		}
+		cards = append(cards, map[string]any{
+			"tunnelId":     t.ID,
+			"tunnelName":   t.Name,
+			"tunnelType":   t.Type,
+			"tunnelStatus": t.Status,
+			"rules":        rulesOut,
+		})
+	}
+	return ok(cards)
+}
+
+func tunnelSpeedSave(c *Ctx) any {
 	var d struct {
-		ID    Num `json:"id"`
-		Name  Str `json:"name"`
-		Speed Num `json:"speed"`
+		TunnelID Num `json:"tunnelId"`
+		Rules    []struct {
+			UserID     Num `json:"userId"`
+			Speed      Num `json:"speed"`
+			ExpireTime Num `json:"expireTime"`
+		} `json:"rules"`
 	}
 	c.bind(&d)
-	notNull(d.ID, "ID不能为空")
-	notBlank(d.Name, "限速规则名称不能为空")
-	notNull(d.Speed, "速度限制不能为空")
-	minVal(d.Speed, 1, "速度限制必须大于0")
-	l := getSpeedLimit(d.ID.Int())
-	if l == nil {
-		return fail("限速不存在")
-	}
-	rate := speedToLimitRate(d.Speed.Int())
-	for _, nodeID := range tunnelNodeIDs(l.TunnelID) {
-		if !nodeOnline(nodeID) {
-			continue
-		}
-		if r := agentUpdateLimiter(nodeID, l.ID, rate); !r.ok() {
-			return fail(r.Msg)
-		}
-	}
-	mustExec("UPDATE speed_limit SET name = ?, speed = ?, updated_time = ? WHERE id = ?", d.Name.V, d.Speed.Int(), nowMs(), l.ID)
-	return ok()
-}
+	notNull(d.TunnelID, "隧道ID不能为空")
+	tunnelID := d.TunnelID.Int()
 
-func speedDelete(c *Ctx) any {
-	id := c.params().int("id")
-	l := getSpeedLimit(id)
-	if l == nil {
-		return fail("限速规则不存在")
+	now := nowMs()
+	type parsedRule struct {
+		userID     int64
+		speed      int64
+		expireTime int64
 	}
-	if countOf("SELECT COUNT(*) FROM user_tunnel WHERE speed_id = ?", id) != 0 {
-		return fail("该限速规则还有用户在使用 请先取消分配")
-	}
-	for _, nodeID := range tunnelNodeIDs(l.TunnelID) {
-		if !nodeOnline(nodeID) {
-			continue
+	parsed := make([]parsedRule, 0, len(d.Rules))
+	seenUsers := map[int64]bool{}
+	for _, item := range d.Rules {
+		notNull(item.UserID, "用户不能为空")
+		notNull(item.Speed, "限速值不能为空")
+		uid := item.UserID.Int()
+		if seenUsers[uid] {
+			return fail("同一隧道内同一用户只能设置一条限速规则")
 		}
-		if r := agentDeleteLimiter(nodeID, id); !r.ok() {
-			return fail(r.Msg)
+		if getUser(uid) == nil {
+			return fail(fmt.Sprintf("用户(ID:%d)不存在", uid))
 		}
+		rounded := math.Round(item.Speed.V)
+		if math.IsNaN(item.Speed.V) || math.IsInf(item.Speed.V, 0) || math.Abs(item.Speed.V-rounded) > 1e-9 || rounded < 1 {
+			return fail("限速值必须为 ≥1 的整数（单位 Mbps）")
+		}
+		if rounded > 100000 {
+			return fail("限速值不能超过 100000 Mbps")
+		}
+		var exp int64
+		if item.ExpireTime.Valid && item.ExpireTime.Int() > 0 {
+			exp = item.ExpireTime.Int()
+			if exp <= now {
+				return fail("到期时间必须晚于当前北京时间")
+			}
+		}
+		seenUsers[uid] = true
+		parsed = append(parsed, parsedRule{userID: uid, speed: int64(rounded), expireTime: exp})
 	}
-	mustExec("DELETE FROM speed_limit WHERE id = ?", id)
+
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+
+	if getTunnel(tunnelID) == nil {
+		return fail("隧道不存在")
+	}
+	affectedNodes := collectEntryNodesForTunnels([]int64{tunnelID})
+	before := desiredStatesWithOptions(affectedNodes, nil, 0)
+
+	mustExec("DELETE FROM tunnel_speed_rule WHERE tunnel_id = ?", tunnelID)
+	saveNow := nowMs()
+	for _, r := range parsed {
+		mustExec(`INSERT INTO tunnel_speed_rule (tunnel_id, user_id, speed, expire_time, created_time, updated_time)
+			VALUES (?, ?, ?, ?, ?, ?)`, tunnelID, r.userID, r.speed, r.expireTime, saveNow, saveNow)
+	}
+
+	after := desiredStatesWithOptions(affectedNodes, nil, saveNow)
+	if errs := pushChanges(before, after); len(errs) > 0 {
+		return fail("隧道限速已保存，但部分节点同步失败（重连后自动恢复）：" + strings.Join(errs, "；"))
+	}
 	return ok()
 }
 

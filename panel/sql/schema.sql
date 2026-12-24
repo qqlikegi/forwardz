@@ -98,6 +98,7 @@ CREATE TABLE IF NOT EXISTS user (
   out_flow INTEGER NOT NULL DEFAULT 0,
   flow_reset_time INTEGER NOT NULL,
   num INTEGER NOT NULL,
+  speed_limit INTEGER NOT NULL DEFAULT 0,
   created_time INTEGER NOT NULL,
   updated_time INTEGER,
   status INTEGER NOT NULL
@@ -166,3 +167,16 @@ CREATE TABLE IF NOT EXISTS latency_bucket (
   bucket_ms INTEGER PRIMARY KEY,
   data TEXT NOT NULL
 );
+
+-- 隧道按用户限速规则（每条隧道默认对应 1 张限速卡片，支持含管理员在内的全用户 1 Mbps 整数粒度限速与北京时间定时到期）
+CREATE TABLE IF NOT EXISTS tunnel_speed_rule (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  tunnel_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  speed INTEGER NOT NULL,
+  expire_time INTEGER NOT NULL DEFAULT 0,
+  created_time INTEGER NOT NULL,
+  updated_time INTEGER NOT NULL,
+  UNIQUE(tunnel_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_tunnel_speed_rule_expire ON tunnel_speed_rule (expire_time);

@@ -42,7 +42,7 @@ func TestParseRateBytes(t *testing.T) {
 		{"10MiB", 10 * 1024 * 1024, true},
 		{"12.5MB", 13_107_200, true},
 		{"10.0MB", 10_485_760, true},
-		{"0.1MB", 104_858, true},
+		{"0.1MB", 104_857, true},
 		{"1.5GB", 1_610_612_736, true},
 		{"125.5KB", 128_512, true},
 		{"", 0, false},

@@ -180,10 +180,11 @@ func startTasks() {
 			runTask("延迟自动探测", func() { runScheduledLatencyProbe(false) })
 		}
 	}()
-	// 每 15 秒检查定时暂停到期的节点并自动恢复，同时巡检策略 DNS 活跃入口健康状态
+	// 每 15 秒检查定时暂停到期的节点、到期的隧道限速并自动清理，同时巡检策略 DNS 活跃入口健康状态
 	go func() {
 		for range time.Tick(15 * time.Second) {
 			runTask("节点定时恢复", func() { resumeDuePausedNodes() })
+			runTask("隧道限速到期清理", func() { cleanupExpiredTunnelSpeedRules() })
 			runTask("策略DNS健康检查", func() { dnsEngine.checkHealthAndFailover(0) })
 		}
 	}()

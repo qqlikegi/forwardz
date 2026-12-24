@@ -33,7 +33,6 @@ import {
   UserTunnel, 
   UserTunnelForm, 
   Tunnel, 
-  SpeedLimit, 
   Pagination as PaginationType 
 } from '@/types';
 import {
@@ -46,7 +45,6 @@ import {
   getUserTunnelList,
   removeUserTunnel,
   updateUserTunnel,
-  getSpeedLimitList,
   resetUserFlow
 } from '@/api';
 import { EditIcon, DeleteIcon, UserIcon, SettingsIcon } from '@/components/icons';
@@ -132,7 +130,8 @@ export default function UserPage() {
     flow: 100,
     num: 10,
     expTime: null,
-    flowResetTime: 0
+    flowResetTime: 0,
+    speedLimit: 0
   });
   const [userFormLoading, setUserFormLoading] = useState(false);
 
@@ -148,8 +147,7 @@ export default function UserPage() {
     flow: 100,
     num: 10,
     expTime: null,
-    flowResetTime: 0,
-    speedId: null
+    flowResetTime: 0
   });
   const [assignLoading, setAssignLoading] = useState(false);
 
@@ -178,13 +176,11 @@ export default function UserPage() {
 
   // 其他数据
   const [tunnels, setTunnels] = useState<Tunnel[]>([]);
-  const [speedLimits, setSpeedLimits] = useState<SpeedLimit[]>([]);
 
   // 生命周期
   useEffect(() => {
     loadUsers();
     loadTunnels();
-    loadSpeedLimits();
   }, [pagination.current, pagination.size]);
 
   // 数据加载函数
@@ -221,17 +217,6 @@ export default function UserPage() {
     }
   };
 
-  const loadSpeedLimits = async () => {
-    try {
-      const response = await getSpeedLimitList();
-      if (response.code === 0) {
-        setSpeedLimits(response.data || []);
-      }
-    } catch (error) {
-      console.error('获取限速规则列表失败:', error);
-    }
-  };
-
   const loadUserTunnels = async (userId: number) => {
     setTunnelListLoading(true);
     try {
@@ -261,7 +246,8 @@ export default function UserPage() {
       flow: 100,
       num: 10,
       expTime: null,
-      flowResetTime: 0
+      flowResetTime: 0,
+      speedLimit: 0
     });
     onUserModalOpen();
   };
@@ -278,7 +264,8 @@ export default function UserPage() {
       flow: user.flow,
       num: user.num,
       expTime: user.expTime ? new Date(user.expTime) : null,
-      flowResetTime: user.flowResetTime ?? 0
+      flowResetTime: user.flowResetTime ?? 0,
+      speedLimit: user.speedLimit ?? 0
     });
     onUserModalOpen();
   };
@@ -316,6 +303,7 @@ export default function UserPage() {
     try {
       const submitData: any = {
         ...userForm,
+        speedLimit: Math.max(0, Math.round(userForm.speedLimit || 0)),
         expTime: userForm.expTime.getTime(),
         ...(isEdit ? { syncTunnelExpTime } : {}),
       };
@@ -369,8 +357,7 @@ export default function UserPage() {
       flow: 100,
       num: 10,
       expTime: null,
-      flowResetTime: 0,
-      speedId: null
+      flowResetTime: 0
     });
     onTunnelModalOpen();
     loadUserTunnels(user.id);
@@ -390,8 +377,7 @@ export default function UserPage() {
         flow: tunnelForm.flow,
         num: tunnelForm.num,
         expTime: tunnelForm.expTime.getTime(),
-        flowResetTime: tunnelForm.flowResetTime,
-        speedId: tunnelForm.speedId
+        flowResetTime: tunnelForm.flowResetTime
       });
 
       if (response.code === 0) {
@@ -401,8 +387,7 @@ export default function UserPage() {
           flow: 100,
           num: 10,
           expTime: null,
-          flowResetTime: 0,
-          speedId: null
+          flowResetTime: 0
         });
         loadUserTunnels(currentUser.id);
       } else {
@@ -434,7 +419,6 @@ export default function UserPage() {
         num: editTunnelForm.num,
         expTime: editTunnelForm.expTime,
         flowResetTime: editTunnelForm.flowResetTime,
-        speedId: editTunnelForm.speedId,
         status: editTunnelForm.status
       });
 
@@ -548,14 +532,6 @@ export default function UserPage() {
     tunnel => !userTunnels.some(ut => ut.tunnelId === tunnel.id)
   );
 
-  const availableSpeedLimits = speedLimits.filter(
-    speedLimit => speedLimit.tunnelId === tunnelForm.tunnelId
-  );
-
-  const editAvailableSpeedLimits = speedLimits.filter(
-    speedLimit => speedLimit.tunnelId === editTunnelForm?.tunnelId
-  );
-
   return (
     <div className="px-3 lg:px-6 py-3 lg:py-4 space-y-4">
       {/* 紧凑工作栏：用户筛选 + 新增用户 */}
@@ -656,6 +632,12 @@ export default function UserPage() {
 
                     {/* 其他信息 */}
                     <div className="space-y-1.5 pt-2 border-t border-divider">
+                      <div className="flex justify-between text-sm">
+                        <span className="text-default-600">全局限速</span>
+                        <span className="font-medium text-xs">
+                          {user.speedLimit && user.speedLimit > 0 ? `${user.speedLimit} Mbps` : '不限速'}
+                        </span>
+                      </div>
                       <div className="flex justify-between text-sm">
                         <span className="text-default-600">转发数量</span>
                         <span className="font-medium text-xs">{user.num}</span>
@@ -827,6 +809,16 @@ export default function UserPage() {
                 className="cursor-pointer"
                 description={isEdit ? "修改到期时间后保存时将弹窗询问是否同步至隧道" : undefined}
               />
+              <NumberInput
+                label="全局限速上限 (Mbps)"
+                value={userForm.speedLimit}
+                onValueChange={(value) => setUserForm(prev => ({ ...prev, speedLimit: value }))}
+                min={0}
+                max={100000}
+                endContent={<span className="text-default-400 text-xs">Mbps</span>}
+                description="0 表示不限速；作为主限速上限，任何隧道限速不会超过此值"
+                className="md:col-span-2"
+              />
             </div>
             
             <RadioGroup
@@ -847,7 +839,11 @@ export default function UserPage() {
               color="primary"
               onPress={handleSubmitUser}
               isLoading={userFormLoading}
-              isDisabled={!isValidNumber(userForm.flow, 1, 999999) || !isValidNumber(userForm.num, 1, 99999)}
+              isDisabled={
+                !isValidNumber(userForm.flow, 1, 999999) ||
+                !isValidNumber(userForm.num, 1, 99999) ||
+                !isValidNumber(userForm.speedLimit, 0, 100000)
+              }
             >
               确定
             </Button>
@@ -942,7 +938,7 @@ export default function UserPage() {
                       selectedKeys={tunnelForm.tunnelId ? [tunnelForm.tunnelId.toString()] : []}
                       onSelectionChange={(keys) => {
                         const value = Array.from(keys)[0] as string;
-                        setTunnelForm(prev => ({ ...prev, tunnelId: Number(value) || null, speedId: null }));
+                        setTunnelForm(prev => ({ ...prev, tunnelId: Number(value) || null }));
                       }}
                     >
                       {availableTunnels.map(tunnel => (
@@ -950,25 +946,6 @@ export default function UserPage() {
                           {tunnel.name}
                         </SelectItem>
                       ))}
-                    </Select>
-                    
-                    <Select
-                      label="限速规则"
-                      selectedKeys={tunnelForm.speedId ? [tunnelForm.speedId.toString()] : ["null"]}
-                      onSelectionChange={(keys) => {
-                        const value = Array.from(keys)[0] as string;
-                        setTunnelForm(prev => ({ ...prev, speedId: value === "null" ? null : Number(value) }));
-                      }}
-                      isDisabled={!tunnelForm.tunnelId}
-                    >
-                      {[
-                        <SelectItem key="null" textValue="不限速">不限速</SelectItem>,
-                        ...availableSpeedLimits.map(speedLimit => (
-                          <SelectItem key={speedLimit.id.toString()} textValue={speedLimit.name}>
-                            {speedLimit.name}
-                          </SelectItem>
-                        ))
-                      ]}
                     </Select>
                     
                     <NumberInput
@@ -1049,7 +1026,7 @@ export default function UserPage() {
                     <TableColumn>流量统计</TableColumn>
                     <TableColumn>转发数量</TableColumn>
                     <TableColumn>状态</TableColumn>
-                    <TableColumn>限速规则</TableColumn>
+                    <TableColumn>生效限速</TableColumn>
                     <TableColumn>重置时间</TableColumn>
                     <TableColumn>到期时间</TableColumn>
                     <TableColumn>操作</TableColumn>
@@ -1180,24 +1157,6 @@ export default function UserPage() {
                     min={1}
                     max={99999}
                   />
-                  
-                  <Select
-                    label="限速规则"
-                    selectedKeys={editTunnelForm.speedId ? [editTunnelForm.speedId.toString()] : ['null']}
-                    onSelectionChange={(keys) => {
-                      const value = Array.from(keys)[0] as string;
-                      setEditTunnelForm(prev => prev ? { ...prev, speedId: value === 'null' ? null : Number(value) } : null);
-                    }}
-                  >
-                    {[
-                      <SelectItem key="null" textValue="不限速">不限速</SelectItem>,
-                      ...editAvailableSpeedLimits.map(speedLimit => (
-                        <SelectItem key={speedLimit.id.toString()} textValue={speedLimit.name}>
-                          {speedLimit.name}
-                        </SelectItem>
-                      ))
-                    ]}
-                  </Select>
                   
                   <Select
                     label="流量重置日期"

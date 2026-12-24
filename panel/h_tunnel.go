@@ -359,6 +359,7 @@ func deleteTunnelInternal(id int64) {
 	}
 	mustExec("DELETE FROM forward WHERE tunnel_id = ?", id)
 	mustExec("DELETE FROM user_tunnel WHERE tunnel_id = ?", id)
+	mustExec("DELETE FROM tunnel_speed_rule WHERE tunnel_id = ?", id)
 	mustExec("DELETE FROM tunnel_latency WHERE tunnel_id = ?", id)
 	purgeLatencyKey(fmt.Sprintf("t:%d", id))
 	cleanupTunnelDNSPolicyOnDelete(id)
@@ -610,19 +611,31 @@ func userTunnelList(c *Ctx) any {
 	if !d.UserID.Valid {
 		panic(validErr("不能为null"))
 	}
+	uid := d.UserID.Int()
+	targetUser := getUser(uid)
+	speedRules := listTunnelSpeedRules("WHERE user_id = ? ORDER BY id ASC", uid)
+	now := nowMs()
 	rows, err := db.Query(`SELECT ut.id, ut.user_id, ut.tunnel_id, ut.flow, ut.in_flow, ut.out_flow, ut.num, ut.flow_reset_time, ut.exp_time,
-			ut.speed_id, ut.status, t.name, t.flow, sl.name, sl.speed
-		FROM user_tunnel ut LEFT JOIN tunnel t ON ut.tunnel_id = t.id LEFT JOIN speed_limit sl ON ut.speed_id = sl.id
-		WHERE ut.user_id = ? ORDER BY ut.id`, d.UserID.Int())
+			ut.speed_id, ut.status, t.name, t.flow
+		FROM user_tunnel ut LEFT JOIN tunnel t ON ut.tunnel_id = t.id
+		WHERE ut.user_id = ? ORDER BY ut.id`, uid)
 	must(err)
 	defer rows.Close()
 	list := []map[string]any{}
 	for rows.Next() {
 		var id, userID, tunnelID, flow, inFlow, outFlow, num, resetTime, expTime, status int64
-		var speedID, tunnelFlow, speed *int64
-		var tunnelName, speedName *string
-		if err := rows.Scan(&id, &userID, &tunnelID, &flow, &inFlow, &outFlow, &num, &resetTime, &expTime, &speedID, &status, &tunnelName, &tunnelFlow, &speedName, &speed); err != nil {
+		var speedID, tunnelFlow *int64
+		var tunnelName *string
+		if err := rows.Scan(&id, &userID, &tunnelID, &flow, &inFlow, &outFlow, &num, &resetTime, &expTime, &speedID, &status, &tunnelName, &tunnelFlow); err != nil {
 			must(err)
+		}
+		var speed *int64
+		var speedName *string
+		if eff := resolveEffectiveSpeedLimit(uid, targetUser, tunnelID, speedRules, now); eff != nil {
+			v := eff.SpeedMbps
+			s := fmt.Sprintf("%d Mbps", v)
+			speed = &v
+			speedName = &s
 		}
 		list = append(list, map[string]any{
 			"id": id, "userId": userID, "tunnelId": tunnelID, "flow": flow, "num": num, "flowResetTime": resetTime,
@@ -663,34 +676,7 @@ func userTunnelUpdate(c *Ctx) any {
 	if ut == nil {
 		return fail("隧道不存在")
 	}
-	newSpeed := d.SpeedID.Ptr()
-	speedChanged := (ut.SpeedID == nil) != (newSpeed == nil) || (ut.SpeedID != nil && newSpeed != nil && *ut.SpeedID != *newSpeed)
-	mustExec("UPDATE user_tunnel SET flow = ?, num = ?, flow_reset_time = ?, exp_time = ?, status = ?, speed_id = ? WHERE id = ?",
-		d.Flow.Int(), d.Num.Int(), d.FlowResetTime.Int(), d.ExpTime.Int(), d.Status.Int(), newSpeed, ut.ID)
-	if !speedChanged {
-		// 即使限速 ID 未变，若已绑定限速则顺带对在线入口节点自愈刷新限速器配置（零断流）
-		if newSpeed != nil {
-			if sp := getSpeedLimit(*newSpeed); sp != nil {
-				rate := speedToLimitRate(sp.Speed)
-				for _, ct := range entryChains(ut.TunnelID) {
-					if !nodeOnline(ct.NodeID) {
-						continue
-					}
-					agentUpdateLimiter(ct.NodeID, sp.ID, rate)
-				}
-			}
-		}
-		return ok()
-	}
-	// 把新的限速规则同步到该用户在此隧道下的所有转发（端口与暂停状态保持不变）
-	var failed []string
-	for _, f := range listForwards("WHERE user_id = ? AND tunnel_id = ?", ut.UserID, ut.TunnelID) {
-		if msg := syncForward(f, nil); msg != "" {
-			failed = append(failed, f.Name+"："+msg)
-		}
-	}
-	if len(failed) > 0 {
-		return fail("权限已保存，但以下转发的限速同步失败：" + strings.Join(failed, "；"))
-	}
+	mustExec("UPDATE user_tunnel SET flow = ?, num = ?, flow_reset_time = ?, exp_time = ?, status = ? WHERE id = ?",
+		d.Flow.Int(), d.Num.Int(), d.FlowResetTime.Int(), d.ExpTime.Int(), d.Status.Int(), ut.ID)
 	return ok()
 }
