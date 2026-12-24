@@ -503,8 +503,8 @@ func (h *Hub) onClose(c *wsConn) {
 }
 
 func (h *Hub) onMessage(c *wsConn, raw []byte) {
-	// 0. 兼容 CF 协议标准：明文 ping -> 明文 pong 节能保活
-	if c.isNode && bytes.Equal(bytes.TrimSpace(raw), []byte("ping")) {
+	// 0. 兼容 CF 协议标准：节点与管理端明文 ping -> 明文 pong 保活
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("ping")) {
 		_ = c.sendPlain([]byte("pong"))
 		return
 	}
@@ -583,12 +583,23 @@ func (h *Hub) onMessage(c *wsConn, raw []byte) {
 		}
 	}
 
-	if bytes.Contains(payload, []byte("memory_usage")) {
+	if c.isNode && bytes.Contains(payload, []byte("memory_usage")) {
 		if snap := h.recordTelemetryFrame(c.id, payload); snap != nil {
 			go dnsEngine.onTelemetrySample(c.id, snap)
+			// 仅将真实系统监控帧转发给管理员页，避免 PingResponse/命令回包冲掉监控数据
+			msg, _ := json.Marshal(map[string]any{"id": strconv.FormatInt(c.id, 10), "type": "info", "data": string(payload)})
+			h.mu.RLock()
+			admins := make([]*wsConn, 0, len(h.admins))
+			for a := range h.admins {
+				admins = append(admins, a)
+			}
+			h.mu.RUnlock()
+			for _, a := range admins {
+				_ = a.send(msg)
+			}
 		}
 		_ = c.send([]byte(`{"type":"call"}`))
-	} else if bytes.Contains(payload, []byte("requestId")) {
+	} else if c.isNode && bytes.Contains(payload, []byte("requestId")) {
 		var resp struct {
 			RequestID string          `json:"requestId"`
 			Message   *string         `json:"message"`
@@ -613,19 +624,6 @@ func (h *Hub) onMessage(c *wsConn, raw []byte) {
 			}
 		}
 		log.Printf("收到节点 %d 响应: %s", c.id, truncate(payload, 500))
-	}
-
-	if c.isNode {
-		msg, _ := json.Marshal(map[string]any{"id": strconv.FormatInt(c.id, 10), "type": "info", "data": string(payload)})
-		h.mu.RLock()
-		admins := make([]*wsConn, 0, len(h.admins))
-		for a := range h.admins {
-			admins = append(admins, a)
-		}
-		h.mu.RUnlock()
-		for _, a := range admins {
-			_ = a.send(msg)
-		}
 	}
 }
 

@@ -121,7 +121,7 @@ function normalizeSystemInfo(raw: any): NodeSystemInfoSnapshot | null {
     return null;
   }
 
-  return {
+  const normalized: NodeSystemInfoSnapshot = {
     cpuUsage: Number.isFinite(cpuUsage) ? cpuUsage : 0,
     memoryUsage: Number.isFinite(memoryUsage) ? memoryUsage : 0,
     uploadTraffic: Number.isFinite(uploadTraffic) ? uploadTraffic : 0,
@@ -130,6 +130,17 @@ function normalizeSystemInfo(raw: any): NodeSystemInfoSnapshot | null {
     downloadSpeed: Number.isFinite(downloadSpeed) ? downloadSpeed : 0,
     uptime: Number.isFinite(uptime) ? uptime : 0,
   };
+  // 丢弃此前被非监控回包污染的全零缓存快照
+  if (
+    normalized.uptime <= 0 &&
+    normalized.cpuUsage <= 0 &&
+    normalized.memoryUsage <= 0 &&
+    normalized.uploadTraffic <= 0 &&
+    normalized.downloadTraffic <= 0
+  ) {
+    return null;
+  }
+  return normalized;
 }
 
 function loadTelemetryCache(): Record<number, NodeSystemInfoSnapshot> {
@@ -225,15 +236,41 @@ export default function NodePage() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline' | 'paused'>('all');
   
   const websocketRef = useRef<WebSocket | null>(null);
-  const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const offlineTimersRef = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
   const reconnectAttemptsRef = useRef(0);
-  const maxReconnectAttempts = 5;
+  const isUnmountedRef = useRef(false);
+
+  const OFFLINE_GRACE_MS = 10_000; // 瞬断宽限期：10 秒内重连则保持平滑显示，不闪烁离线
+
+  const clearOfflineTimer = (nodeId: number) => {
+    const t = offlineTimersRef.current[nodeId];
+    if (t) {
+      clearTimeout(t);
+      delete offlineTimersRef.current[nodeId];
+    }
+  };
 
   useEffect(() => {
+    isUnmountedRef.current = false;
     loadNodes();
     initWebSocket();
-    
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const ws = websocketRef.current;
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          reconnectAttemptsRef.current = 0;
+          initWebSocket();
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
     return () => {
+      isUnmountedRef.current = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
       closeWebSocket();
     };
   }, []);
@@ -266,8 +303,16 @@ export default function NodePage() {
           const nextList: Node[] = res.data.map((node: any) => {
             const existing = prevMap.get(node.id);
             const backendInfo = normalizeSystemInfo(node.systemInfo);
-            const resolvedSystemInfo =
+            // 优先保留最新 uptime 的监控快照，避免刷新列表时倒退或闪空
+            let resolvedSystemInfo =
               existing?.systemInfo ?? backendInfo ?? cachedTelemetry[node.id] ?? null;
+            if (
+              existing?.systemInfo &&
+              backendInfo &&
+              backendInfo.uptime > existing.systemInfo.uptime
+            ) {
+              resolvedSystemInfo = backendInfo;
+            }
             if (resolvedSystemInfo) {
               nextCache[node.id] = resolvedSystemInfo;
             }
@@ -296,6 +341,7 @@ export default function NodePage() {
 
   // 初始化WebSocket连接
   const initWebSocket = () => {
+    if (isUnmountedRef.current) return;
     if (websocketRef.current && 
         (websocketRef.current.readyState === WebSocket.OPEN || 
          websocketRef.current.readyState === WebSocket.CONNECTING)) {
@@ -314,126 +360,175 @@ export default function NodePage() {
     const wsUrl = `${origin}/system-info?type=0&secret=${encodeURIComponent(localStorage.getItem('token') || '')}`;
     
     try {
-      websocketRef.current = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl);
+      websocketRef.current = ws;
       
-      websocketRef.current.onopen = () => {
+      ws.onopen = () => {
+        const wasReconnect = reconnectAttemptsRef.current > 0;
         reconnectAttemptsRef.current = 0;
+        if (pingTimerRef.current) {
+          clearInterval(pingTimerRef.current);
+        }
+        // 25 秒零开销 ping/pong 心跳保活，防止 Cloudflare/代理层因空闲断开管理端长连接
+        pingTimerRef.current = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send('ping');
+            } catch {
+              // 忽略
+            }
+          }
+        }, 25_000);
+        if (wasReconnect) {
+          loadNodes();
+        }
       };
       
-      websocketRef.current.onmessage = (event) => {
+      ws.onmessage = (event) => {
+        if (typeof event.data === 'string' && event.data.trim() === 'pong') {
+          return;
+        }
         try {
           const data = JSON.parse(event.data);
           handleWebSocketMessage(data);
-        } catch (error) {
-          // 解析失败时不输出错误信息
+        } catch {
+          // 忽略非 JSON 消息
         }
       };
       
-      websocketRef.current.onerror = () => {
-        // WebSocket错误时不输出错误信息
+      ws.onerror = () => {
+        // WebSocket 错误交由 onclose 静默退避重连，不清空界面数据
       };
       
-      websocketRef.current.onclose = () => {
-        websocketRef.current = null;
-        attemptReconnect();
+      ws.onclose = () => {
+        if (pingTimerRef.current) {
+          clearInterval(pingTimerRef.current);
+          pingTimerRef.current = null;
+        }
+        if (websocketRef.current === ws) {
+          websocketRef.current = null;
+        }
+        if (!isUnmountedRef.current) {
+          attemptReconnect();
+        }
       };
-    } catch (error) {
-      attemptReconnect();
+    } catch {
+      if (!isUnmountedRef.current) {
+        attemptReconnect();
+      }
     }
   };
 
-  // 处理WebSocket消息
+  // 处理WebSocket消息（严格过滤非监控帧 + 瞬断平滑防抖，仅保持最新有效数据）
   const handleWebSocketMessage = (data: any) => {
+    if (!data || typeof data !== 'object') return;
     const { id, type, data: messageData } = data;
+    const nodeId = Number(id);
+    if (!Number.isFinite(nodeId) || nodeId <= 0) return;
     
     if (type === 'status') {
-      setNodeList(prev => prev.map(node => {
-        if (node.id == id) {
-          return {
-            ...node,
-            connectionStatus: messageData === 1 ? 'online' : 'offline'
-          };
+      if (messageData === 1) {
+        clearOfflineTimer(nodeId);
+        setNodeList(prev => prev.map(node =>
+          node.id === nodeId ? { ...node, connectionStatus: 'online' } : node
+        ));
+      } else {
+        // 节点断开进入宽限期：保持最新监控状态不闪烁，持续离线超过 10 秒才平滑切为离线（且保留最新快照数据）
+        if (!offlineTimersRef.current[nodeId]) {
+          offlineTimersRef.current[nodeId] = setTimeout(() => {
+            delete offlineTimersRef.current[nodeId];
+            if (isUnmountedRef.current) return;
+            setNodeList(prev => prev.map(node =>
+              node.id === nodeId ? { ...node, connectionStatus: 'offline' } : node
+            ));
+          }, OFFLINE_GRACE_MS);
         }
-        return node;
-      }));
+      }
     } else if (type === 'info') {
-      setNodeList(prev => prev.map(node => {
-        if (node.id == id) {
-          try {
-            let systemInfo;
-            if (typeof messageData === 'string') {
-              systemInfo = JSON.parse(messageData);
-            } else {
-              systemInfo = messageData;
-            }
-            
-            const currentUpload = parseInt(systemInfo.bytes_transmitted) || 0;
-            const currentDownload = parseInt(systemInfo.bytes_received) || 0;
-            const currentUptime = parseInt(systemInfo.uptime) || 0;
-            
-            let uploadSpeed = node.systemInfo?.uploadSpeed ?? 0;
-            let downloadSpeed = node.systemInfo?.downloadSpeed ?? 0;
-            
-            if (node.systemInfo && node.systemInfo.uptime) {
-              const timeDiff = currentUptime - node.systemInfo.uptime;
-              
-              if (timeDiff > 0 && timeDiff <= 30) {
-                const lastUpload = node.systemInfo.uploadTraffic || 0;
-                const lastDownload = node.systemInfo.downloadTraffic || 0;
-                
-                const uploadDiff = currentUpload - lastUpload;
-                const downloadDiff = currentDownload - lastDownload;
-                
-                const uploadReset = currentUpload < lastUpload;
-                const downloadReset = currentDownload < lastDownload;
-                
-                if (!uploadReset && uploadDiff >= 0) {
-                  uploadSpeed = uploadDiff / timeDiff;
-                }
-                
-                if (!downloadReset && downloadDiff >= 0) {
-                  downloadSpeed = downloadDiff / timeDiff;
-                }
-              } else if (timeDiff !== 0) {
-                uploadSpeed = 0;
-                downloadSpeed = 0;
-              }
-            }
+      let systemInfo: any;
+      try {
+        systemInfo = typeof messageData === 'string' ? JSON.parse(messageData) : messageData;
+      } catch {
+        return;
+      }
+      // 严格校验：只接受包含真实系统监控字段的报文，彻底忽略 PingResponse/命令响应等杂帧，防止监控数值归零
+      if (
+        !systemInfo ||
+        typeof systemInfo !== 'object' ||
+        (systemInfo.memory_usage === undefined && systemInfo.cpu_usage === undefined)
+      ) {
+        return;
+      }
+      const rawCpu = Number(systemInfo.cpu_usage);
+      const rawMem = Number(systemInfo.memory_usage);
+      const rawUp = Number(systemInfo.bytes_transmitted);
+      const rawDown = Number(systemInfo.bytes_received);
+      const rawUptime = Number(systemInfo.uptime);
+      if (!Number.isFinite(rawMem) && !Number.isFinite(rawCpu)) {
+        return;
+      }
 
-            const nextInfo: NodeSystemInfoSnapshot = {
-              cpuUsage: parseFloat(systemInfo.cpu_usage) || 0,
-              memoryUsage: parseFloat(systemInfo.memory_usage) || 0,
-              uploadTraffic: currentUpload,
-              downloadTraffic: currentDownload,
-              uploadSpeed: uploadSpeed,
-              downloadSpeed: downloadSpeed,
-              uptime: currentUptime
-            };
-            saveTelemetryEntry(node.id, nextInfo);
-            
-            return {
-              ...node,
-              connectionStatus: 'online',
-              systemInfo: nextInfo
-            };
-          } catch (error) {
-            return node;
+      clearOfflineTimer(nodeId);
+      setNodeList(prev => prev.map(node => {
+        if (node.id !== nodeId) return node;
+        const old = node.systemInfo;
+        const currentUpload = Number.isFinite(rawUp) ? rawUp : (old?.uploadTraffic ?? 0);
+        const currentDownload = Number.isFinite(rawDown) ? rawDown : (old?.downloadTraffic ?? 0);
+        const currentUptime = Number.isFinite(rawUptime) ? rawUptime : (old?.uptime ?? 0);
+
+        let uploadSpeed = old?.uploadSpeed ?? 0;
+        let downloadSpeed = old?.downloadSpeed ?? 0;
+
+        if (old && old.uptime > 0 && currentUptime > 0) {
+          const timeDiff = currentUptime - old.uptime;
+          if (timeDiff > 0 && timeDiff <= 120) {
+            const uploadDiff = currentUpload - (old.uploadTraffic || 0);
+            const downloadDiff = currentDownload - (old.downloadTraffic || 0);
+            if (uploadDiff >= 0) {
+              uploadSpeed = uploadDiff / timeDiff;
+            }
+            if (downloadDiff >= 0) {
+              downloadSpeed = downloadDiff / timeDiff;
+            }
+          } else if (timeDiff > 120 || timeDiff < 0) {
+            uploadSpeed = 0;
+            downloadSpeed = 0;
           }
+          // timeDiff === 0 时沿用上一帧速率，避免归零抖动
         }
-        return node;
+
+        const nextInfo: NodeSystemInfoSnapshot = {
+          cpuUsage: Number.isFinite(rawCpu) ? rawCpu : (old?.cpuUsage ?? 0),
+          memoryUsage: Number.isFinite(rawMem) ? rawMem : (old?.memoryUsage ?? 0),
+          uploadTraffic: currentUpload,
+          downloadTraffic: currentDownload,
+          uploadSpeed,
+          downloadSpeed,
+          uptime: currentUptime
+        };
+        saveTelemetryEntry(node.id, nextInfo);
+
+        return {
+          ...node,
+          connectionStatus: 'online',
+          systemInfo: nextInfo
+        };
       }));
     }
   };
 
-  // 尝试重新连接
+  // 有界指数退避静默重连（页面停留期间永不放弃，且不清空现有监控显示）
   const attemptReconnect = () => {
-    if (reconnectAttemptsRef.current < maxReconnectAttempts) {
-      reconnectAttemptsRef.current++;
-      
-      reconnectTimerRef.current = setTimeout(() => {
-        initWebSocket();
-      }, 3000 * reconnectAttemptsRef.current);
+    if (isUnmountedRef.current) return;
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
     }
+    reconnectAttemptsRef.current++;
+    const delay = Math.min(15_000, 2_000 * reconnectAttemptsRef.current);
+    reconnectTimerRef.current = setTimeout(() => {
+      reconnectTimerRef.current = null;
+      initWebSocket();
+    }, delay);
   };
 
   // 关闭WebSocket连接
@@ -442,7 +537,14 @@ export default function NodePage() {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
-    
+    if (pingTimerRef.current) {
+      clearInterval(pingTimerRef.current);
+      pingTimerRef.current = null;
+    }
+    for (const key of Object.keys(offlineTimersRef.current)) {
+      clearTimeout(offlineTimersRef.current[Number(key)]);
+    }
+    offlineTimersRef.current = {};
     reconnectAttemptsRef.current = 0;
     
     if (websocketRef.current) {

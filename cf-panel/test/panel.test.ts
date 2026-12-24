@@ -391,6 +391,17 @@ describe("ForwardZ CF Panel End-to-End", () => {
     await sleep(50);
     expect(adminMsgs.some((m) => m.type === "info" && m.id === String(entryNodeId))).toBe(true);
 
+    // 节点发送非系统监控回包（如延迟探测 PingResponse / requestId 命令响应）绝不能按 type="info" 转发给管理员页冲掉监控数据
+    const beforeNonTelemetryCount = adminMsgs.filter((m) => m.type === "info").length;
+    agentA.sendEncrypted({
+      type: "PingResponse",
+      requestId: "dummy-req-id",
+      message: "OK",
+      data: { success: true, averageTime: 12.3, packetLoss: 0 },
+    });
+    await sleep(40);
+    expect(adminMsgs.filter((m) => m.type === "info").length).toBe(beforeNonTelemetryCount);
+
     // 管理员关闭页面 -> 节点自动切回 intervalSec=0 节能模式，同时持久化最近一次监控快照
     adminWs.close(1000, "leave page");
     await sleep(50);

@@ -855,11 +855,22 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       }
     }
 
-    // 2. 节点系统监控信息（兼容旧版与按需实时推送）
+    // 2. 节点系统监控信息（兼容旧版与按需实时推送）：仅把真实系统监控帧转发给管理员页，避免 PingResponse/命令回包把前端监控刷成 0
     if (payload.includes("memory_usage")) {
       const snap = this.recordTelemetryFrame(att.id, payload);
       if (snap) {
         await this.dnsEngine.onTelemetrySample(this.dnsHost(), att.id, snap);
+        const admins = this.ctx.getWebSockets("admin");
+        if (admins.length > 0) {
+          const fwd = JSON.stringify({ id: String(att.id), type: "info", data: payload });
+          for (const a of admins) {
+            try {
+              a.send(fwd);
+            } catch {
+              // 忽略
+            }
+          }
+        }
       }
       try {
         this.sendRawToNode(ws, att.secret, '{"type":"call"}');
@@ -893,19 +904,6 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         }
       } catch {
         // 忽略解析失败
-      }
-    }
-
-    // 转发监控消息给当前在线的管理员页
-    const admins = this.ctx.getWebSockets("admin");
-    if (admins.length > 0) {
-      const fwd = JSON.stringify({ id: String(att.id), type: "info", data: payload });
-      for (const a of admins) {
-        try {
-          a.send(fwd);
-        } catch {
-          // 忽略
-        }
       }
     }
   }
