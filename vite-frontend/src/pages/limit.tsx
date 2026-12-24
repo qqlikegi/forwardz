@@ -16,6 +16,8 @@ import {
 import type { SpeedLimitUserOption, TunnelSpeedCard } from "@/types";
 
 const BJ_OFFSET_MS = 8 * 3600 * 1000;
+const HOURS_24 = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0"));
+const MINUTES_60 = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, "0"));
 
 /** UTC ms -> 北京时间 YYYY-MM-DD 与 HH:mm（不依赖浏览器本地时区） */
 function utcMsToBeijingParts(ms: number): { date: string; time: string } {
@@ -285,10 +287,6 @@ export default function LimitPage() {
             已限速 {limitedCount}
           </button>
         </div>
-
-        <p className="hidden sm:block text-xs text-default-500">
-          卡片随隧道自动同步 · 1 Mbps 整数粒度 · 以用户全局限速为上限
-        </p>
       </div>
 
       {/* 每条隧道 1 张限速卡片 */}
@@ -459,56 +457,63 @@ export default function LimitPage() {
                   )}
                 </div>
                 <p className="text-xs font-normal text-default-500">
-                  按 1 Mbps 整数配置；最终生效取「用户全局上限」与「隧道限速」的较小值；管理员默认不限速，添加后即按设定生效。
+                  按 1 Mbps 整数配置；普通用户不超过用户全局上限，管理员添加后生效。
                 </p>
               </ModalHeader>
 
               <ModalBody className="space-y-4">
-                {/* 添加用户行 */}
-                <div className="flex items-end gap-2">
-                  <Select
-                    label="添加用户限速"
-                    placeholder={
-                      availableUsersToAdd.length > 0
-                        ? "选择要限速的用户（包含管理员）"
-                        : "全部用户均已添加"
-                    }
-                    selectedKeys={selectedAddUserId ? [selectedAddUserId] : []}
-                    onSelectionChange={(keys) => {
-                      const k = Array.from(keys)[0] as string;
-                      setSelectedAddUserId(k || "");
-                    }}
-                    variant="bordered"
-                    size="sm"
-                    isDisabled={availableUsersToAdd.length === 0}
-                    className="flex-1"
-                  >
-                    {availableUsersToAdd.map((u) => {
-                      const suffix =
-                        u.roleId === 0
-                          ? "管理员 · 默认不限"
-                          : u.speedLimit > 0
-                            ? `全局上限 ${u.speedLimit} Mbps`
-                            : "全局不限";
-                      return (
-                        <SelectItem key={String(u.id)} textValue={`${u.user} (${suffix})`}>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-sm">{u.user}</span>
-                            <span className="text-xs text-default-500">{suffix}</span>
-                          </div>
-                        </SelectItem>
-                      );
-                    })}
-                  </Select>
-                  <Button
-                    color="primary"
-                    size="md"
-                    onPress={handleAddUserRow}
-                    isDisabled={!selectedAddUserId}
-                    className="h-12 px-4 flex-shrink-0"
-                  >
-                    添加
-                  </Button>
+                {/* 添加用户限速（大号粗体标题 + 与按钮等高对齐） */}
+                <div className="space-y-2">
+                  <h3 className="text-base font-bold text-foreground">添加用户限速</h3>
+                  <div className="flex items-center gap-2">
+                    <Select
+                      aria-label="点击选择用户"
+                      placeholder={
+                        availableUsersToAdd.length > 0
+                          ? "点击选择用户"
+                          : "全部用户均已添加"
+                      }
+                      selectedKeys={selectedAddUserId ? [selectedAddUserId] : []}
+                      onSelectionChange={(keys) => {
+                        const k = Array.from(keys)[0] as string;
+                        setSelectedAddUserId(k || "");
+                      }}
+                      variant="bordered"
+                      size="md"
+                      isDisabled={availableUsersToAdd.length === 0}
+                      className="flex-1 min-w-0"
+                      classNames={{
+                        trigger: "h-10 min-h-10 shadow-none rounded-[var(--fz-r-input)]",
+                        value: "text-sm",
+                      }}
+                    >
+                      {availableUsersToAdd.map((u) => {
+                        const suffix =
+                          u.roleId === 0
+                            ? "管理员 · 默认不限"
+                            : u.speedLimit > 0
+                              ? `全局上限 ${u.speedLimit} Mbps`
+                              : "全局不限";
+                        return (
+                          <SelectItem key={String(u.id)} textValue={`${u.user} (${suffix})`}>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-sm">{u.user}</span>
+                              <span className="text-xs text-default-500">{suffix}</span>
+                            </div>
+                          </SelectItem>
+                        );
+                      })}
+                    </Select>
+                    <Button
+                      color="primary"
+                      size="md"
+                      onPress={handleAddUserRow}
+                      isDisabled={!selectedAddUserId}
+                      className="h-10 px-5 flex-shrink-0 font-medium"
+                    >
+                      添加
+                    </Button>
+                  </div>
                 </div>
 
                 {/* 已配置的用户限速列表 */}
@@ -517,7 +522,7 @@ export default function LimitPage() {
                     当前隧道暂未指定用户限速；点击上方下拉框可添加任意用户（含管理员），直接保存将清空本隧道单隧道限速。
                   </div>
                 ) : (
-                  <div className="space-y-2.5">
+                  <div className="space-y-3">
                     {draftRules.map((row) => {
                       const speedValid =
                         isValidNumber(row.speed, 1, 100000) && Number.isInteger(row.speed);
@@ -533,11 +538,12 @@ export default function LimitPage() {
                         ? beijingPartsToUtcMs(row.expireDate, row.expireTime)
                         : 0;
                       const expPast = row.expireDate.trim() !== "" && expMs <= Date.now();
+                      const [expHour = "23", expMinute = "59"] = (row.expireTime || "23:59").split(":");
 
                       return (
-                        <div key={row.userId} className="fz-cell p-3 space-y-2.5">
+                        <div key={row.userId} className="fz-cell p-3.5 space-y-3">
                           {/* 用户头行 */}
-                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="flex items-center justify-between gap-2 flex-wrap pb-2 border-b border-divider/60">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <span className="text-sm font-semibold text-foreground truncate">
                                 {row.userName}
@@ -580,11 +586,16 @@ export default function LimitPage() {
                             </div>
                           </div>
 
-                          {/* 速度 + 北京时间到期设置 */}
-                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-start">
-                            <div className="sm:col-span-5">
+                          {/* 速度 + 北京时间到期设置（统一外置标题与 40px 等高基线） */}
+                          <div className="flex flex-col sm:flex-row sm:items-start gap-3">
+                            <div className="w-full sm:w-[152px] flex-shrink-0">
+                              <div className="h-5 mb-1.5 flex items-center">
+                                <span className="text-xs font-medium text-default-600">
+                                  最大速度（整数）
+                                </span>
+                              </div>
                               <NumberInput
-                                label="最大速度 (整数)"
+                                aria-label={`${row.userName} 最大速度`}
                                 placeholder="例如 50"
                                 value={row.speed}
                                 onValueChange={(val) =>
@@ -593,16 +604,23 @@ export default function LimitPage() {
                                 min={1}
                                 max={100000}
                                 variant="bordered"
-                                size="sm"
+                                size="md"
+                                classNames={{
+                                  inputWrapper:
+                                    "h-10 min-h-10 shadow-none rounded-[var(--fz-r-input)]",
+                                  input: "text-sm font-mono",
+                                }}
                                 endContent={
-                                  <span className="text-default-400 text-xs">Mbps</span>
+                                  <span className="text-default-400 text-xs flex-shrink-0">
+                                    Mbps
+                                  </span>
                                 }
                               />
                             </div>
 
-                            <div className="sm:col-span-7 space-y-1">
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="text-xs text-default-600">
+                            <div className="flex-1 min-w-0">
+                              <div className="h-5 mb-1.5 flex items-center justify-between gap-2">
+                                <span className="text-xs font-medium text-default-600">
                                   自动取消时间（北京时间）
                                 </span>
                                 {row.expireDate && (
@@ -614,13 +632,13 @@ export default function LimitPage() {
                                         expireTime: "23:59",
                                       })
                                     }
-                                    className="text-xs text-primary hover:underline"
+                                    className="text-xs text-primary hover:underline flex-shrink-0"
                                   >
                                     设为永久
                                   </button>
                                 )}
                               </div>
-                              <div className="flex items-center gap-1.5">
+                              <div className="flex items-center gap-2">
                                 <input
                                   type="date"
                                   min={bjToday}
@@ -631,33 +649,68 @@ export default function LimitPage() {
                                       expireTime: row.expireTime || "23:59",
                                     })
                                   }
-                                  className="flex-1 min-w-0 h-9 px-2.5 text-xs bg-transparent text-foreground border border-default-300 dark:border-default-200/60 focus:border-primary outline-none"
-                                  style={{ borderRadius: "var(--fz-r-cell)" }}
+                                  className="fz-native-input flex-1 min-w-0 h-10 px-2.5 text-sm font-mono text-foreground outline-none"
                                   aria-label={`${row.userName} 北京时间到期日期`}
                                 />
-                                <input
-                                  type="time"
-                                  value={row.expireTime}
-                                  disabled={!row.expireDate}
-                                  onChange={(e) =>
-                                    updateDraftRow(row.userId, {
-                                      expireTime: e.target.value || "23:59",
-                                    })
-                                  }
-                                  className="w-24 h-9 px-2 text-xs bg-transparent text-foreground border border-default-300 dark:border-default-200/60 focus:border-primary outline-none disabled:opacity-40"
-                                  style={{ borderRadius: "var(--fz-r-cell)" }}
-                                  aria-label={`${row.userName} 北京时间到期时刻`}
-                                />
+                                <div
+                                  className={`fz-native-input h-10 px-2 inline-flex items-center gap-1 flex-shrink-0 ${
+                                    !row.expireDate ? "opacity-45 pointer-events-none" : ""
+                                  }`}
+                                >
+                                  <select
+                                    value={expHour}
+                                    disabled={!row.expireDate}
+                                    onChange={(e) =>
+                                      updateDraftRow(row.userId, {
+                                        expireTime: `${e.target.value}:${expMinute}`,
+                                      })
+                                    }
+                                    className="bg-transparent text-sm font-mono text-foreground outline-none cursor-pointer"
+                                    aria-label={`${row.userName} 北京时间小时`}
+                                  >
+                                    {HOURS_24.map((h) => (
+                                      <option
+                                        key={h}
+                                        value={h}
+                                        className="bg-content1 text-foreground"
+                                      >
+                                        {h}时
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <span className="text-default-400 text-xs select-none">:</span>
+                                  <select
+                                    value={expMinute}
+                                    disabled={!row.expireDate}
+                                    onChange={(e) =>
+                                      updateDraftRow(row.userId, {
+                                        expireTime: `${expHour}:${e.target.value}`,
+                                      })
+                                    }
+                                    className="bg-transparent text-sm font-mono text-foreground outline-none cursor-pointer"
+                                    aria-label={`${row.userName} 北京时间分钟`}
+                                  >
+                                    {MINUTES_60.map((m) => (
+                                      <option
+                                        key={m}
+                                        value={m}
+                                        className="bg-content1 text-foreground"
+                                      >
+                                        {m}分
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
                               </div>
                               <p
-                                className={`text-[11px] ${
+                                className={`text-[11px] mt-1.5 leading-snug ${
                                   expPast ? "text-danger" : "text-default-400"
                                 }`}
                               >
                                 {expPast
-                                  ? "所选北京时间已过期，请选择晚于当前的时间或留空"
+                                  ? "所选北京时间已过期，请选择晚于当前的时间或点「设为永久」"
                                   : row.expireDate
-                                    ? `将于北京时间 ${row.expireDate.replace(/-/g, "/")} ${row.expireTime || "23:59"} 到期后自动移除`
+                                    ? `将于北京时间 ${row.expireDate.replace(/-/g, "/")} ${expHour}:${expMinute} 到期后自动移除`
                                     : "留空为永久生效（跟随用户到期日）"}
                               </p>
                             </div>

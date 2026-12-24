@@ -680,7 +680,8 @@ button.tap-highlight-transparent.bg-danger\/20:hover {
 
 /* 输入框 / 下拉框：细线边框 + 聚焦强调色 */
 [data-slot="input-wrapper"],
-button[data-slot="trigger"][aria-haspopup="listbox"] {
+button[data-slot="trigger"][aria-haspopup="listbox"],
+.fz-native-input {
   border-radius: var(--fz-r-input) !important;
   background-color: var(--fz-fill-2) !important;
   border: 1px solid var(--fz-hairline) !important;
@@ -688,12 +689,15 @@ button[data-slot="trigger"][aria-haspopup="listbox"] {
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 [data-slot="input-wrapper"]:hover,
-button[data-slot="trigger"][aria-haspopup="listbox"]:hover {
+button[data-slot="trigger"][aria-haspopup="listbox"]:hover,
+.fz-native-input:hover {
   border-color: var(--fz-hairline-strong) !important;
 }
 [data-slot="input-wrapper"]:focus-within,
 button[data-slot="trigger"][aria-haspopup="listbox"][data-focus="true"],
-button[data-slot="trigger"][aria-haspopup="listbox"][data-open="true"] {
+button[data-slot="trigger"][aria-haspopup="listbox"][data-open="true"],
+.fz-native-input:focus,
+.fz-native-input:focus-within {
   border-color: var(--fz-accent) !important;
 }
 [data-invalid="true"] [data-slot="input-wrapper"] {
