@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"io"
 	"net"
 
 	"github.com/qqlikegi/forwardz/agent/x/lib/core/chain"
@@ -103,4 +104,14 @@ func (tr *Transport) Copy() chain.Transporter {
 	tr2 := &Transport{}
 	*tr2 = *tr
 	return tr2
+}
+
+func (tr *Transport) Close() error {
+	if tr == nil || tr.dialer == nil {
+		return nil
+	}
+	if closer, ok := tr.dialer.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }

@@ -11,6 +11,7 @@ import {
 import { processServerAddress, speedToLimitRate, speedToMBps } from "../src/utils/validation";
 import { formatLocalWeekStart, localDayStartMs } from "../src/utils/timezone";
 import { computeUserFlowSummary } from "../src/routes/flow";
+import { anytlsPassword, chainData, chainServiceData } from "../src/agent/commands";
 import { parseReleaseAtom } from "../src/routes/node";
 import {
   computeTrafficCycleWindow,
@@ -3228,5 +3229,74 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(tpRow2.trafficPause?.bypassed).toBe(true);
 
     agTp.close();
+  });
+
+  it("generates matching derived AnyTLS password for chain dialer and exit listener without leaking node secret", () => {
+    const exitSecret = "node-exit-secret-xyz";
+    const nodes = new Map([
+      [
+        1,
+        {
+          id: 1,
+          createdTime: 0,
+          updatedTime: null,
+          status: 1,
+          name: "entry",
+          secret: "entry-secret",
+          serverIp: "1.1.1.1",
+          version: "1.10",
+          port: "10000-20000",
+          http: 0,
+          tls: 0,
+          socks: 0,
+          interfaceName: null,
+          tcpListenAddr: "0.0.0.0",
+          udpListenAddr: "0.0.0.0",
+        },
+      ],
+      [
+        2,
+        {
+          id: 2,
+          createdTime: 0,
+          updatedTime: null,
+          status: 1,
+          name: "exit",
+          secret: exitSecret,
+          serverIp: "2.2.2.2",
+          version: "1.10",
+          port: "10000-20000",
+          http: 0,
+          tls: 0,
+          socks: 0,
+          interfaceName: null,
+          tcpListenAddr: "0.0.0.0",
+          udpListenAddr: "0.0.0.0",
+        },
+      ],
+    ]);
+    const ct = {
+      id: 1,
+      tunnelId: 7,
+      chainType: 3,
+      nodeId: 2,
+      port: 8443,
+      strategy: "round",
+      inx: null,
+      protocol: "anytls",
+    };
+
+    const chain = chainData(1, [ct], nodes) as any;
+    const dialer = chain.hops[0].nodes[0].dialer;
+    const svc = chainServiceData(2, ct, nodes, 0) as any;
+    const listener = svc.listener;
+
+    expect(dialer.type).toBe("anytls");
+    expect(listener.type).toBe("anytls");
+    expect(dialer.metadata.handshakeTimeout).toBe("5s");
+    expect(dialer.metadata.password).toBe(anytlsPassword(7, exitSecret));
+    expect(listener.metadata.password).toBe(dialer.metadata.password);
+    expect(dialer.metadata.password).toHaveLength(32);
+    expect(dialer.metadata.password).not.toBe(exitSecret);
   });
 });

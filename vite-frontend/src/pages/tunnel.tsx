@@ -38,7 +38,7 @@ import { JwtUtil } from "@/utils/jwt";
 
 interface ChainTunnel {
   nodeId: number;
-  protocol?: string; // 'tls' | 'wss' | 'tcp' | 'mtls' | 'mwss' | 'mtcp' - 转发链协议
+  protocol?: string; // 'anytls' | 'tls' | 'wss' | 'tcp' | 'mtls' | 'mwss' | 'mtcp' - 转发链协议
   strategy?: string; // 'fifo' | 'round' | 'rand' - 仅转发链需要
   chainType?: number; // 1: 入口, 2: 转发链, 3: 出口
   inx?: number; // 转发链序号
@@ -1980,6 +1980,7 @@ export default function TunnelPage() {
                                         value: "text-sm"
                                       }}
                                     >
+                                      <SelectItem key="anytls">AnyTLS</SelectItem>
                                       <SelectItem key="tls">TLS</SelectItem>
                                       <SelectItem key="wss">WSS</SelectItem>
                                       <SelectItem key="tcp">TCP</SelectItem>
@@ -2187,6 +2188,7 @@ export default function TunnelPage() {
                               value: "text-sm"
                             }}
                           >
+                            <SelectItem key="anytls">AnyTLS</SelectItem>
                             <SelectItem key="tls">TLS</SelectItem>
                             <SelectItem key="wss">WSS</SelectItem>
                             <SelectItem key="tcp">TCP</SelectItem>

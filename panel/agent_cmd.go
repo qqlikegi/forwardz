@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
@@ -60,7 +62,13 @@ func isMuxProtocol(proto string) bool {
 }
 
 func isHandshakeProtocol(proto string) bool {
-	return proto == "tls" || proto == "wss" || proto == "ws" || isMuxProtocol(proto)
+	return proto == "tls" || proto == "anytls" || proto == "wss" || proto == "ws" || isMuxProtocol(proto)
+}
+
+// anytlsPassword 为 AnyTLS 隧道每一跳派生唯一且确定的认证密钥，与 CF 面板算法完全一致
+func anytlsPassword(tunnelID int64, nodeSecret string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("forwardz-anytls:%d:%s", tunnelID, nodeSecret)))
+	return hex.EncodeToString(sum[:])[:32]
 }
 
 // chainRetries 根据下一跳节点数量计算自动故障切换重试次数（单节点不重试，多节点最多重试 3 次）
@@ -88,6 +96,9 @@ func chainData(nodeID int64, next []*ChainTunnel, nodes map[int64]*Node) map[str
 		if isMuxProtocol(proto) {
 			dialerMeta["mux.keepaliveInterval"] = muxKeepaliveInterval
 			dialerMeta["mux.keepaliveTimeout"] = muxKeepaliveTimeout
+		}
+		if proto == "anytls" {
+			dialerMeta["password"] = anytlsPassword(ct.TunnelID, n.secret())
 		}
 		if len(dialerMeta) > 0 {
 			dialer["metadata"] = dialerMeta
@@ -133,11 +144,16 @@ func chainServiceData(nodeID int64, ct *ChainTunnel, nodes map[int64]*Node, retr
 	n := nodes[ct.NodeID]
 	proto := strOr(ct.Protocol, "")
 	listener := map[string]any{"type": proto}
+	listenerMeta := map[string]any{}
 	if isMuxProtocol(proto) {
-		listener["metadata"] = map[string]any{
-			"mux.keepaliveInterval": muxKeepaliveInterval,
-			"mux.keepaliveTimeout":  muxKeepaliveTimeout,
-		}
+		listenerMeta["mux.keepaliveInterval"] = muxKeepaliveInterval
+		listenerMeta["mux.keepaliveTimeout"] = muxKeepaliveTimeout
+	}
+	if proto == "anytls" {
+		listenerMeta["password"] = anytlsPassword(ct.TunnelID, n.secret())
+	}
+	if len(listenerMeta) > 0 {
+		listener["metadata"] = listenerMeta
 	}
 	svc := map[string]any{
 		"name":     fmt.Sprintf("%d_tls", ct.TunnelID),

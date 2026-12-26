@@ -103,3 +103,37 @@ func TestComputeTrafficCycleWindowBeijing(t *testing.T) {
 		t.Fatalf("monthly_day 31 clamp Feb = [%v, %v)", s4, e4)
 	}
 }
+
+func TestAnyTLSChainAndServiceCommands(t *testing.T) {
+	sec := "node-exit-secret-xyz"
+	proto := "anytls"
+	port := int64(8443)
+	strategy := "round"
+	nodes := map[int64]*Node{
+		1: {ID: 1, ServerIP: "1.1.1.1", TCPListenAddr: "0.0.0.0"},
+		2: {ID: 2, ServerIP: "2.2.2.2", TCPListenAddr: "0.0.0.0", Secret: &sec},
+	}
+	ct := &ChainTunnel{TunnelID: 7, ChainType: 3, NodeID: 2, Port: &port, Strategy: &strategy, Protocol: &proto}
+
+	chain := chainData(1, []*ChainTunnel{ct}, nodes)
+	hops := chain["hops"].([]any)
+	hopNodes := hops[0].(map[string]any)["nodes"].([]any)
+	dialer := hopNodes[0].(map[string]any)["dialer"].(map[string]any)
+	dialerMeta := dialer["metadata"].(map[string]any)
+
+	svc := chainServiceData(2, ct, nodes, 0)
+	listener := svc["listener"].(map[string]any)
+	listenerMeta := listener["metadata"].(map[string]any)
+
+	if dialer["type"] != "anytls" || listener["type"] != "anytls" {
+		t.Fatalf("unexpected types: dialer=%v listener=%v", dialer["type"], listener["type"])
+	}
+	if dialerMeta["handshakeTimeout"] != handshakeTimeout {
+		t.Fatalf("missing handshakeTimeout: %#v", dialerMeta)
+	}
+	pwD, _ := dialerMeta["password"].(string)
+	pwL, _ := listenerMeta["password"].(string)
+	if len(pwD) != 32 || pwD != pwL || pwD == sec {
+		t.Fatalf("invalid derived anytls password: dialer=%q listener=%q", pwD, pwL)
+	}
+}

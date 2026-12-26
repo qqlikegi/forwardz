@@ -20,6 +20,7 @@ import (
 	_ "github.com/qqlikegi/forwardz/agent/x/connector/unix"
 
 	// Register dialers
+	_ "github.com/qqlikegi/forwardz/agent/x/dialer/anytls"
 	_ "github.com/qqlikegi/forwardz/agent/x/dialer/direct"
 	_ "github.com/qqlikegi/forwardz/agent/x/dialer/dtls"
 	_ "github.com/qqlikegi/forwardz/agent/x/dialer/ftcp"
@@ -74,6 +75,7 @@ import (
 	_ "github.com/qqlikegi/forwardz/agent/x/handler/unix"
 
 	// Register listeners
+	_ "github.com/qqlikegi/forwardz/agent/x/listener/anytls"
 	_ "github.com/qqlikegi/forwardz/agent/x/listener/dns"
 	_ "github.com/qqlikegi/forwardz/agent/x/listener/dtls"
 	_ "github.com/qqlikegi/forwardz/agent/x/listener/ftcp"

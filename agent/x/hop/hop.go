@@ -378,5 +378,13 @@ func (p *chainHop) Close() error {
 	if p.options.redisLoader != nil {
 		p.options.redisLoader.Close()
 	}
+	for _, node := range p.Nodes() {
+		if node == nil || node.Options() == nil || node.Options().Transport == nil {
+			continue
+		}
+		if closer, ok := node.Options().Transport.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
 	return nil
 }

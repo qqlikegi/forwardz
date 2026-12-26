@@ -1,3 +1,4 @@
+import { sha256Hex } from "../crypto";
 import type { ChainTunnelRow, ForwardRow, NodeRow, TunnelRow } from "../db/queries";
 import { processServerAddress, speedToLimitRate, speedToMBps } from "../utils/validation";
 
@@ -77,7 +78,12 @@ export const MUX_KEEPALIVE_INTERVAL = "5s";
 export const MUX_KEEPALIVE_TIMEOUT = "15s";
 
 const MUX_PROTOCOLS = new Set(["mtls", "mwss", "mtcp"]);
-const HANDSHAKE_PROTOCOLS = new Set(["tls", "wss", "ws", "mtls", "mwss", "mtcp"]);
+const HANDSHAKE_PROTOCOLS = new Set(["tls", "anytls", "wss", "ws", "mtls", "mwss", "mtcp"]);
+
+/** 为 AnyTLS 隧道每一跳派生唯一且确定的认证密钥（入口与出口独立计算一致，且不暴露节点原始 secret） */
+export function anytlsPassword(tunnelId: number, nodeSecret: string | null | undefined): string {
+  return sha256Hex(`forwardz-anytls:${tunnelId}:${nodeSecret ?? ""}`).slice(0, 32);
+}
 
 /** 根据下一跳节点数量计算自动故障切换重试次数（单节点不重试，多节点最多重试 3 次） */
 export function chainRetries(nextCount: number): number {
@@ -101,6 +107,9 @@ export function chainData(
     if (MUX_PROTOCOLS.has(proto)) {
       dialerMeta["mux.keepaliveInterval"] = MUX_KEEPALIVE_INTERVAL;
       dialerMeta["mux.keepaliveTimeout"] = MUX_KEEPALIVE_TIMEOUT;
+    }
+    if (proto === "anytls") {
+      dialerMeta.password = anytlsPassword(ct.tunnelId, n.secret);
     }
     if (Object.keys(dialerMeta).length > 0) {
       dialer.metadata = dialerMeta;
@@ -158,11 +167,16 @@ export function chainServiceData(
   const n = nodes.get(ct.nodeId)!;
   const proto = ct.protocol ?? "";
   const listener: Record<string, unknown> = { type: proto };
+  const listenerMeta: Record<string, unknown> = {};
   if (MUX_PROTOCOLS.has(proto)) {
-    listener.metadata = {
-      "mux.keepaliveInterval": MUX_KEEPALIVE_INTERVAL,
-      "mux.keepaliveTimeout": MUX_KEEPALIVE_TIMEOUT,
-    };
+    listenerMeta["mux.keepaliveInterval"] = MUX_KEEPALIVE_INTERVAL;
+    listenerMeta["mux.keepaliveTimeout"] = MUX_KEEPALIVE_TIMEOUT;
+  }
+  if (proto === "anytls") {
+    listenerMeta.password = anytlsPassword(ct.tunnelId, n.secret);
+  }
+  if (Object.keys(listenerMeta).length > 0) {
+    listener.metadata = listenerMeta;
   }
   const svc: Record<string, unknown> = {
     name: `${ct.tunnelId}_tls`,
