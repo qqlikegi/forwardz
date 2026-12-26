@@ -21,9 +21,14 @@ sh -n /src/zf.sh || fail "zf.sh POSIX sh 语法检查失败"
 
 step "安装 OpenRC 并初始化容器运行环境"
 apk add --no-cache openrc >/dev/null
-mkdir -p /run/openrc
-touch /run/openrc/softlevel
+sed -i 's/^#rc_sys=""/rc_sys="docker"/' /etc/rc.conf 2>/dev/null || true
+grep -q '^rc_sys=' /etc/rc.conf || echo 'rc_sys="docker"' >> /etc/rc.conf
 echo 'rc_provide="loopback net"' >> /etc/rc.conf
+mkdir -p /run/openrc/exclusive /run/openrc/started /run/openrc/starting /run/openrc/stopping \
+  /run/openrc/inactive /run/openrc/wasinactive /run/openrc/failed /run/openrc/scheduled \
+  /run/openrc/daemons /run/openrc/options /run/openrc/env
+echo "default" > /run/openrc/softlevel
+openrc default >/dev/null 2>&1 || true
 
 step "执行 install.sh 安装第一个节点端实例（OpenRC + supervise-daemon）"
 cp /src/install.sh /tmp/install.sh

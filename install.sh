@@ -810,6 +810,10 @@ EOF
   else
     echo "❌ ${svc} 服务启动失败，请执行以下命令查看日志："
     svc_log_hint "$svc"
+    if [ "$INIT_SYS" = "openrc" ] && [ -s "/var/log/${svc}.log" ]; then
+      echo "--- 最近日志 (/var/log/${svc}.log) ---"
+      tail -n 20 "/var/log/${svc}.log" || true
+    fi
     exit 1
   fi
 }
