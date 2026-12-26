@@ -123,6 +123,20 @@ jobs:
           merge-multiple: true
       - name: Install panel + agent and run end-to-end checks
         run: sudo bash .github/scripts/smoke-test.sh "$PWD/artifacts"
+      - name: Test Alpine (OpenRC + BusyBox sh) agent install
+        run: |
+          TOKEN=$(curl -fs -X POST http://127.0.0.1:6365/api/v1/user/login -H 'Content-Type: application/json' \
+            -d '{"username":"admin_user","password":"admin_user"}' | jq -r '.data.token')
+          curl -fs -X POST http://127.0.0.1:6365/api/v1/node/create -H 'Content-Type: application/json' -H "Authorization: $TOKEN" \
+            -d '{"name":"ci-alpine","serverIp":"127.0.0.1","port":"31021-31025"}' | jq -e '.code == 0' >/dev/null
+          curl -fs -X POST http://127.0.0.1:6365/api/v1/node/create -H 'Content-Type: application/json' -H "Authorization: $TOKEN" \
+            -d '{"name":"ci-alpine2","serverIp":"127.0.0.1","port":"31026-31030"}' | jq -e '.code == 0' >/dev/null
+          SECRET1=$(sudo sqlite3 /opt/forwardz-panel/data/forwardz.db "select secret from node where name='ci-alpine'")
+          SECRET2=$(sudo sqlite3 /opt/forwardz-panel/data/forwardz.db "select secret from node where name='ci-alpine2'")
+          FP=$(curl -fs -X POST http://127.0.0.1:6365/api/v1/fingerprint/get -H 'Content-Type: application/json' -H "Authorization: $TOKEN" -d '{}' | jq -r '.data.fingerprint')
+          docker run --rm --network host \
+            -v "$PWD:/src:ro" -v "$PWD/artifacts:/art:ro" \
+            alpine:3.20 /bin/sh /src/.github/scripts/alpine-smoke-test.sh "127.0.0.1:6365" "$SECRET1" "$SECRET2" "$FP" "$TOKEN"
       - name: Logs on failure
         if: failure()
         run: |

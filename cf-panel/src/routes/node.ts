@@ -740,8 +740,9 @@ export function handleNodeInstall(
       return fail("请先前往「系统配置」设置面板地址");
     }
   }
+  const scriptUrl = `https://github.com/${deps.releaseRepo}/releases/latest/download/install.sh`;
   const cmd =
-    `curl -L https://github.com/${deps.releaseRepo}/releases/latest/download/install.sh -o ./install.sh && ` +
+    `(curl -fsSL ${scriptUrl} -o ./install.sh || wget -O ./install.sh ${scriptUrl}) && ` +
     `chmod +x ./install.sh && ./install.sh -a ${processServerAddress(ip)} -s ${node.secret ?? ""} -f ${deps.db.panelFingerprint()}`;
   return ok(cmd);
 }
