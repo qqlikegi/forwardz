@@ -235,3 +235,55 @@ func resumeDuePausedNodes() int {
 	}
 	return len(dueIDs)
 }
+
+// syncNodeAvailabilityRouting 节点意外离线/重新上线时的隧道自动跳过与自动恢复调度（始终生效）：
+// - 离线时：立即将节点从关联隧道的上游转发链摘除；
+// - 上线时：若未被手动/定时/流量暂停，先补偿同步离线期间错过的配置，再立即恢复回上游转发链；
+// - 手动/定时/流量暂停中的节点上线或离线均不改变上游路由，绝不误恢复。
+func syncNodeAvailabilityRouting(nodeID int64, becameOnline bool) {
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+
+	node := getNode(nodeID)
+	if node == nil {
+		return
+	}
+	pausedMap := loadNodePauseMap()
+	now := nowMs()
+	if isNodePaused(pausedMap, nodeID, now) {
+		return
+	}
+
+	var otherNodes []int64
+	for _, rid := range relatedNodeIDs(nodeID) {
+		if rid != nodeID {
+			otherNodes = append(otherNodes, rid)
+		}
+	}
+	if len(otherNodes) == 0 {
+		return
+	}
+
+	if becameOnline {
+		dirtyBefore := loadDirtySyncNodes()
+		if dirtyBefore[nodeID] && nodeOnline(nodeID) {
+			forceSyncNodeStates([]*Node{node}, desiredStates([]int64{nodeID}))
+		}
+	}
+
+	var before map[int64]*nodeState
+	if becameOnline {
+		before = desiredStatesWithAvailability(otherNodes, nil, map[int64]bool{nodeID: true})
+	} else {
+		before = desiredStatesWithAvailability(otherNodes, map[int64]bool{nodeID: true}, nil)
+	}
+	after := desiredStates(otherNodes)
+	pausedSkip := pausedSkipSet(otherNodes, pausedMap, now)
+	errs, _, failed := pushChangesTracked(before, after, pausedSkip)
+	recordPushSyncStatusWithSkip(otherNodes, failed, pausedSkip)
+	if len(errs) > 0 {
+		log.Printf("节点 %d 上下线自动切换隧道路由（online=%v）部分失败: %s", nodeID, becameOnline, strings.Join(errs, "；"))
+	}
+}

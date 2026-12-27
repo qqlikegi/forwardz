@@ -65,3 +65,18 @@ func TestRouteCommandTcpPingIsNonBlocking(t *testing.T) {
 		t.Fatalf("expected routeCommand(TcpPing) to return immediately without blocking, took %v", elapsed)
 	}
 }
+
+func TestRouteCommandHealthPingIsImmediate(t *testing.T) {
+	w := NewWebSocketReporter("ws://127.0.0.1:1", "secret")
+	defer w.Stop()
+
+	start := time.Now()
+	w.routeCommand(CommandMessage{
+		Type:      "HealthPing",
+		RequestId: "req-health",
+		Data:      map[string]interface{}{},
+	})
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("expected HealthPing to return immediately")
+	}
+}

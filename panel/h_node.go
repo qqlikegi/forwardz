@@ -110,6 +110,7 @@ func nodeList(c *Ctx) any {
 		n.Secret = nil
 		n.Paused = isNodePaused(pausedMap, n.ID, now)
 		n.PausedUntil = nodePausedUntil(pausedMap, n.ID, now)
+		n.AutoSkipped = !n.Paused && n.Status != 1
 		n.TrafficPause = tpViews[n.ID]
 		n.PauseReason = computePauseReason(n.Paused, n.PausedUntil, n.TrafficPause)
 		n.SystemInfo = telemetryMap[n.ID]

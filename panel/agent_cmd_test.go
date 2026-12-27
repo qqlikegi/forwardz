@@ -155,6 +155,9 @@ func TestAnyTLSChainAndServiceCommands(t *testing.T) {
 	if got := normalizeInIPList(" 1.1.1.1 \n 2.2.2.2 , 3.3.3.3 "); got != "1.1.1.1,2.2.2.2,3.3.3.3" {
 		t.Fatalf("normalizeInIPList = %q", got)
 	}
+	if !isAgentVersionAtLeast("1.14", 1, 14) || !isAgentVersionAtLeast("v1.15-cf", 1, 14) || isAgentVersionAtLeast("1.13", 1, 14) {
+		t.Fatalf("isAgentVersionAtLeast check failed")
+	}
 }
 
 func strPtrForTest(s string) *string { return &s }

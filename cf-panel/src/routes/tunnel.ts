@@ -1067,6 +1067,7 @@ export async function diagnoseChain(
     toType: number | null,
     toInx: number | null,
     desc: string,
+    reason = "节点已暂停",
   ): DiagResult => ({
     nodeId: node.id,
     nodeName: node.name,
@@ -1076,7 +1077,7 @@ export async function diagnoseChain(
     description: desc,
     success: false,
     paused: true,
-    message: "节点已暂停",
+    message: reason,
     averageTime: -1,
     packetLoss: 0,
     timestamp: nowMs,
@@ -1093,6 +1094,21 @@ export async function diagnoseChain(
         if (!n) return [];
         if (isPaused(n.id)) {
           return [pausedDiag(n, n.serverIp, 0, 1, null, null, null, `入口(${n.name})->目标`)];
+        }
+        if (n.status !== 1) {
+          return [
+            pausedDiag(
+              n,
+              n.serverIp,
+              0,
+              1,
+              null,
+              null,
+              null,
+              `入口(${n.name})->目标`,
+              "节点已离线（隧道已自动跳过）",
+            ),
+          ];
         }
         return endpoints(n, 1);
       }),
@@ -1117,6 +1133,24 @@ export async function diagnoseChain(
       tasks.push(
         Promise.resolve([
           pausedDiag(from, toNode.serverIp, to.port ?? 0, fromType, fromInx, toType, toInxVal, desc),
+        ]),
+      );
+      return;
+    }
+    if (from.status !== 1 || toNode.status !== 1) {
+      tasks.push(
+        Promise.resolve([
+          pausedDiag(
+            from,
+            toNode.serverIp,
+            to.port ?? 0,
+            fromType,
+            fromInx,
+            toType,
+            toInxVal,
+            desc,
+            "节点已离线（隧道已自动跳过）",
+          ),
         ]),
       );
       return;
@@ -1164,6 +1198,22 @@ export async function diagnoseChain(
     if (isPaused(n.id)) {
       tasks.push(
         Promise.resolve([pausedDiag(n, n.serverIp, ct.port ?? 0, 3, null, null, null, `出口(${n.name})->外网/目标`)]),
+      );
+    } else if (n.status !== 1) {
+      tasks.push(
+        Promise.resolve([
+          pausedDiag(
+            n,
+            n.serverIp,
+            ct.port ?? 0,
+            3,
+            null,
+            null,
+            null,
+            `出口(${n.name})->外网/目标`,
+            "节点已离线（隧道已自动跳过）",
+          ),
+        ]),
       );
     } else {
       tasks.push(endpoints(n, 3));
@@ -1344,11 +1394,13 @@ export async function probeTunnelLatencySample(
     if (rawStages.length < 2) return null;
     const stages: ChainTunnelRow[][] = [];
     for (const s of rawStages) {
-      const active = s.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
-      if (active.length === 0) {
+      const nonPaused = s.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
+      if (nonPaused.length === 0) {
         return { key: `t:${tunnel.id}`, ms: -1, loss: 100, ok: false };
       }
-      stages.push(active);
+      // 仅对在线节点测速（离线节点已自动跳过，避免拖红健康隧道曲线）；若全离线则回退报错
+      const online = nonPaused.filter((ct) => db.getNode(ct.nodeId)?.status === 1);
+      stages.push(online.length > 0 ? online : nonPaused);
     }
 
     const stagePairs: Array<Array<{ fromNodeId: number; targetIp: string; targetPort: number }>> = [];
@@ -1390,10 +1442,12 @@ export async function probeTunnelLatencySample(
   }
 
   // 端口转发（type=1）：优先探测该隧道下首个启用转发的真实目标地址，无转发时使用 223.5.5.5:443 基线
-  const activeInNodes = inNodes.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
-  if (activeInNodes.length === 0) {
+  const nonPausedInNodes = inNodes.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
+  if (nonPausedInNodes.length === 0) {
     return { key: `t:${tunnel.id}`, ms: -1, loss: 100, ok: false };
   }
+  const onlineInNodes = nonPausedInNodes.filter((ct) => db.getNode(ct.nodeId)?.status === 1);
+  const activeInNodes = onlineInNodes.length > 0 ? onlineInNodes : nonPausedInNodes;
   const fwds = db.listForwards("WHERE tunnel_id = ? ORDER BY status DESC, id ASC LIMIT 5", tunnel.id);
   let target: { host: string; port: number } | null = null;
   for (const f of fwds) {

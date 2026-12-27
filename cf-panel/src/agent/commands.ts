@@ -73,8 +73,8 @@ export async function agentDeleteLimiter(
 
 export const CHAIN_FAIL_TIMEOUT_NS = 30_000_000_000; // 30s in nanoseconds
 export const FORWARD_FAIL_TIMEOUT = "30s";
-export const SERVICE_DIAL_TIMEOUT = "5s";
-export const HANDSHAKE_TIMEOUT = "5s";
+export const SERVICE_DIAL_TIMEOUT = "2500ms";
+export const HANDSHAKE_TIMEOUT = "2500ms";
 export const MUX_KEEPALIVE_INTERVAL = "5s";
 export const MUX_KEEPALIVE_TIMEOUT = "15s";
 

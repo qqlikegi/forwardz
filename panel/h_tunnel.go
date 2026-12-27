@@ -503,11 +503,14 @@ func diagnoseChain(tunnel *Tunnel, chains []*ChainTunnel, endpoints func(n *Node
 	pausedMap := loadNodePauseMap()
 	now := nowMs()
 	isPaused := func(nid int64) bool { return isNodePaused(pausedMap, nid, now) }
-	pausedDiag := func(n *Node, targetIP string, targetPort int64, fromType int64, fromInx *int64, toType *int64, toInx *int64, desc string) *diagResult {
+	pausedDiag := func(n *Node, targetIP string, targetPort int64, fromType int64, fromInx *int64, toType *int64, toInx *int64, desc string, reason string) *diagResult {
+		if reason == "" {
+			reason = "节点已暂停"
+		}
 		return &diagResult{
 			NodeID: n.ID, NodeName: n.Name, SourceIP: n.ServerIP, TargetIP: targetIP, TargetPort: targetPort,
 			Description: desc, Success: false, Paused: true,
-			Message: "节点已暂停",
+			Message: reason,
 			AverageTime: -1, PacketLoss: 0, Timestamp: now,
 			FromChainType: i64(fromType), FromInx: fromInx, ToChainType: toType, ToInx: toInx,
 		}
@@ -521,7 +524,9 @@ func diagnoseChain(tunnel *Tunnel, chains []*ChainTunnel, endpoints func(n *Node
 				continue
 			}
 			if isPaused(n.ID) {
-				results = append(results, pausedDiag(n, n.ServerIP, 0, 1, nil, nil, nil, "入口("+n.Name+")->目标"))
+				results = append(results, pausedDiag(n, n.ServerIP, 0, 1, nil, nil, nil, "入口("+n.Name+")->目标", "节点已暂停"))
+			} else if n.Status != 1 {
+				results = append(results, pausedDiag(n, n.ServerIP, 0, 1, nil, nil, nil, "入口("+n.Name+")->目标", "节点已离线（隧道已自动跳过）"))
 			} else {
 				results = append(results, endpoints(n, 1)...)
 			}
@@ -540,7 +545,11 @@ func diagnoseChain(tunnel *Tunnel, chains []*ChainTunnel, endpoints func(n *Node
 			toInx = to.Inx
 		}
 		if isPaused(from.ID) || isPaused(toNode.ID) {
-			results = append(results, pausedDiag(from, toNode.ServerIP, to.port(), fromType, fromInx, i64(toType), toInx, fullDesc))
+			results = append(results, pausedDiag(from, toNode.ServerIP, to.port(), fromType, fromInx, i64(toType), toInx, fullDesc, "节点已暂停"))
+			return
+		}
+		if from.Status != 1 || toNode.Status != 1 {
+			results = append(results, pausedDiag(from, toNode.ServerIP, to.port(), fromType, fromInx, i64(toType), toInx, fullDesc, "节点已离线（隧道已自动跳过）"))
 			return
 		}
 		r := tcpPing(from, toNode.ServerIP, to.port(), fullDesc)
@@ -586,7 +595,9 @@ func diagnoseChain(tunnel *Tunnel, chains []*ChainTunnel, endpoints func(n *Node
 			continue
 		}
 		if isPaused(n.ID) {
-			results = append(results, pausedDiag(n, n.ServerIP, ct.port(), 3, nil, nil, nil, "出口("+n.Name+")->外网/目标"))
+			results = append(results, pausedDiag(n, n.ServerIP, ct.port(), 3, nil, nil, nil, "出口("+n.Name+")->外网/目标", "节点已暂停"))
+		} else if n.Status != 1 {
+			results = append(results, pausedDiag(n, n.ServerIP, ct.port(), 3, nil, nil, nil, "出口("+n.Name+")->外网/目标", "节点已离线（隧道已自动跳过）"))
 		} else {
 			results = append(results, endpoints(n, 3)...)
 		}

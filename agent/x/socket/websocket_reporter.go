@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/qqlikegi/forwardz/agent/x/config"
+	xhop "github.com/qqlikegi/forwardz/agent/x/hop"
 	"github.com/qqlikegi/forwardz/agent/x/internal/util/crypto"
 	"github.com/qqlikegi/forwardz/agent/x/service"
 	"github.com/gorilla/websocket"
@@ -171,6 +172,9 @@ func NewWebSocketReporter(serverURL string, secret string) *WebSocketReporter {
 
 // Start 启动WebSocket报告器
 func (w *WebSocketReporter) Start() {
+	xhop.SetPeerHealthCallback(func(hopName, nodeName, addr string, healthy bool) {
+		w.SendPeerHealthEvent(hopName, nodeName, addr, healthy)
+	})
 	go w.run()
 }
 
@@ -333,10 +337,13 @@ func (w *WebSocketReporter) handleConnection() {
 	// 启动消息接收goroutine
 	go w.receiveMessages()
 
-	// 主发送循环：按秒驱动，根据 telemetryInterval 决定发系统监控还是零计费 ping 保活
+	// 主发送循环：按秒驱动，根据 telemetryInterval 决定发系统监控与零计费 ping 保活。
+	// 当 telemetryInterval > 20（例如 60s 周期流量暂停）时，间隔期间同样每 20 秒发一次零计费 "ping"，
+	// 防止撞上 45 秒读超时循环重连，同时确保面板侧 45 秒心跳看门狗始终精准。
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
-	lastSent := time.Time{}
+	lastTelemetrySent := time.Time{}
+	lastPingSent := time.Time{}
 
 	for {
 		select {
@@ -353,26 +360,27 @@ func (w *WebSocketReporter) handleConnection() {
 				return
 			}
 
-			if intervalSec > 0 {
-				if !lastSent.IsZero() && now.Sub(lastSent) < time.Duration(intervalSec)*time.Second {
-					continue
-				}
+			if intervalSec > 0 && (lastTelemetrySent.IsZero() || now.Sub(lastTelemetrySent) >= time.Duration(intervalSec)*time.Second) {
 				sysInfo := w.collectSystemInfo()
 				if err := w.sendSystemInfo(sysInfo); err != nil {
 					fmt.Printf("❌ 发送系统信息失败: %v，准备重连\n", err)
 					return
 				}
-				lastSent = time.Now()
-			} else {
-				// 节能保活模式：每 20 秒发一次明文 "ping"，由 CF DO 边缘自动回复 "pong"（不唤醒 DO，0 计费）
-				if !lastSent.IsZero() && now.Sub(lastSent) < 20*time.Second {
-					continue
+				sentAt := time.Now()
+				lastTelemetrySent = sentAt
+				lastPingSent = sentAt
+				continue
+			}
+
+			// 节能保活模式（intervalSec == 0）或长间隔遥测（如 60s）：每 20 秒发一次明文 "ping"，由 CF DO 边缘自动回复 "pong"（0 计费）
+			if intervalSec == 0 || intervalSec > 20 {
+				if lastPingSent.IsZero() || now.Sub(lastPingSent) >= 20*time.Second {
+					if err := w.sendKeepAlivePing(); err != nil {
+						fmt.Printf("❌ 发送保活 ping 失败: %v，准备重连\n", err)
+						return
+					}
+					lastPingSent = now
 				}
-				if err := w.sendKeepAlivePing(); err != nil {
-					fmt.Printf("❌ 发送保活 ping 失败: %v，准备重连\n", err)
-					return
-				}
-				lastSent = now
 			}
 		}
 	}
@@ -391,6 +399,56 @@ func (w *WebSocketReporter) sendKeepAlivePing() error {
 		return err
 	}
 	return nil
+}
+
+// SendPeerHealthEvent 仅在入口/中转节点的本地探活检测到对端状态跃迁时上报一次事件，平时稳态零流量
+func (w *WebSocketReporter) SendPeerHealthEvent(hopName, nodeName, addr string, healthy bool) {
+	var targetNodeID int64
+	if strings.HasPrefix(nodeName, "node_") {
+		if id, err := strconv.ParseInt(strings.TrimPrefix(nodeName, "node_"), 10, 64); err == nil && id > 0 {
+			targetNodeID = id
+		}
+	}
+	payload, err := json.Marshal(map[string]interface{}{
+		"type": "PeerHealthEvent",
+		"data": map[string]interface{}{
+			"hop":       hopName,
+			"nodeName":  nodeName,
+			"nodeId":    targetNodeID,
+			"addr":      addr,
+			"healthy":   healthy,
+			"timestamp": time.Now().UnixMilli(),
+		},
+	})
+	if err != nil {
+		return
+	}
+
+	var messageData []byte
+	if w.aesCrypto != nil {
+		if encryptedData, encErr := w.aesCrypto.Encrypt(payload); encErr == nil {
+			if wrapped, mErr := json.Marshal(map[string]interface{}{
+				"encrypted": true,
+				"data":      encryptedData,
+				"timestamp": time.Now().Unix(),
+			}); mErr == nil {
+				messageData = wrapped
+			}
+		}
+	}
+	if len(messageData) == 0 {
+		messageData = payload
+	}
+
+	w.connMutex.Lock()
+	defer w.connMutex.Unlock()
+	if w.conn == nil || !w.connected {
+		return
+	}
+	w.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := w.conn.WriteMessage(websocket.TextMessage, messageData); err != nil {
+		w.connected = false
+	}
 }
 
 // SendFlowReport 复用已加密的 WebSocket 通道上报流量，避免额外 HTTP 请求消耗 CF 配额
@@ -654,6 +712,17 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 	}
 
 	fmt.Println("🔔 收到命令: ", string(jsonBytes))
+	// 轻量存活核验命令：异步/零落盘立即回复，供面板在收到对端异常上报后秒级确认节点是否真离线
+	if cmd.Type == "HealthPing" {
+		go w.sendResponse(CommandResponse{
+			Type:      "HealthPingResponse",
+			Success:   true,
+			Message:   "OK",
+			RequestId: cmd.RequestId,
+		})
+		return
+	}
+
 	// TCP Ping 诊断命令：放进独立 goroutine 并发执行，绝不阻塞主 WebSocket 读取循环，
 	// 防止单个被墙/丢包目标拖死同一节点上的其他探针与 AddService/UpdateService 对账指令。
 	if cmd.Type == "TcpPing" {

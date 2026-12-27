@@ -195,6 +195,7 @@ type Node struct {
 	UDPListenAddr string  `json:"udpListenAddr"`
 	Paused        bool                  `json:"paused"`
 	PausedUntil   *int64                `json:"pausedUntil"`
+	AutoSkipped   bool                  `json:"autoSkipped"`
 	PauseReason   string                `json:"pauseReason,omitempty"`
 	TrafficPause  *NodeTrafficPauseView `json:"trafficPause"`
 	SystemInfo    *NodeSystemInfo       `json:"systemInfo"`

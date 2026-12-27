@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,13 +76,39 @@ type Hub struct {
 	telemetryDirty    bool
 	lastTelemetrySave int64
 	pending           sync.Map // requestId -> chan *AgentResult
+	peerVerifyMu      sync.Mutex
+	peerVerifyInUse   map[int64]bool
+	peerVerifyLastMs  map[int64]int64
 }
 
 var hub = &Hub{
-	nodes:         map[int64]*wsConn{},
-	admins:        map[*wsConn]struct{}{},
-	upgradeStates: map[int64]*NodeUpgradeState{},
-	telemetry:     map[int64]*NodeSystemInfo{},
+	nodes:            map[int64]*wsConn{},
+	admins:           map[*wsConn]struct{}{},
+	upgradeStates:    map[int64]*NodeUpgradeState{},
+	telemetry:        map[int64]*NodeSystemInfo{},
+	peerVerifyInUse:  map[int64]bool{},
+	peerVerifyLastMs: map[int64]int64{},
+}
+
+func isAgentVersionAtLeast(ver string, major, minor int) bool {
+	s := strings.TrimSpace(strings.TrimPrefix(ver, "v"))
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	ma, err1 := strconv.Atoi(parts[0])
+	miStr := parts[1]
+	for i := 0; i < len(miStr); i++ {
+		if miStr[i] < '0' || miStr[i] > '9' {
+			miStr = miStr[:i]
+			break
+		}
+	}
+	mi, err2 := strconv.Atoi(miStr)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return ma > major || (ma == major && mi >= minor)
 }
 
 func (h *Hub) ensureTelemetryLoadedLocked() {
@@ -417,6 +444,13 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	defer h.onClose(c)
 	for {
+		if c.isNode {
+			readTimeout := 45 * time.Second
+			if !isAgentVersionAtLeast(c.version, 1, 14) && h.desiredReportIntervalForNode(c.id, nil, nil) >= 60 {
+				readTimeout = 75 * time.Second
+			}
+			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		}
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
 			return
@@ -428,6 +462,9 @@ func (h *Hub) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) nodeOnline(c *wsConn, httpS, tlsS, socksS string) {
+	prevNode := getNode(c.id)
+	wasOffline := prevNode == nil || prevNode.Status != 1
+
 	h.mu.Lock()
 	old := h.nodes[c.id]
 	h.nodes[c.id] = c
@@ -456,6 +493,13 @@ func (h *Hub) nodeOnline(c *wsConn, httpS, tlsS, socksS string) {
 	}
 	log.Printf("节点 %d 上线，版本: %s", c.id, c.version)
 	h.broadcast(map[string]any{"id": strconv.FormatInt(c.id, 10), "type": "status", "data": 1})
+	if wasOffline {
+		nodeID := c.id
+		go func() {
+			syncNodeAvailabilityRouting(nodeID, true)
+			dnsEngine.checkHealthAndFailover(0)
+		}()
+	}
 
 	// 若该节点正处于远程升级中，重连上线即视为升级完成（与 CF 面板逻辑一致）
 	if prevUp := h.getUpgradeState(c.id); prevUp != nil && isActiveUpgradeStatus(prevUp.Status) {
@@ -513,7 +557,11 @@ func (h *Hub) onClose(c *wsConn) {
 	}
 	log.Printf("节点 %d 离线", c.id)
 	h.broadcast(map[string]any{"id": strconv.FormatInt(c.id, 10), "type": "status", "data": 0})
-	go dnsEngine.checkHealthAndFailover(c.id)
+	nodeID := c.id
+	go func() {
+		syncNodeAvailabilityRouting(nodeID, false)
+		dnsEngine.checkHealthAndFailover(nodeID)
+	}()
 }
 
 func (h *Hub) onMessage(c *wsConn, raw []byte) {
@@ -528,10 +576,11 @@ func (h *Hub) onMessage(c *wsConn, raw []byte) {
 		payload = decryptIfNeeded(raw, c.secret)
 	}
 
-	// 1. 节点经加密 WebSocket 上报流量 / 配置 / 远程升级进度（与 CF 面板协议完全一致）
+	// 1. 节点经加密 WebSocket 上报流量 / 配置 / 远程升级进度 / 对端探活跃迁事件（与 CF 面板协议完全一致）
 	if c.isNode && (bytes.Contains(payload, []byte(`"FlowReport"`)) ||
 		bytes.Contains(payload, []byte(`"ConfigReport"`)) ||
-		bytes.Contains(payload, []byte(`"UpgradeStatus"`))) {
+		bytes.Contains(payload, []byte(`"UpgradeStatus"`)) ||
+		bytes.Contains(payload, []byte(`"PeerHealthEvent"`))) {
 		var env struct {
 			Type      string          `json:"type"`
 			Data      json.RawMessage `json:"data"`
@@ -539,6 +588,15 @@ func (h *Hub) onMessage(c *wsConn, raw []byte) {
 		}
 		if json.Unmarshal(payload, &env) == nil {
 			switch env.Type {
+			case "PeerHealthEvent":
+				var d struct {
+					NodeID  int64 `json:"nodeId"`
+					Healthy bool  `json:"healthy"`
+				}
+				if json.Unmarshal(env.Data, &d) == nil && !d.Healthy && d.NodeID > 0 {
+					go h.verifyNodeLivenessOnPeerReport(d.NodeID)
+				}
+				return
 			case "UpgradeStatus":
 				var d struct {
 					Status      string `json:"status"`
@@ -670,8 +728,50 @@ func (h *Hub) closeAll() {
 	}
 }
 
+// verifyNodeLivenessOnPeerReport 收到入口/中转对端探测失败上报后，发 1 次 3 秒轻量 HealthPing 核验目标是否真断电/失联
+func (h *Hub) verifyNodeLivenessOnPeerReport(targetNodeID int64) {
+	now := nowMs()
+	h.peerVerifyMu.Lock()
+	if h.peerVerifyInUse[targetNodeID] || now-h.peerVerifyLastMs[targetNodeID] < 10_000 {
+		h.peerVerifyMu.Unlock()
+		return
+	}
+	h.peerVerifyInUse[targetNodeID] = true
+	h.peerVerifyLastMs[targetNodeID] = now
+	h.peerVerifyMu.Unlock()
+	defer func() {
+		h.peerVerifyMu.Lock()
+		delete(h.peerVerifyInUse, targetNodeID)
+		h.peerVerifyMu.Unlock()
+	}()
+
+	h.mu.RLock()
+	origConn := h.nodes[targetNodeID]
+	h.mu.RUnlock()
+	if origConn == nil {
+		return
+	}
+
+	r := sendMsgWithTimeout(targetNodeID, map[string]any{}, "HealthPing", 3*time.Second)
+	isDead := r.Msg == "等待响应超时" || r.Msg == "节点不在线" || strings.HasPrefix(r.Msg, "发送消息失败")
+	if !isDead {
+		return
+	}
+	h.mu.RLock()
+	curConn := h.nodes[targetNodeID]
+	h.mu.RUnlock()
+	if curConn == origConn {
+		log.Printf("节点 %d 经对端异常上报 + 3s HealthPing 核验无响应，主动断开死连接", targetNodeID)
+		curConn.close()
+	}
+}
+
 // sendMsg 向节点发送命令并等待响应（最长 10 秒）
 func sendMsg(nodeID int64, data any, typ string) *AgentResult {
+	return sendMsgWithTimeout(nodeID, data, typ, 10*time.Second)
+}
+
+func sendMsgWithTimeout(nodeID int64, data any, typ string, timeout time.Duration) *AgentResult {
 	hub.mu.RLock()
 	c := hub.nodes[nodeID]
 	hub.mu.RUnlock()
@@ -691,7 +791,7 @@ func sendMsg(nodeID int64, data any, typ string) *AgentResult {
 	case r := <-ch:
 		log.Printf("节点 %d 执行 %s: %s", nodeID, typ, r.Msg)
 		return r
-	case <-time.After(10 * time.Second):
+	case <-time.After(timeout):
 		log.Printf("节点 %d 执行 %s 响应超时", nodeID, typ)
 		return &AgentResult{Msg: "等待响应超时"}
 	}

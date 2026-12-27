@@ -522,13 +522,19 @@ func probeTunnelLatencySample(tunnel *Tunnel, fastMode bool, cache *batchPingCac
 	pausedMap := loadNodePauseMap()
 	now := nowMs()
 	filterActive := func(list []*ChainTunnel) []*ChainTunnel {
-		var active []*ChainTunnel
+		var nonPaused, online []*ChainTunnel
 		for _, ct := range list {
 			if !isNodePaused(pausedMap, ct.NodeID, now) {
-				active = append(active, ct)
+				nonPaused = append(nonPaused, ct)
+				if n := getNode(ct.NodeID); n != nil && n.Status == 1 {
+					online = append(online, ct)
+				}
 			}
 		}
-		return active
+		if len(online) > 0 {
+			return online
+		}
+		return nonPaused
 	}
 
 	if tunnel.Type == 2 {
@@ -784,11 +790,18 @@ func probeForwardLatencySample(f *Forward, fastMode bool, cache *batchPingCache)
 	if len(rawProbeNodes) == 0 {
 		return nil
 	}
-	var probeNodes []*ChainTunnel
+	var nonPausedProbe, onlineProbe []*ChainTunnel
 	for _, ct := range rawProbeNodes {
 		if !isNodePaused(pausedMap, ct.NodeID, now) {
-			probeNodes = append(probeNodes, ct)
+			nonPausedProbe = append(nonPausedProbe, ct)
+			if n := getNode(ct.NodeID); n != nil && n.Status == 1 {
+				onlineProbe = append(onlineProbe, ct)
+			}
 		}
+	}
+	probeNodes := onlineProbe
+	if len(probeNodes) == 0 {
+		probeNodes = nonPausedProbe
 	}
 	if len(probeNodes) == 0 {
 		return &latencySampleInput{Key: key, Ms: -1, Loss: 100, OK: false}

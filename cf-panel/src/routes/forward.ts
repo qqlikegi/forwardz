@@ -956,10 +956,12 @@ export async function probeForwardLatencySample(
   }
   const rawProbeNodes = tunnel.type === 2 && outNodes.length > 0 ? outNodes : inNodes;
   if (rawProbeNodes.length === 0) return null;
-  const probeNodes = rawProbeNodes.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
-  if (probeNodes.length === 0) {
+  const nonPausedProbe = rawProbeNodes.filter((ct) => !isNodePaused(pausedMap, ct.nodeId, nowMs));
+  if (nonPausedProbe.length === 0) {
     return { key: `f:${f.id}`, ms: -1, loss: 100, ok: false };
   }
+  const onlineProbe = nonPausedProbe.filter((ct) => db.getNode(ct.nodeId)?.status === 1);
+  const probeNodes = onlineProbe.length > 0 ? onlineProbe : nonPausedProbe;
 
   const targets = parseRemoteTargets(f.remoteAddr, 3);
   if (targets.length === 0) return null;

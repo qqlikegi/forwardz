@@ -1257,7 +1257,11 @@ export default function NodePage() {
                         size="sm"
                         className="text-xs"
                       >
-                        {node.connectionStatus === 'online' ? '在线' : '离线'}
+                        {node.connectionStatus === 'online'
+                          ? '在线'
+                          : node.paused
+                            ? '离线'
+                            : '离线 · 已跳过'}
                       </Chip>
                     </div>
                   </div>

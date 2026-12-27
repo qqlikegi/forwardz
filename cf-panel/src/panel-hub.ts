@@ -117,6 +117,7 @@ import {
   resumeDuePausedNodes,
   rolloverTrafficPauseCycles,
   saveNodeTelemetryMap,
+  syncNodeAvailabilityRouting,
   type UpgradeStatusKind,
 } from "./routes/node";
 import {
@@ -165,6 +166,20 @@ interface WsAttachment {
   id: number;
   secret: string;
   version: string;
+  connectedAt?: number;
+}
+
+const NODE_HEARTBEAT_TIMEOUT_MS = 45_000;
+const LEGACY_60S_HEARTBEAT_TIMEOUT_MS = 75_000;
+const PEER_VERIFY_TIMEOUT_MS = 3_000;
+const PEER_VERIFY_COOLDOWN_MS = 10_000;
+
+function isAgentVersionAtLeast(ver: string | undefined, major: number, minor: number): boolean {
+  const m = /(\d+)\.(\d+)/.exec((ver ?? "").trim());
+  if (!m) return false;
+  const ma = parseInt(m[1], 10);
+  const mi = parseInt(m[2], 10);
+  return ma > major || (ma === major && mi >= minor);
 }
 
 interface PendingRequest {
@@ -223,6 +238,9 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   private lastTrafficPausePersistMs = 0;
   private readonly dnsEngine = new StrategyDnsEngine();
   private readonly releaseCache: ReleaseCache = { value: null, fetchedAt: 0 };
+  private readonly lastNodeSeenMs = new Map<number, number>();
+  private readonly peerVerifyInFlight = new Set<number>();
+  private readonly peerVerifyLastMs = new Map<number, number>();
   private lockTail: Promise<void> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -403,6 +421,15 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
   }
 
   async sendMsg(nodeId: number, data: unknown, typ: string): Promise<AgentResult> {
+    return this.sendMsgWithTimeout(nodeId, data, typ, 10_000);
+  }
+
+  private async sendMsgWithTimeout(
+    nodeId: number,
+    data: unknown,
+    typ: string,
+    timeoutMs: number,
+  ): Promise<AgentResult> {
     const found = this.getNodeSocket(nodeId);
     if (!found) {
       return { msg: "节点不在线" };
@@ -414,7 +441,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         resolve({ msg: "等待响应超时" });
-      }, 10_000);
+      }, timeoutMs);
 
       this.pending.set(requestId, { resolve, timer });
       try {
@@ -425,6 +452,118 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         resolve({ msg: `发送消息失败: ${e instanceof Error ? e.message : String(e)}` });
       }
     });
+  }
+
+  /**
+   * 零额外 CF 计费心跳看门狗：
+   * 利用 CF DO 原生 `getWebSocketAutoResponseTimestamp(ws)`（读取 20s ping/pong 不唤醒 DO）与最近消息时间，
+   * 超过 45 秒无任何心跳/数据的半开死连接立即主动踢下线并触发隧道自动跳过和策略 DNS 切换。
+   */
+  private async sweepStaleNodeSockets(nowMs = Date.now()): Promise<void> {
+    const activeTraffic = this.getActiveTrafficPauseIds();
+    const liveIds = new Set<number>();
+    const stale: WebSocket[] = [];
+
+    for (const ws of this.ctx.getWebSockets("node")) {
+      const att = ws.deserializeAttachment() as WsAttachment | null;
+      if (!att?.isNode) continue;
+      if (ws.readyState !== WebSocket.OPEN) {
+        stale.push(ws);
+        continue;
+      }
+      liveIds.add(att.id);
+      let autoRespMs = 0;
+      try {
+        const ts = this.ctx.getWebSocketAutoResponseTimestamp(ws);
+        if (ts instanceof Date) autoRespMs = ts.getTime();
+      } catch {
+        // 测试环境或非休眠 socket 兜底忽略
+      }
+      const lastActive = Math.max(
+        att.connectedAt ?? 0,
+        this.lastNodeSeenMs.get(att.id) ?? 0,
+        autoRespMs,
+      );
+      if (lastActive <= 0) continue;
+
+      // 兼容旧版 (< 1.14) 开启 60s 周期流量暂停时未在间隔中发 ping 的节点，放宽至 75s 防误踢
+      const isLegacy60s =
+        activeTraffic.has(att.id) &&
+        !isAgentVersionAtLeast(att.version, 1, 14) &&
+        this.desiredReportIntervalForNode(att.id) >= 60;
+      const limitMs = isLegacy60s ? LEGACY_60S_HEARTBEAT_TIMEOUT_MS : NODE_HEARTBEAT_TIMEOUT_MS;
+      if (nowMs - lastActive > limitMs) {
+        stale.push(ws);
+      }
+    }
+
+    for (const ws of stale) {
+      try {
+        ws.close(1001, "heartbeat timeout");
+      } catch {
+        // 忽略
+      }
+      await this.handleSocketClosed(ws);
+    }
+
+    // 清理数据库状态仍为在线但已无活跃 socket 的孤儿记录
+    for (const n of this.db.listNodes("WHERE status = 1")) {
+      if (!liveIds.has(n.id)) {
+        this.db.sql.exec("UPDATE node SET status = 0 WHERE id = ?", n.id);
+        this.broadcastToAdmins({ id: String(n.id), type: "status", data: 0 });
+        await syncNodeAvailabilityRouting(this.nodeDeps(), n.id, false);
+        await this.dnsEngine.checkHealthAndFailover(this.dnsHost(), n.id);
+      }
+    }
+  }
+
+  /**
+   * 收到入口/中转节点上报的 PeerHealthEvent（某对端探测连续失败）后，向目标节点发 1 次 3 秒轻量 HealthPing 核验：
+   * - 若目标节点仍能回复（即使旧版回复“未知命令类型”也说明进程与网络存活），绝不误判离线（避免入口到出口单向被墙导致误杀）；
+   * - 若 3 秒超时无任何回复，确认目标 VPS 已意外宕机/断电，立刻断开死连接、标离线并在隧道中自动跳过。
+   */
+  private async verifyNodeLivenessOnPeerReport(targetNodeId: number): Promise<void> {
+    if (targetNodeId <= 0) return;
+    const now = Date.now();
+    const lastCheck = this.peerVerifyLastMs.get(targetNodeId) ?? 0;
+    if (now - lastCheck < PEER_VERIFY_COOLDOWN_MS || this.peerVerifyInFlight.has(targetNodeId)) {
+      return;
+    }
+    const found = this.getNodeSocket(targetNodeId);
+    if (!found) return;
+
+    this.peerVerifyInFlight.add(targetNodeId);
+    this.peerVerifyLastMs.set(targetNodeId, now);
+    try {
+      const r = await this.sendMsgWithTimeout(
+        targetNodeId,
+        {},
+        "HealthPing",
+        PEER_VERIFY_TIMEOUT_MS,
+      );
+      const isDead =
+        r.msg === "等待响应超时" || r.msg === "节点不在线" || r.msg.startsWith("发送消息失败");
+      if (!isDead) {
+        this.lastNodeSeenMs.set(targetNodeId, Date.now());
+        return;
+      }
+      const cur = this.getNodeSocket(targetNodeId);
+      if (cur && cur.ws === found.ws) {
+        try {
+          cur.ws.close(1001, "peer-verified offline");
+        } catch {
+          // 忽略
+        }
+        await this.handleSocketClosed(cur.ws);
+      }
+    } finally {
+      this.peerVerifyInFlight.delete(targetNodeId);
+    }
+  }
+
+  private async handleNodeCameOnline(nodeId: number): Promise<void> {
+    await syncNodeAvailabilityRouting(this.nodeDeps(), nodeId, true);
+    await this.dnsEngine.checkHealthAndFailover(this.dnsHost());
   }
 
   // ---------- 依赖组装 ----------
@@ -672,6 +811,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
   async runScheduledNodeResume(): Promise<number> {
     this.flushTrafficPauseCache();
+    await this.sweepStaleNodeSockets();
     const resumed = await resumeDuePausedNodes(this.nodeDeps());
     if (rolloverTrafficPauseCycles(this.db, this.getTelemetryMap()) > 0) {
       this.reloadTrafficPauseCache();
@@ -789,16 +929,19 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     const isNode = q.get("type") === "1";
 
     let att: WsAttachment;
+    let wasOffline = false;
     if (isNode) {
       const node = this.db.getNodeBySecret(secret);
       if (!node || !secret) {
         return textResp("forbidden", 403);
       }
+      wasOffline = node.status !== 1;
       att = {
         isNode: true,
         id: node.id,
         secret,
         version: q.get("version") ?? "",
+        connectedAt: Date.now(),
       };
     } else {
       const claims = parseToken(secret, this.getJwtSecret());
@@ -843,7 +986,13 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       }
       args.push(att.id);
       this.db.sql.exec(`UPDATE node SET ${sets.join(", ")} WHERE id = ?`, ...args);
+      this.lastNodeSeenMs.set(att.id, Date.now());
       this.broadcastToAdmins({ id: String(att.id), type: "status", data: 1 });
+
+      // 意外离线的节点重新开机上线：自动恢复回关联隧道（若为手动/定时/流量暂停则保持暂停绝不误恢复）
+      if (wasOffline) {
+        this.ctx.waitUntil(this.handleNodeCameOnline(att.id));
+      }
 
       // 若该节点处于远程升级中，重新连上线即标记为升级完成
       const prevUp = this.upgradeStates.get(att.id);
@@ -892,14 +1041,16 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
 
     const att = ws.deserializeAttachment() as WsAttachment | null;
     if (!att || !att.isNode) return;
+    this.lastNodeSeenMs.set(att.id, Date.now());
 
     const payload = decryptIfNeeded(rawText, att.secret);
 
-    // 1. 节点经 WebSocket 上报流量 / 配置 / 升级进度
+    // 1. 节点经 WebSocket 上报流量 / 配置 / 升级进度 / 对端探活跃迁事件
     if (
       payload.includes('"FlowReport"') ||
       payload.includes('"ConfigReport"') ||
-      payload.includes('"UpgradeStatus"')
+      payload.includes('"UpgradeStatus"') ||
+      payload.includes('"PeerHealthEvent"')
     ) {
       try {
         const envMsg = JSON.parse(payload) as {
@@ -907,6 +1058,14 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
           data?: unknown;
           requestId?: string;
         };
+        if (envMsg.type === "PeerHealthEvent" && envMsg.data && typeof envMsg.data === "object") {
+          const d = envMsg.data as { nodeId?: number; healthy?: boolean };
+          const targetId = Number(d.nodeId ?? 0);
+          if (d.healthy === false && Number.isInteger(targetId) && targetId > 0) {
+            this.ctx.waitUntil(this.verifyNodeLivenessOnPeerReport(targetId));
+          }
+          return;
+        }
         if (envMsg.type === "UpgradeStatus" && envMsg.data && typeof envMsg.data === "object") {
           const d = envMsg.data as {
             status?: string;
@@ -1039,11 +1198,17 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       .filter((s) => s !== ws && s.readyState === WebSocket.OPEN);
     if (others.length > 0) return; // 已被新连接替换，不置离线
 
+    // 幂等防重入：主动关闭僵尸连接后 CF 运行时可能再次回调 webSocketClose
+    const curNode = this.db.getNode(att.id);
+    if (!curNode || curNode.status === 0) return;
+
+    this.lastNodeSeenMs.delete(att.id);
     this.flushTelemetryCache();
     this.flushTrafficPauseCache();
     this.dnsEngine.flush(this.db);
     this.db.sql.exec("UPDATE node SET status = 0 WHERE id = ?", att.id);
     this.broadcastToAdmins({ id: String(att.id), type: "status", data: 0 });
+    await syncNodeAvailabilityRouting(this.nodeDeps(), att.id, false);
     await this.dnsEngine.checkHealthAndFailover(this.dnsHost(), att.id);
   }
 

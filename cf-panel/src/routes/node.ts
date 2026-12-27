@@ -179,12 +179,73 @@ export function handleNodeList(
       secret: null,
       paused,
       pausedUntil,
+      autoSkipped: !paused && n.status !== 1,
       pauseReason: computePauseReason(paused, pausedUntil, tpView),
       trafficPause: tpView,
       systemInfo: effectiveTelemetry.get(n.id) ?? null,
     };
   });
   return ok(list);
+}
+
+/**
+ * 节点意外离线 / 重新上线时的隧道自动跳过与自动恢复调度（始终生效）：
+ * - 离线时：立即将节点从所有关联隧道的上游转发链中摘除（不影响手动暂停标记）；
+ * - 上线时：若节点未被手动/定时/流量暂停，先补偿同步离线期间遗漏的配置（若 dirty），再立即恢复回上游转发链；
+ * - 若节点正处于手动/定时/流量暂停状态，上线时严格保持暂停，绝不误恢复。
+ */
+export async function syncNodeAvailabilityRouting(
+  deps: NodeRouteDeps,
+  nodeId: number,
+  becameOnline: boolean,
+): Promise<void> {
+  await deps.withLock(async () => {
+    const node = deps.db.getNode(nodeId);
+    if (!node) return;
+
+    const pausedMap = loadNodePauseMap(deps.db);
+    const nowMs = Date.now();
+    // 若节点被手动/定时/流量暂停，其上线/离线不影响上游路由（始终维持人工/配额暂停）
+    if (isNodePaused(pausedMap, nodeId, nowMs)) return;
+
+    const otherNodes = deps.db.relatedNodeIds(nodeId).filter((nid) => nid !== nodeId);
+    if (otherNodes.length === 0) return;
+
+    const failedIds = new Set<number>();
+    if (becameOnline) {
+      // 若该节点在离线期间错过隧道/端口/协议变更，切回流量前先将其自身配置同步就绪
+      const dirtyBefore = loadDirtySyncNodes(deps.db);
+      if (dirtyBefore.has(nodeId) && deps.messenger.nodeOnline(nodeId)) {
+        const selfWant = desiredStates(deps.db, [nodeId]);
+        const selfRes = await forceSyncNodeStates(deps.messenger, [node], selfWant);
+        if (selfRes[0]?.status === "synced") {
+          clearNodesSyncDirty(deps.db, [nodeId]);
+        } else if (selfRes[0]?.status === "failed") {
+          failedIds.add(nodeId);
+        }
+      }
+    }
+
+    const before = becameOnline
+      ? desiredStates(deps.db, otherNodes, undefined, nowMs, {
+          forceOfflineIds: new Set([nodeId]),
+        })
+      : desiredStates(deps.db, otherNodes, undefined, nowMs, {
+          forceOnlineIds: new Set([nodeId]),
+        });
+    const after = desiredStates(deps.db, otherNodes, undefined, nowMs);
+    const pausedSkipIds = new Set<number>(
+      otherNodes.filter((nid) => isNodePaused(pausedMap, nid, nowMs)),
+    );
+    await pushChanges(deps.messenger, before, after, undefined, failedIds, pausedSkipIds);
+
+    const dirtyToMark = new Set<number>([...failedIds, ...pausedSkipIds]);
+    const okIds = otherNodes.filter(
+      (nid) => !pausedSkipIds.has(nid) && deps.messenger.nodeOnline(nid) && !failedIds.has(nid),
+    );
+    if (dirtyToMark.size > 0) markNodesSyncDirty(deps.db, dirtyToMark);
+    if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
+  });
 }
 
 /** 暂停节点：仅在面板侧调度（上游摘除该节点路由、整段均暂停时同步暂停入口转发），不对被暂停节点本身下发操作；离线/关机同样可用 */

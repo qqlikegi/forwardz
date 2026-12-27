@@ -39,11 +39,17 @@ export function newNodeState(): NodeState {
   };
 }
 
+export interface DesiredStateOverrides {
+  forceOnlineIds?: ReadonlySet<number>;
+  forceOfflineIds?: ReadonlySet<number>;
+}
+
 export function desiredStates(
   db: PanelDB,
   nodeIds: number[] | null,
   forcePausedIds?: ReadonlySet<number>,
   speedNowMs = Date.now(),
+  availabilityOverrides?: DesiredStateOverrides,
 ): Map<number, NodeState> {
   const nodes = new Map<number, NodeRow>();
   for (const n of db.listNodes()) {
@@ -79,9 +85,20 @@ export function desiredStates(
   const nowMs = Date.now();
   const nodeIsPaused = (nid: number): boolean =>
     (forcePausedIds?.has(nid) ?? false) || isNodePaused(pausedMap, nid, nowMs);
+  const nodeIsOffline = (nid: number): boolean => {
+    if (availabilityOverrides?.forceOfflineIds?.has(nid)) return true;
+    if (availabilityOverrides?.forceOnlineIds?.has(nid)) return false;
+    return (nodes.get(nid)?.status ?? 0) !== 1;
+  };
+  // 路由优选顺序：
+  // 1. 既未被手动/流量暂停又在线的节点（意外离线节点自动在隧道中跳过）；
+  // 2. 若本阶段非暂停节点全部暂时离线，仍排除手动/流量暂停节点（绝不把流量误导到配额暂停节点，也不锁死入口转发）；
+  // 3. 若本阶段全部被手动/流量暂停，由 tunnelBlockedByPause 级联暂停入口转发。
   const activeNext = (list: ChainTunnelRow[]): ChainTunnelRow[] => {
-    const active = list.filter((ct) => !nodeIsPaused(ct.nodeId));
-    return active.length > 0 ? active : list;
+    const onlineActive = list.filter((ct) => !nodeIsPaused(ct.nodeId) && !nodeIsOffline(ct.nodeId));
+    if (onlineActive.length > 0) return onlineActive;
+    const nonPaused = list.filter((ct) => !nodeIsPaused(ct.nodeId));
+    return nonPaused.length > 0 ? nonPaused : list;
   };
 
   // 1. 隧道转发链 & 监听服务

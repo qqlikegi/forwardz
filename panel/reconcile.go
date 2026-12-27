@@ -40,14 +40,22 @@ var reconcileMu sync.Mutex
 
 // desiredStates 计算指定节点（nil 表示全部节点）应有的配置
 func desiredStates(nodeIDs []int64) map[int64]*nodeState {
-	return desiredStatesWithOptions(nodeIDs, nil, nowMs())
+	return desiredStatesWithAllOptions(nodeIDs, nil, nowMs(), nil, nil)
 }
 
 func desiredStatesWithForcePaused(nodeIDs []int64, forcePaused map[int64]bool) map[int64]*nodeState {
-	return desiredStatesWithOptions(nodeIDs, forcePaused, nowMs())
+	return desiredStatesWithAllOptions(nodeIDs, forcePaused, nowMs(), nil, nil)
 }
 
 func desiredStatesWithOptions(nodeIDs []int64, forcePaused map[int64]bool, speedNowMs int64) map[int64]*nodeState {
+	return desiredStatesWithAllOptions(nodeIDs, forcePaused, speedNowMs, nil, nil)
+}
+
+func desiredStatesWithAvailability(nodeIDs []int64, forceOnline, forceOffline map[int64]bool) map[int64]*nodeState {
+	return desiredStatesWithAllOptions(nodeIDs, nil, nowMs(), forceOnline, forceOffline)
+}
+
+func desiredStatesWithAllOptions(nodeIDs []int64, forcePaused map[int64]bool, speedNowMs int64, forceOnline, forceOffline map[int64]bool) map[int64]*nodeState {
 	nodeList, err := queryList(scanNode, "SELECT "+nodeCols+" FROM node")
 	must(err)
 	nodes := map[int64]*Node{}
@@ -90,15 +98,33 @@ func desiredStatesWithOptions(nodeIDs []int64, forcePaused map[int64]bool, speed
 	nodeIsPaused := func(nid int64) bool {
 		return forcePaused[nid] || isNodePaused(pausedMap, nid, now)
 	}
+	nodeIsOffline := func(nid int64) bool {
+		if forceOffline[nid] {
+			return true
+		}
+		if forceOnline[nid] {
+			return false
+		}
+		n := nodes[nid]
+		return n == nil || n.Status != 1
+	}
+	// 路由优选顺序：在线且未暂停 > 未手动暂停（绝不误导流至配额/手动暂停节点） > 全列表
 	activeNext := func(list []*ChainTunnel) []*ChainTunnel {
-		var active []*ChainTunnel
+		var onlineActive []*ChainTunnel
+		var nonPaused []*ChainTunnel
 		for _, ct := range list {
 			if !nodeIsPaused(ct.NodeID) {
-				active = append(active, ct)
+				nonPaused = append(nonPaused, ct)
+				if !nodeIsOffline(ct.NodeID) {
+					onlineActive = append(onlineActive, ct)
+				}
 			}
 		}
-		if len(active) > 0 {
-			return active
+		if len(onlineActive) > 0 {
+			return onlineActive
+		}
+		if len(nonPaused) > 0 {
+			return nonPaused
 		}
 		return list
 	}

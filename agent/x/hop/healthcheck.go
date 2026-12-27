@@ -17,6 +17,31 @@ const (
 	minHealthCheckInterval     = 50 * time.Millisecond
 )
 
+// PeerHealthCallback 在多节点转发链后台探活检测到对端健康状态变化（健康→故障 或 故障→恢复）时触发，
+// 仅在状态跃迁瞬间回调，稳态期间零触发。
+type PeerHealthCallback func(hopName, nodeName, addr string, healthy bool)
+
+var (
+	peerHealthCbMu sync.RWMutex
+	peerHealthCb   PeerHealthCallback
+)
+
+// SetPeerHealthCallback 注册全局对端节点健康状态变化回调（用于入口/中转节点秒级通知面板）
+func SetPeerHealthCallback(cb PeerHealthCallback) {
+	peerHealthCbMu.Lock()
+	peerHealthCb = cb
+	peerHealthCbMu.Unlock()
+}
+
+func notifyPeerHealthChange(hopName, nodeName, addr string, healthy bool) {
+	peerHealthCbMu.RLock()
+	cb := peerHealthCb
+	peerHealthCbMu.RUnlock()
+	if cb != nil {
+		go cb(hopName, nodeName, addr, healthy)
+	}
+}
+
 // healthCheckLoop 在独立后台协程中对多节点 Hop 做 TCP 主动探活：
 //   - 对已标记故障的节点，每轮（默认 5 秒）探活一次：
 //     * 若仍不可达，刷新其 failTime，使 FailFilter 持续跳过该节点，业务请求永远只打健康节点（避免周期性 5s 首包慢）；
@@ -102,6 +127,7 @@ func (p *chainHop) healthCheckLoop(ctx context.Context) {
 						if m.Count() > 0 {
 							m.Reset()
 							log.Infof("health check: node %s (%s) recovered", n.Name, n.Addr)
+							notifyPeerHealthChange(p.options.name, n.Name, n.Addr, true)
 						}
 						return
 					}
@@ -118,6 +144,7 @@ func (p *chainHop) healthCheckLoop(ctx context.Context) {
 						m.Mark()
 						healthyFails[n] = 0
 						log.Warnf("health check: node %s (%s) marked unhealthy", n.Name, n.Addr)
+						notifyPeerHealthChange(p.options.name, n.Name, n.Addr, false)
 					}
 				}(node, isFailed)
 			}

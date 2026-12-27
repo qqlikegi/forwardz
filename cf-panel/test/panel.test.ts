@@ -795,7 +795,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(aUpdSvcs.length).toBeGreaterThanOrEqual(2);
     for (const s of aUpdSvcs) {
       expect(s.handler.retries).toBe(1);
-      expect(s.metadata.dialTimeout).toBe("5s");
+      expect(s.metadata.dialTimeout).toBe("2500ms");
     }
 
     // 入口 A 回报当前已同步好的配置（模拟 Go 序列化），/flow/config 对账应 0 变更收敛
@@ -1085,23 +1085,21 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(aResumeCmds.some((s) => s.startsWith(`${cascadeFwd.id}_`) && s.endsWith("_tcp"))).toBe(true);
     expect(aResumeCmds.some((s) => s.startsWith(`${cascadeFwd.id}_`) && s.endsWith("_udp"))).toBe(true);
 
-    // 恢复出口 B 后模拟出口 B 关机/离线：离线状态下暂停与恢复均应直接成功并即时更新入口 A 路由
+    // 恢复出口 B 后模拟出口 B 关机/离线：离线瞬间入口 A 自动摘除出口 B（仅剩出口 C），离线状态下手动暂停/恢复接口均直接成功且绝不向离线节点切流
     expect((await apiPost("/api/v1/node/resume", { id: exitNodeId }, adminToken)).code).toBe(0);
+    const aLenBeforeOffline = agentA.received.length;
     agentB.close();
-    await sleep(50);
+    await sleep(80);
+    const aChainAutoSkip = agentA.received.slice(aLenBeforeOffline).find((m) => m.type === "UpdateChains");
+    expect(aChainAutoSkip).toBeDefined();
+    expect(aChainAutoSkip!.data.data.hops[0].nodes).toHaveLength(1);
+    expect(aChainAutoSkip!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
 
-    const aLenBeforeOfflinePause = agentA.received.length;
     expect((await apiPost("/api/v1/node/pause", { id: exitNodeId, permanent: true }, adminToken)).code).toBe(0);
-    const aChainOfflinePause = agentA.received.slice(aLenBeforeOfflinePause).find((m) => m.type === "UpdateChains");
-    expect(aChainOfflinePause).toBeDefined();
-    expect(aChainOfflinePause!.data.data.hops[0].nodes).toHaveLength(1);
-    expect(aChainOfflinePause!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
-
     const aLenBeforeOfflineResume = agentA.received.length;
     expect((await apiPost("/api/v1/node/resume", { id: exitNodeId }, adminToken)).code).toBe(0);
-    const aChainOfflineResume = agentA.received.slice(aLenBeforeOfflineResume).find((m) => m.type === "UpdateChains");
-    expect(aChainOfflineResume).toBeDefined();
-    expect(aChainOfflineResume!.data.data.hops[0].nodes).toHaveLength(2);
+    // 取消手动暂停时出口 B 仍处于离线状态，入口 A 保持跳过出口 B，直到其重新开机上线才切回
+    expect(agentA.received.slice(aLenBeforeOfflineResume).some((m) => m.type === "UpdateChains")).toBe(false);
 
     // 9e. 验证系统设置「配置同步」接口：两阶段重推所有在线节点协议/限速/监听/转发链/转发服务，离线节点直接跳过不阻塞
     const aLenBeforeSync = agentA.received.length;
@@ -3351,7 +3349,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
 
     expect(dialer.type).toBe("anytls");
     expect(listener.type).toBe("anytls");
-    expect(dialer.metadata.handshakeTimeout).toBe("5s");
+    expect(dialer.metadata.handshakeTimeout).toBe("2500ms");
     expect(dialer.metadata.password).toBe(anytlsPassword(7, exitSecret));
     expect(listener.metadata.password).toBe(dialer.metadata.password);
     expect(dialer.metadata.password).toHaveLength(32);
@@ -3719,6 +3717,169 @@ describe("ForwardZ CF Panel End-to-End", () => {
       agIn.close();
       agFree.close();
       agBusy.close();
+    }
+  });
+
+  it("auto-skips unexpectedly offline nodes in tunnels, verifies PeerHealthEvent via 3s HealthPing, auto-restores on reconnect, and never unpauses manually paused nodes", async () => {
+    const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+    const adminToken = st.data?.needSetup
+      ? (
+          await apiPost<{ token: string }>("/api/v1/setup/init", {
+            username: "dnsadmin",
+            password: "DnsPassword#2026",
+          })
+        ).data.token
+      : (
+          await apiPost<{ token: string }>("/api/v1/user/login", {
+            username: "dnsadmin",
+            password: "DnsPassword#2026",
+          })
+        ).data.token;
+
+    for (const n of [
+      { name: "AutoSkipIn", serverIp: "10.95.0.1", port: "41000-41020" },
+      { name: "AutoSkipOut1", serverIp: "10.95.0.2", port: "41000-41020" },
+      { name: "AutoSkipOut2", serverIp: "10.95.0.3", port: "41000-41020" },
+      { name: "AutoSkipOutManual", serverIp: "10.95.0.4", port: "41000-41020" },
+    ]) {
+      expect((await apiPost("/api/v1/node/create", n, adminToken)).code).toBe(0);
+    }
+    const list = (await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, adminToken)).data;
+    const nIn = list.find((n) => n.name === "AutoSkipIn")!;
+    const nOut1 = list.find((n) => n.name === "AutoSkipOut1")!;
+    const nOut2 = list.find((n) => n.name === "AutoSkipOut2")!;
+    const nOutMan = list.find((n) => n.name === "AutoSkipOutManual")!;
+    const secretOf = async (id: number) =>
+      /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id }, adminToken)).data)![1];
+
+    const secIn = await secretOf(nIn.id);
+    const secOut1 = await secretOf(nOut1.id);
+    const secOut2 = await secretOf(nOut2.id);
+    const secOutMan = await secretOf(nOutMan.id);
+
+    const agIn = await connectFakeAgent(secIn);
+    const agOut1 = await connectFakeAgent(secOut1);
+    let out2Blackhole = false;
+    let agOut2 = await connectFakeAgent(secOut2, (cmd) => {
+      if (out2Blackhole && cmd.type === "HealthPing") return null; // 模拟硬断电：对 HealthPing 完全无响应
+      return {};
+    });
+    let agOutMan = await connectFakeAgent(secOutMan);
+
+    try {
+      // 创建 1 入口 -> 3 出口的轮询隧道
+      expect(
+        (
+          await apiPost(
+            "/api/v1/tunnel/create",
+            {
+              name: "AutoSkip-Tunnel",
+              type: 2,
+              flow: 2,
+              trafficRatio: 1,
+              inNodeId: [{ nodeId: nIn.id, chainType: 1 }],
+              chainNodes: [],
+              outNodeId: [
+                { nodeId: nOut1.id, chainType: 3, protocol: "anytls", strategy: "round" },
+                { nodeId: nOut2.id, chainType: 3, protocol: "anytls", strategy: "round" },
+                { nodeId: nOutMan.id, chainType: 3, protocol: "anytls", strategy: "round" },
+              ],
+            },
+            adminToken,
+          )
+        ).code,
+      ).toBe(0);
+      const tList = (await apiPost<Array<{ id: number; name: string }>>("/api/v1/tunnel/list", {}, adminToken)).data;
+      const tid = tList.find((t) => t.name === "AutoSkip-Tunnel")!.id;
+
+      // 手动永久暂停 OutManual（如流量用尽节点）
+      expect((await apiPost("/api/v1/node/pause", { id: nOutMan.id, permanent: true }, adminToken)).code).toBe(0);
+
+      // 1. 入口上报 PeerHealthEvent 称 Out1 故障，但 Out1 实际在线能回 HealthPing（模拟仅入口→出口被墙）-> 绝不误杀 Out1
+      const inLenBeforeFalse = agIn.received.length;
+      agIn.sendEncrypted({
+        type: "PeerHealthEvent",
+        data: { hop: `hop_${tid}`, nodeName: `node_${nOut1.id}`, nodeId: nOut1.id, healthy: false },
+      });
+      await sleep(200);
+      expect(agOut1.received.some((m) => m.type === "HealthPing")).toBe(true);
+      let curNodes = (
+        await apiPost<Array<{ id: number; status: number; paused?: boolean; autoSkipped?: boolean }>>(
+          "/api/v1/node/list",
+          {},
+          adminToken,
+        )
+      ).data;
+      expect(curNodes.find((n) => n.id === nOut1.id)?.status).toBe(1);
+      expect(agIn.received.slice(inLenBeforeFalse).some((m) => m.type === "UpdateChains")).toBe(false);
+
+      // 2. 模拟 Out2 意外硬断电（WS 半开不回包），入口上报 PeerHealthEvent -> 面板 3s HealthPing 超时后立刻置离线并从隧道摘除 Out2
+      out2Blackhole = true;
+      const inLenBeforeDead = agIn.received.length;
+      agIn.sendEncrypted({
+        type: "PeerHealthEvent",
+        data: { hop: `hop_${tid}`, nodeName: `node_${nOut2.id}`, nodeId: nOut2.id, healthy: false },
+      });
+      await sleep(3400);
+
+      curNodes = (
+        await apiPost<Array<{ id: number; status: number; paused: boolean; autoSkipped?: boolean }>>(
+          "/api/v1/node/list",
+          {},
+          adminToken,
+        )
+      ).data;
+      const out2Row = curNodes.find((n) => n.id === nOut2.id)!;
+      expect(out2Row.status).toBe(0);
+      expect(out2Row.paused).toBe(false);
+      expect(out2Row.autoSkipped).toBe(true);
+
+      const chainAfterDead = agIn.received
+        .slice(inLenBeforeDead)
+        .filter((m) => m.type === "UpdateChains")
+        .pop();
+      expect(chainAfterDead).toBeDefined();
+      const hopNodeNamesAfterDead = chainAfterDead!.data.data.hops[0].nodes.map((x: any) => x.name);
+      expect(hopNodeNamesAfterDead).toEqual([`node_${nOut1.id}`]);
+
+      // 手动诊断应立即识别离线自动跳过，而不耗时探测死节点
+      const diag = await apiPost<{ results: Array<{ targetIp: string; paused?: boolean; message: string }> }>(
+        "/api/v1/tunnel/diagnose",
+        { tunnelId: tid },
+        adminToken,
+      );
+      expect(diag.code).toBe(0);
+      expect(
+        diag.data.results.some((r) => r.targetIp === "10.95.0.3" && r.paused === true && r.message.includes("自动跳过")),
+      ).toBe(true);
+
+      // 3. Out2 重新开机上线 -> 自动恢复回隧道轮询，取消跳过！
+      out2Blackhole = false;
+      const inLenBeforeRevive = agIn.received.length;
+      agOut2 = await connectFakeAgent(secOut2);
+      await sleep(250);
+      const chainAfterRevive = agIn.received
+        .slice(inLenBeforeRevive)
+        .filter((m) => m.type === "UpdateChains")
+        .pop();
+      expect(chainAfterRevive).toBeDefined();
+      const hopNodeNamesAfterRevive = chainAfterRevive!.data.data.hops[0].nodes.map((x: any) => x.name);
+      expect(hopNodeNamesAfterRevive).toEqual([`node_${nOut1.id}`, `node_${nOut2.id}`]);
+
+      // 4. 手动暂停的 OutManual 断线重连上线 -> 必须严格维持手动暂停，绝不能误恢复到隧道中
+      agOutMan.close();
+      await sleep(100);
+      const inLenBeforeManReconn = agIn.received.length;
+      agOutMan = await connectFakeAgent(secOutMan);
+      await sleep(250);
+      expect(agIn.received.slice(inLenBeforeManReconn).some((m) => m.type === "UpdateChains")).toBe(false);
+
+      expect((await apiPost("/api/v1/tunnel/delete", { id: tid }, adminToken)).code).toBe(0);
+    } finally {
+      agIn.close();
+      agOut1.close();
+      agOut2.close();
+      agOutMan.close();
     }
   });
 });

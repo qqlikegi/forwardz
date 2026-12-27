@@ -51,8 +51,8 @@ func agentDeleteLimiter(nodeID int64, name string) *AgentResult {
 const (
 	chainFailTimeoutNs   = int64(30000000000) // 30 秒（纳秒）
 	forwardFailTimeout   = "30s"
-	serviceDialTimeout   = "5s"
-	handshakeTimeout     = "5s"
+	serviceDialTimeout   = "2500ms"
+	handshakeTimeout     = "2500ms"
 	muxKeepaliveInterval = "5s"
 	muxKeepaliveTimeout  = "15s"
 )
