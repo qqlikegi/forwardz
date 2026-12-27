@@ -205,24 +205,46 @@ func (h *Hub) recordTelemetryFrame(nodeID int64, payload []byte) *NodeSystemInfo
 	if _, ok := parsed["memory_usage"]; !ok {
 		return nil
 	}
-	curUp := parseAnyInt64(parsed["bytes_transmitted"])
-	curDown := parseAnyInt64(parsed["bytes_received"])
-	curUptime := parseAnyInt64(parsed["uptime"])
+	rawUp := maxInt64(0, parseAnyInt64(parsed["bytes_transmitted"]))
+	rawDown := maxInt64(0, parseAnyInt64(parsed["bytes_received"]))
+	curUptime := maxInt64(0, parseAnyInt64(parsed["uptime"]))
 	cpuVal, cpuOK := parseAnyFloat(parsed["cpu_usage"])
 	memVal, memOK := parseAnyFloat(parsed["memory_usage"])
 
 	h.mu.Lock()
 	h.ensureTelemetryLoadedLocked()
 	prev := h.telemetry[nodeID]
+	var offsetUp, offsetDown int64
+	prevRawUp, prevRawDown := rawUp, rawDown
+	rebooted := false
+	wrapped := false
+	if prev != nil {
+		offsetUp = prev.TrafficOffsetUp
+		offsetDown = prev.TrafficOffsetDown
+		prevRawUp = prev.rawUpload()
+		prevRawDown = prev.rawDownload()
+		rebooted = prev.Uptime > 0 && curUptime > 0 && curUptime < prev.Uptime
+		if rebooted || rawUp < prevRawUp {
+			offsetUp = prev.UploadTraffic
+			wrapped = true
+		}
+		if rebooted || rawDown < prevRawDown {
+			offsetDown = prev.DownloadTraffic
+			wrapped = true
+		}
+	}
+	totalUp := offsetUp + rawUp
+	totalDown := offsetDown + rawDown
+
 	var upSpeed, downSpeed float64
-	if prev != nil && prev.Uptime > 0 {
+	if prev != nil && prev.Uptime > 0 && !rebooted {
 		dt := curUptime - prev.Uptime
 		if dt > 0 && dt <= 120 {
-			if curUp >= prev.UploadTraffic {
-				upSpeed = float64(curUp-prev.UploadTraffic) / float64(dt)
+			if rawUp >= prevRawUp {
+				upSpeed = float64(rawUp-prevRawUp) / float64(dt)
 			}
-			if curDown >= prev.DownloadTraffic {
-				downSpeed = float64(curDown-prev.DownloadTraffic) / float64(dt)
+			if rawDown >= prevRawDown {
+				downSpeed = float64(rawDown-prevRawDown) / float64(dt)
 			}
 		} else if dt == 0 {
 			upSpeed = prev.UploadSpeed
@@ -236,19 +258,23 @@ func (h *Hub) recordTelemetryFrame(nodeID int64, payload []byte) *NodeSystemInfo
 		memVal = prev.MemoryUsage
 	}
 	snap := &NodeSystemInfo{
-		CPUUsage:        cpuVal,
-		MemoryUsage:     memVal,
-		UploadTraffic:   curUp,
-		DownloadTraffic: curDown,
-		UploadSpeed:     upSpeed,
-		DownloadSpeed:   downSpeed,
-		Uptime:          curUptime,
+		CPUUsage:           cpuVal,
+		MemoryUsage:        memVal,
+		UploadTraffic:      totalUp,
+		DownloadTraffic:    totalDown,
+		UploadSpeed:        upSpeed,
+		DownloadSpeed:      downSpeed,
+		Uptime:             curUptime,
+		RawUploadTraffic:   rawUp,
+		RawDownloadTraffic: rawDown,
+		TrafficOffsetUp:    offsetUp,
+		TrafficOffsetDown:  offsetDown,
 	}
 	h.telemetry[nodeID] = snap
 	cp := *snap
 	h.telemetryDirty = true
 	now := nowMs()
-	if prev == nil || now-h.lastTelemetrySave >= 60_000 {
+	if prev == nil || wrapped || now-h.lastTelemetrySave >= 60_000 {
 		h.persistTelemetryLocked()
 	}
 	h.mu.Unlock()
@@ -659,8 +685,15 @@ func (h *Hub) onMessage(c *wsConn, raw []byte) {
 		if snap := h.recordTelemetryFrame(c.id, payload); snap != nil {
 			go processNodeTrafficPauseSample(c.id, snap)
 			go dnsEngine.onTelemetrySample(c.id, snap)
-			// 仅将真实系统监控帧转发给管理员页，避免 PingResponse/命令回包冲掉监控数据
-			msg, _ := json.Marshal(map[string]any{"id": strconv.FormatInt(c.id, 10), "type": "info", "data": string(payload)})
+			// 仅将真实系统监控帧转发给管理员页，并写入跨重启累计不归零的总流量
+			adminData, _ := json.Marshal(map[string]any{
+				"uptime":            snap.Uptime,
+				"bytes_transmitted": snap.UploadTraffic,
+				"bytes_received":    snap.DownloadTraffic,
+				"cpu_usage":         snap.CPUUsage,
+				"memory_usage":      snap.MemoryUsage,
+			})
+			msg, _ := json.Marshal(map[string]any{"id": strconv.FormatInt(c.id, 10), "type": "info", "data": string(adminData)})
 			h.mu.RLock()
 			admins := make([]*wsConn, 0, len(h.admins))
 			for a := range h.admins {

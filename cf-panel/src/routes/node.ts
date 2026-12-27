@@ -107,6 +107,12 @@ export interface NodeTelemetrySnapshot {
   uploadSpeed: number;
   downloadSpeed: number;
   uptime: number;
+  /** 最近一帧网卡原始累计字节（用于识别重启归零、计算网速与驱动周期流量暂停） */
+  rawUploadTraffic?: number;
+  rawDownloadTraffic?: number;
+  /** 历次 VPS 重启前已固化的历史累计偏移（bytes） */
+  trafficOffsetUp?: number;
+  trafficOffsetDown?: number;
 }
 
 const NODE_LAST_TELEMETRY_KEY = "node_last_telemetry";
@@ -121,14 +127,24 @@ export function loadNodeTelemetryMap(db: PanelDB): Map<number, NodeTelemetrySnap
     for (const [k, v] of Object.entries(obj)) {
       const id = parseInt(k, 10);
       if (!Number.isFinite(id) || id <= 0 || !v || typeof v !== "object") continue;
+      const up = Number.isFinite(Number(v.uploadTraffic)) ? Number(v.uploadTraffic) : 0;
+      const down = Number.isFinite(Number(v.downloadTraffic)) ? Number(v.downloadTraffic) : 0;
+      const rawUp = Number.isFinite(Number(v.rawUploadTraffic)) ? Number(v.rawUploadTraffic) : up;
+      const rawDown = Number.isFinite(Number(v.rawDownloadTraffic)) ? Number(v.rawDownloadTraffic) : down;
+      const offUp = Number.isFinite(Number(v.trafficOffsetUp)) ? Number(v.trafficOffsetUp) : 0;
+      const offDown = Number.isFinite(Number(v.trafficOffsetDown)) ? Number(v.trafficOffsetDown) : 0;
       map.set(id, {
         cpuUsage: Number.isFinite(Number(v.cpuUsage)) ? Number(v.cpuUsage) : 0,
         memoryUsage: Number.isFinite(Number(v.memoryUsage)) ? Number(v.memoryUsage) : 0,
-        uploadTraffic: Number.isFinite(Number(v.uploadTraffic)) ? Number(v.uploadTraffic) : 0,
-        downloadTraffic: Number.isFinite(Number(v.downloadTraffic)) ? Number(v.downloadTraffic) : 0,
+        uploadTraffic: up,
+        downloadTraffic: down,
         uploadSpeed: Number.isFinite(Number(v.uploadSpeed)) ? Number(v.uploadSpeed) : 0,
         downloadSpeed: Number.isFinite(Number(v.downloadSpeed)) ? Number(v.downloadSpeed) : 0,
         uptime: Number.isFinite(Number(v.uptime)) ? Number(v.uptime) : 0,
+        rawUploadTraffic: rawUp,
+        rawDownloadTraffic: rawDown,
+        trafficOffsetUp: offUp,
+        trafficOffsetDown: offDown,
       });
     }
   } catch {
@@ -474,16 +490,17 @@ export async function handleNodeTrafficPauseSave(
       curNow,
     );
 
-    const keepCounters =
-      enabled &&
-      !resetCounter &&
-      Boolean(existing?.enabled) &&
-      existing!.cycleStartMs === win.cycleStartMs;
+    // 若旧规则本身仍在有效周期内且未主动点“清零”，修改限额、账单日、周期类型、重置时刻或开关后一律保留并合并历史已用流量
+    const existingActiveCycle = Boolean(
+      existing && (existing.cycleEndMs <= 0 || curNow < existing.cycleEndMs),
+    );
+    const keepCounters = !resetCounter && existingActiveCycle;
+    const keepSampleBaseline = keepCounters && Boolean(existing?.enabled);
 
     const nextPolicy: NodeTrafficPausePolicy = {
       enabled,
       cycleType,
-      resetDay: cycleType === "natural_month" ? 1 : resetDay,
+      resetDay: cycleType === "monthly_day" ? resetDay : 1,
       cycleDays,
       anchorDate,
       resetHour,
@@ -495,13 +512,13 @@ export async function handleNodeTrafficPauseSave(
       cycleEndMs: win.cycleEndMs,
       usedUpBytes: keepCounters ? existing!.usedUpBytes : 0,
       usedDownBytes: keepCounters ? existing!.usedDownBytes : 0,
-      lastSampleUpBytes: keepCounters
+      lastSampleUpBytes: keepSampleBaseline
         ? existing!.lastSampleUpBytes
-        : Math.max(0, Math.trunc(snap?.uploadTraffic ?? 0)),
-      lastSampleDownBytes: keepCounters
+        : Math.max(0, Math.trunc(snap?.rawUploadTraffic ?? snap?.uploadTraffic ?? 0)),
+      lastSampleDownBytes: keepSampleBaseline
         ? existing!.lastSampleDownBytes
-        : Math.max(0, Math.trunc(snap?.downloadTraffic ?? 0)),
-      lastSampleUptime: keepCounters
+        : Math.max(0, Math.trunc(snap?.rawDownloadTraffic ?? snap?.downloadTraffic ?? 0)),
+      lastSampleUptime: keepSampleBaseline
         ? existing!.lastSampleUptime
         : Math.max(0, Math.trunc(snap?.uptime ?? 0)),
       triggeredCycleStartMs: 0,

@@ -160,4 +160,37 @@ func TestAnyTLSChainAndServiceCommands(t *testing.T) {
 	}
 }
 
+func TestRecordTelemetryFrameAccumulatesAcrossReboot(t *testing.T) {
+	testHub := &Hub{
+		nodes:            map[int64]*wsConn{},
+		admins:           map[*wsConn]struct{}{},
+		upgradeStates:    map[int64]*NodeUpgradeState{},
+		telemetry:        map[int64]*NodeSystemInfo{},
+		telemetryLoaded:  true,
+		peerVerifyInUse:  map[int64]bool{},
+		peerVerifyLastMs: map[int64]int64{},
+	}
+	const gb = int64(1024 * 1024 * 1024)
+	s1 := testHub.recordTelemetryFrame(99, []byte(`{"uptime":10000,"bytes_transmitted":10737418240,"bytes_received":21474836480,"cpu_usage":10,"memory_usage":20}`))
+	if s1 == nil || s1.UploadTraffic != 10*gb || s1.DownloadTraffic != 20*gb {
+		t.Fatalf("frame 1 mismatch: %+v", s1)
+	}
+	s2 := testHub.recordTelemetryFrame(99, []byte(`{"uptime":10010,"bytes_transmitted":12884901888,"bytes_received":26843545600,"cpu_usage":12,"memory_usage":22}`))
+	if s2 == nil || s2.UploadTraffic != 12*gb || s2.DownloadTraffic != 25*gb {
+		t.Fatalf("frame 2 mismatch: %+v", s2)
+	}
+	// 模拟 VPS 意外断电重启：uptime 归小、内核网卡从 1GB/2GB 重新计数 -> 累计流量无缝接着累加，绝不归零
+	s3 := testHub.recordTelemetryFrame(99, []byte(`{"uptime":15,"bytes_transmitted":1073741824,"bytes_received":2147483648,"cpu_usage":5,"memory_usage":15}`))
+	if s3 == nil || s3.UploadTraffic != 13*gb || s3.DownloadTraffic != 27*gb || s3.rawUpload() != 1*gb || s3.rawDownload() != 2*gb {
+		t.Fatalf("frame 3 post-reboot mismatch: %+v", s3)
+	}
+	s4 := testHub.recordTelemetryFrame(99, []byte(`{"uptime":25,"bytes_transmitted":3221225472,"bytes_received":5368709120,"cpu_usage":8,"memory_usage":18}`))
+	if s4 == nil || s4.UploadTraffic != 15*gb || s4.DownloadTraffic != 30*gb {
+		t.Fatalf("frame 4 post-reboot mismatch: %+v", s4)
+	}
+	if s4.UploadSpeed <= 0 || s4.DownloadSpeed <= 0 {
+		t.Fatalf("expected positive post-reboot speed: %+v", s4)
+	}
+}
+
 func strPtrForTest(s string) *string { return &s }

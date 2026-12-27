@@ -349,13 +349,15 @@ export default function NodePage() {
           const nextList: Node[] = res.data.map((node: any) => {
             const existing = prevMap.get(node.id);
             const backendInfo = normalizeSystemInfo(node.systemInfo);
-            // 优先保留最新 uptime 的监控快照，避免刷新列表时倒退或闪空
+            // 优先采用累计流量更新或开机时长更大的最新快照（VPS 重启后 uptime 变小但累计流量持续增长，需及时采纳）
             let resolvedSystemInfo =
               existing?.systemInfo ?? backendInfo ?? cachedTelemetry[node.id] ?? null;
             if (
               existing?.systemInfo &&
               backendInfo &&
-              backendInfo.uptime > existing.systemInfo.uptime
+              (backendInfo.uploadTraffic > existing.systemInfo.uploadTraffic ||
+                backendInfo.downloadTraffic > existing.systemInfo.downloadTraffic ||
+                backendInfo.uptime > existing.systemInfo.uptime)
             ) {
               resolvedSystemInfo = backendInfo;
             }
@@ -1791,11 +1793,11 @@ export default function NodePage() {
                 nowMs,
               );
               const existingTp = nodeToPause?.trafficPause;
+              const existingActiveCycle =
+                Boolean(existingTp) &&
+                ((existingTp!.cycleEndMs ?? 0) <= 0 || nowMs < existingTp!.cycleEndMs);
               const existingTrackedBytes =
-                existingTp &&
-                existingTp.enabled &&
-                existingTp.cycleStartMs === tpCycleWin.cycleStartMs &&
-                !tpResetCounter
+                existingTp && existingActiveCycle && !tpResetCounter
                   ? tpCountMode === 'up'
                     ? existingTp.usedUpBytes
                     : tpCountMode === 'down'
@@ -2118,9 +2120,9 @@ export default function NodePage() {
                               <div>
                                 <div className="h-5 mb-1 flex items-center justify-between gap-2">
                                   <span className="text-xs font-medium text-default-600">
-                                    已用校准偏移（选填）
+                                    已用校准偏移（与已统计合并）
                                   </span>
-                                  {existingTp?.enabled && existingTrackedBytes > 0 && (
+                                  {existingTrackedBytes > 0 && (
                                     <button
                                       type="button"
                                       onClick={() => setTpResetCounter((v) => !v)}
@@ -2158,11 +2160,17 @@ export default function NodePage() {
                                 </span>
                               </div>
                               <div className="flex items-center justify-between gap-2 flex-wrap">
-                                <span className="text-default-500">本周期用量 / 上限</span>
+                                <span className="text-default-500">本周期合并用量 / 上限</span>
                                 <span className="font-mono font-semibold text-foreground">
                                   {formatTraffic(previewUsedBytes)} / {isValidNumber(tpLimitGb, 1) ? tpLimitGb : '-'} GB
                                 </span>
                               </div>
+                              {existingTrackedBytes > 0 && (
+                                <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-default-400">
+                                  <span>已自动保留历史已统计流量（修改日期/限额不清零）</span>
+                                  <span className="font-mono">{formatTraffic(existingTrackedBytes)}</span>
+                                </div>
+                              )}
                               <p className="text-[11px] text-default-400 pt-0.5">
                                 达到上限后将自动暂停本节点，并于{' '}
                                 <strong className="text-foreground">

@@ -3882,4 +3882,173 @@ describe("ForwardZ CF Panel End-to-End", () => {
       agOutMan.close();
     }
   });
+
+  it("accumulates node monitor traffic across VPS reboots without resetting and preserves used traffic when editing traffic-pause dates/limits", async () => {
+    const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+    const adminToken = st.data?.needSetup
+      ? (
+          await apiPost<{ token: string }>("/api/v1/setup/init", {
+            username: "dnsadmin",
+            password: "DnsPassword#2026",
+          })
+        ).data.token
+      : (
+          await apiPost<{ token: string }>("/api/v1/user/login", {
+            username: "dnsadmin",
+            password: "DnsPassword#2026",
+          })
+        ).data.token;
+
+    expect(
+      (
+        await apiPost(
+          "/api/v1/node/create",
+          { name: "PersistTrafficNode", serverIp: "10.96.0.1", port: "42000-42010" },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    const list = (await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, adminToken)).data;
+    const node = list.find((n) => n.name === "PersistTrafficNode")!;
+    const secret = /-s (\S+)/.exec(
+      (await apiPost<string>("/api/v1/node/install", { id: node.id }, adminToken)).data,
+    )![1];
+
+    const ag = await connectFakeAgent(secret);
+    const GB = 1024 * 1024 * 1024;
+    try {
+      // 1. 启用周期流量暂停（自然月 100GB）
+      expect(
+        (
+          await apiPost(
+            "/api/v1/node/traffic-pause/save",
+            {
+              id: node.id,
+              enabled: true,
+              cycleType: "natural_month",
+              resetHour: 6,
+              resetMinute: 0,
+              countMode: "both",
+              limitGb: 100,
+              usedOffsetGb: 0,
+            },
+            adminToken,
+          )
+        ).code,
+      ).toBe(0);
+
+      // 重启前两帧：基线 10GB/20GB -> 增长到 12GB/25GB（增量 +2GB上 / +5GB下 = +7GB）
+      ag.sendEncrypted({
+        uptime: 10000,
+        bytes_transmitted: 10 * GB,
+        bytes_received: 20 * GB,
+        cpu_usage: 10,
+        memory_usage: 25,
+      });
+      await sleep(50);
+      ag.sendEncrypted({
+        uptime: 10010,
+        bytes_transmitted: 12 * GB,
+        bytes_received: 25 * GB,
+        cpu_usage: 15,
+        memory_usage: 30,
+      });
+      await sleep(50);
+
+      // 2. 模拟 VPS 意外断电重启：uptime 归小至 15s，网卡重新从 1GB/2GB 起步 -> 再增长到 3GB/5GB
+      ag.sendEncrypted({
+        uptime: 15,
+        bytes_transmitted: 1 * GB,
+        bytes_received: 2 * GB,
+        cpu_usage: 5,
+        memory_usage: 18,
+      });
+      await sleep(50);
+      ag.sendEncrypted({
+        uptime: 25,
+        bytes_transmitted: 3 * GB,
+        bytes_received: 5 * GB,
+        cpu_usage: 8,
+        memory_usage: 20,
+      });
+      await sleep(80);
+
+      let curList = (
+        await apiPost<
+          Array<{
+            id: number;
+            systemInfo: {
+              uploadTraffic: number;
+              downloadTraffic: number;
+              uploadSpeed: number;
+              downloadSpeed: number;
+              uptime: number;
+            };
+            trafficPause: { usedUpBytes: number; usedDownBytes: number; usedBytes: number; usedOffsetGb: number };
+          }>
+        >("/api/v1/node/list", {}, adminToken)
+      ).data;
+      const cur = curList.find((n) => n.id === node.id)!;
+      // 节点监控累计流量无缝累加：12+3=15GB 上行、25+5=30GB 下行，绝不归零！
+      expect(cur.systemInfo.uploadTraffic).toBe(15 * GB);
+      expect(cur.systemInfo.downloadTraffic).toBe(30 * GB);
+      expect(cur.systemInfo.uploadSpeed).toBeGreaterThan(0);
+      expect(cur.systemInfo.downloadSpeed).toBeGreaterThan(0);
+      // 周期流量暂停只按原始增量计：(+2+1+2)=5GB 上行、(+5+2+3)=10GB 下行 = 15GB，绝无重复累加！
+      expect(cur.trafficPause.usedUpBytes).toBe(5 * GB);
+      expect(cur.trafficPause.usedDownBytes).toBe(10 * GB);
+      expect(cur.trafficPause.usedBytes).toBe(15 * GB);
+
+      // 3. 修改流量暂停的账单日、重置时刻、上限与校准偏移（例如改为每月 15 号 00:00、上限 200GB、偏移 4GB）：
+      //    必须保留并合并原来的 15GB 已统计流量 -> 15GB + 4GB = 19GB，绝不清零！
+      const editTp = await apiPost<{
+        trafficPause: { usedUpBytes: number; usedDownBytes: number; usedBytes: number; limitGb: number };
+      }>(
+        "/api/v1/node/traffic-pause/save",
+        {
+          id: node.id,
+          enabled: true,
+          cycleType: "monthly_day",
+          resetDay: 15,
+          resetHour: 0,
+          resetMinute: 0,
+          countMode: "both",
+          limitGb: 200,
+          usedOffsetGb: 4,
+          resetCounter: false,
+        },
+        adminToken,
+      );
+      expect(editTp.code).toBe(0);
+      expect(editTp.data.trafficPause.usedUpBytes).toBe(5 * GB);
+      expect(editTp.data.trafficPause.usedDownBytes).toBe(10 * GB);
+      expect(editTp.data.trafficPause.usedBytes).toBe(19 * GB);
+
+      // 4. 仅显式点 resetCounter: true 时才清零已统计计数
+      const resetTp = await apiPost<{
+        trafficPause: { usedUpBytes: number; usedDownBytes: number; usedBytes: number };
+      }>(
+        "/api/v1/node/traffic-pause/save",
+        {
+          id: node.id,
+          enabled: true,
+          cycleType: "monthly_day",
+          resetDay: 15,
+          resetHour: 0,
+          resetMinute: 0,
+          countMode: "both",
+          limitGb: 200,
+          usedOffsetGb: 0,
+          resetCounter: true,
+        },
+        adminToken,
+      );
+      expect(resetTp.code).toBe(0);
+      expect(resetTp.data.trafficPause.usedUpBytes).toBe(0);
+      expect(resetTp.data.trafficPause.usedDownBytes).toBe(0);
+      expect(resetTp.data.trafficPause.usedBytes).toBe(0);
+    } finally {
+      ag.close();
+    }
+  });
 });

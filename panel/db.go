@@ -202,13 +202,37 @@ type Node struct {
 }
 
 type NodeSystemInfo struct {
-	CPUUsage        float64 `json:"cpuUsage"`
-	MemoryUsage     float64 `json:"memoryUsage"`
-	UploadTraffic   int64   `json:"uploadTraffic"`
-	DownloadTraffic int64   `json:"downloadTraffic"`
-	UploadSpeed     float64 `json:"uploadSpeed"`
-	DownloadSpeed   float64 `json:"downloadSpeed"`
-	Uptime          int64   `json:"uptime"`
+	CPUUsage           float64 `json:"cpuUsage"`
+	MemoryUsage        float64 `json:"memoryUsage"`
+	UploadTraffic      int64   `json:"uploadTraffic"`
+	DownloadTraffic    int64   `json:"downloadTraffic"`
+	UploadSpeed        float64 `json:"uploadSpeed"`
+	DownloadSpeed      float64 `json:"downloadSpeed"`
+	Uptime             int64   `json:"uptime"`
+	RawUploadTraffic   int64   `json:"rawUploadTraffic,omitempty"`
+	RawDownloadTraffic int64   `json:"rawDownloadTraffic,omitempty"`
+	TrafficOffsetUp    int64   `json:"trafficOffsetUp,omitempty"`
+	TrafficOffsetDown  int64   `json:"trafficOffsetDown,omitempty"`
+}
+
+func (s *NodeSystemInfo) rawUpload() int64 {
+	if s == nil {
+		return 0
+	}
+	if s.RawUploadTraffic > 0 || s.TrafficOffsetUp > 0 {
+		return s.RawUploadTraffic
+	}
+	return s.UploadTraffic
+}
+
+func (s *NodeSystemInfo) rawDownload() int64 {
+	if s == nil {
+		return 0
+	}
+	if s.RawDownloadTraffic > 0 || s.TrafficOffsetDown > 0 {
+		return s.RawDownloadTraffic
+	}
+	return s.DownloadTraffic
 }
 
 const nodeCols = "id, created_time, updated_time, status, name, secret, server_ip, version, port, http, tls, socks, interface_name, tcp_listen_addr, udp_listen_addr"

@@ -290,7 +290,13 @@ export function policyLimitBytes(policy: NodeTrafficPausePolicy): number {
 export function rolloverPolicyIfNeeded(
   policy: NodeTrafficPausePolicy,
   nowMs = Date.now(),
-  baseline?: { uploadTraffic: number; downloadTraffic: number; uptime: number } | null,
+  baseline?: {
+    uploadTraffic: number;
+    downloadTraffic: number;
+    uptime: number;
+    rawUploadTraffic?: number;
+    rawDownloadTraffic?: number;
+  } | null,
 ): boolean {
   if (policy.cycleStartMs > 0 && policy.cycleEndMs > policy.cycleStartMs && nowMs < policy.cycleEndMs) {
     return false;
@@ -304,8 +310,14 @@ export function rolloverPolicyIfNeeded(
   policy.triggeredCycleStartMs = 0;
   policy.bypassCycleStartMs = 0;
   if (baseline) {
-    policy.lastSampleUpBytes = Math.max(0, Math.trunc(baseline.uploadTraffic));
-    policy.lastSampleDownBytes = Math.max(0, Math.trunc(baseline.downloadTraffic));
+    policy.lastSampleUpBytes = Math.max(
+      0,
+      Math.trunc(baseline.rawUploadTraffic ?? baseline.uploadTraffic),
+    );
+    policy.lastSampleDownBytes = Math.max(
+      0,
+      Math.trunc(baseline.rawDownloadTraffic ?? baseline.downloadTraffic),
+    );
     policy.lastSampleUptime = Math.max(0, Math.trunc(baseline.uptime));
   } else {
     policy.lastSampleUpBytes = 0;
@@ -322,7 +334,13 @@ export function rolloverPolicyIfNeeded(
  */
 export function ingestNodeTrafficSample(
   policy: NodeTrafficPausePolicy,
-  snap: { uploadTraffic: number; downloadTraffic: number; uptime: number },
+  snap: {
+    uploadTraffic: number;
+    downloadTraffic: number;
+    uptime: number;
+    rawUploadTraffic?: number;
+    rawDownloadTraffic?: number;
+  },
   nowMs = Date.now(),
 ): {
   changed: boolean;
@@ -333,8 +351,8 @@ export function ingestNodeTrafficSample(
   if (!policy.enabled) {
     return { changed: false, rolledOver: false, shouldAutoPause: false, resumeAt: 0 };
   }
-  const curUp = Math.max(0, Math.trunc(snap.uploadTraffic));
-  const curDown = Math.max(0, Math.trunc(snap.downloadTraffic));
+  const curUp = Math.max(0, Math.trunc(snap.rawUploadTraffic ?? snap.uploadTraffic));
+  const curDown = Math.max(0, Math.trunc(snap.rawDownloadTraffic ?? snap.downloadTraffic));
   const curUptime = Math.max(0, Math.trunc(snap.uptime));
 
   const rolledOver = rolloverPolicyIfNeeded(policy, nowMs, {

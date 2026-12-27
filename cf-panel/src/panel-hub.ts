@@ -616,22 +616,42 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       if (!parsed || typeof parsed !== "object" || parsed.memory_usage === undefined) return null;
       const map = this.getTelemetryMap();
       const prev = map.get(nodeId);
-      const currentUpload = parseInt(String(parsed.bytes_transmitted ?? "0"), 10) || 0;
-      const currentDownload = parseInt(String(parsed.bytes_received ?? "0"), 10) || 0;
-      const currentUptime = parseInt(String(parsed.uptime ?? "0"), 10) || 0;
+      const rawUpload = Math.max(0, parseInt(String(parsed.bytes_transmitted ?? "0"), 10) || 0);
+      const rawDownload = Math.max(0, parseInt(String(parsed.bytes_received ?? "0"), 10) || 0);
+      const currentUptime = Math.max(0, parseInt(String(parsed.uptime ?? "0"), 10) || 0);
       const cpuRaw = parseFloat(String(parsed.cpu_usage ?? "0"));
       const memRaw = parseFloat(String(parsed.memory_usage ?? "0"));
 
+      // 跨 VPS 重启累计不归零：识别 uptime 回退或内核网卡计数归零时，把重启前总量固化到偏移量继续累加
+      let offsetUp = prev?.trafficOffsetUp ?? 0;
+      let offsetDown = prev?.trafficOffsetDown ?? 0;
+      const prevRawUp = prev ? (prev.rawUploadTraffic ?? prev.uploadTraffic) : rawUpload;
+      const prevRawDown = prev ? (prev.rawDownloadTraffic ?? prev.downloadTraffic) : rawDownload;
+      const rebooted = Boolean(prev && prev.uptime > 0 && currentUptime > 0 && currentUptime < prev.uptime);
+      let wrapped = false;
+      if (prev) {
+        if (rebooted || rawUpload < prevRawUp) {
+          offsetUp = prev.uploadTraffic;
+          wrapped = true;
+        }
+        if (rebooted || rawDownload < prevRawDown) {
+          offsetDown = prev.downloadTraffic;
+          wrapped = true;
+        }
+      }
+      const totalUpload = offsetUp + rawUpload;
+      const totalDownload = offsetDown + rawDownload;
+
       let uploadSpeed = 0;
       let downloadSpeed = 0;
-      if (prev && prev.uptime > 0) {
+      if (prev && prev.uptime > 0 && !rebooted) {
         const timeDiff = currentUptime - prev.uptime;
         if (timeDiff > 0 && timeDiff <= 120) {
-          if (currentUpload >= prev.uploadTraffic) {
-            uploadSpeed = (currentUpload - prev.uploadTraffic) / timeDiff;
+          if (rawUpload >= prevRawUp) {
+            uploadSpeed = (rawUpload - prevRawUp) / timeDiff;
           }
-          if (currentDownload >= prev.downloadTraffic) {
-            downloadSpeed = (currentDownload - prev.downloadTraffic) / timeDiff;
+          if (rawDownload >= prevRawDown) {
+            downloadSpeed = (rawDownload - prevRawDown) / timeDiff;
           }
         } else if (timeDiff === 0) {
           uploadSpeed = prev.uploadSpeed;
@@ -642,17 +662,21 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
       const snap: NodeTelemetrySnapshot = {
         cpuUsage: Number.isFinite(cpuRaw) ? cpuRaw : prev?.cpuUsage ?? 0,
         memoryUsage: Number.isFinite(memRaw) ? memRaw : prev?.memoryUsage ?? 0,
-        uploadTraffic: currentUpload,
-        downloadTraffic: currentDownload,
+        uploadTraffic: totalUpload,
+        downloadTraffic: totalDownload,
         uploadSpeed,
         downloadSpeed,
         uptime: currentUptime,
+        rawUploadTraffic: rawUpload,
+        rawDownloadTraffic: rawDownload,
+        trafficOffsetUp: offsetUp,
+        trafficOffsetDown: offsetDown,
       };
       map.set(nodeId, snap);
       this.telemetryDirty = true;
       const now = Date.now();
       const persistInterval = getActiveStrategyDnsNodeIds(this.db).has(nodeId) ? 20_000 : 60_000;
-      if (!prev || now - this.lastTelemetryPersistMs >= persistInterval) {
+      if (!prev || wrapped || now - this.lastTelemetryPersistMs >= persistInterval) {
         saveNodeTelemetryMap(this.db, map);
         this.telemetryDirty = false;
         this.lastTelemetryPersistMs = now;
@@ -1130,7 +1154,15 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         await this.dnsEngine.onTelemetrySample(this.dnsHost(), att.id, snap);
         const admins = this.ctx.getWebSockets("admin");
         if (admins.length > 0) {
-          const fwd = JSON.stringify({ id: String(att.id), type: "info", data: payload });
+          // 推送给管理端的监控帧携带跨重启累计不归零的收发总流量，确保实时推送与刷新快照完全一致
+          const adminData = JSON.stringify({
+            uptime: snap.uptime,
+            bytes_transmitted: snap.uploadTraffic,
+            bytes_received: snap.downloadTraffic,
+            cpu_usage: snap.cpuUsage,
+            memory_usage: snap.memoryUsage,
+          });
+          const fwd = JSON.stringify({ id: String(att.id), type: "info", data: adminData });
           for (const a of admins) {
             try {
               a.send(fwd);

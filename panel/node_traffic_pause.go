@@ -238,8 +238,8 @@ func rolloverPolicyIfNeeded(p *NodeTrafficPausePolicy, nowMs int64, snap *NodeSy
 	p.TriggeredCycleStartMs = 0
 	p.BypassCycleStartMs = 0
 	if snap != nil {
-		p.LastSampleUpBytes = maxInt64(0, snap.UploadTraffic)
-		p.LastSampleDownBytes = maxInt64(0, snap.DownloadTraffic)
+		p.LastSampleUpBytes = maxInt64(0, snap.rawUpload())
+		p.LastSampleDownBytes = maxInt64(0, snap.rawDownload())
 		p.LastSampleUptime = maxInt64(0, snap.Uptime)
 	} else {
 		p.LastSampleUpBytes = 0
@@ -426,8 +426,8 @@ func processNodeTrafficPauseSample(nodeID int64, snap *NodeSystemInfo) {
 		return
 	}
 
-	curUp := maxInt64(0, snap.UploadTraffic)
-	curDown := maxInt64(0, snap.DownloadTraffic)
+	curUp := maxInt64(0, snap.rawUpload())
+	curDown := maxInt64(0, snap.rawDownload())
 	curUptime := maxInt64(0, snap.Uptime)
 
 	rolledOver := rolloverPolicyIfNeeded(p, now, snap)
@@ -644,16 +644,21 @@ func nodeTrafficPauseSave(c *Ctx) any {
 	}
 	next.CycleStartMs, next.CycleEndMs = computeTrafficCycleWindow(next, curNow)
 
-	keepCounters := d.Enabled && !d.ResetCounter && existing != nil && existing.Enabled && existing.CycleStartMs == next.CycleStartMs
+	// 若旧规则仍在有效周期内且未主动点“清零”，修改限额、账单日、周期类型或重置时刻后一律保留并合并历史已用流量
+	existingActiveCycle := existing != nil && (existing.CycleEndMs <= 0 || curNow < existing.CycleEndMs)
+	keepCounters := !d.ResetCounter && existingActiveCycle
+	keepSampleBaseline := keepCounters && existing.Enabled
 	if keepCounters {
 		next.UsedUpBytes = existing.UsedUpBytes
 		next.UsedDownBytes = existing.UsedDownBytes
+	}
+	if keepSampleBaseline {
 		next.LastSampleUpBytes = existing.LastSampleUpBytes
 		next.LastSampleDownBytes = existing.LastSampleDownBytes
 		next.LastSampleUptime = existing.LastSampleUptime
 	} else if snap != nil {
-		next.LastSampleUpBytes = maxInt64(0, snap.UploadTraffic)
-		next.LastSampleDownBytes = maxInt64(0, snap.DownloadTraffic)
+		next.LastSampleUpBytes = maxInt64(0, snap.rawUpload())
+		next.LastSampleDownBytes = maxInt64(0, snap.rawDownload())
 		next.LastSampleUptime = maxInt64(0, snap.Uptime)
 	}
 
