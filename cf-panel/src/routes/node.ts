@@ -19,9 +19,16 @@ import {
   type TrafficPauseCountMode,
   type TrafficPauseCycleType,
 } from "../agent/node-traffic-pause";
-import { desiredStates, forceSyncNodeStates, pushChanges } from "../agent/reconcile";
+import {
+  clearNodesSyncDirty,
+  desiredStates,
+  forceSyncNodeStates,
+  loadDirtySyncNodes,
+  markNodesSyncDirty,
+  pushChanges,
+} from "../agent/reconcile";
 import { newFingerprint, simpleUUID } from "../crypto";
-import type { ChainTunnelRow, ForwardPortRow, PanelDB } from "../db/queries";
+import type { ChainTunnelRow, ForwardPortRow, NodeRow, PanelDB } from "../db/queries";
 import { FINGERPRINT_KEY, FINGERPRINT_RE } from "../db/schema";
 import {
   fail,
@@ -51,6 +58,15 @@ export interface NodeRouteDeps {
   onPauseChanged?: () => Promise<void>;
   onTrafficPauseChanged?: () => Promise<void> | void;
   onNodeDeleted?: (nodeId: number) => void;
+  onNodeIpChanged?: (nodeId: number, newIp: string) => Promise<string[]>;
+}
+
+function normalizeInIpList(raw: string | null | undefined): string {
+  return (raw ?? "")
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(",");
 }
 
 export function handleNodeCreate(db: PanelDB, body: Record<string, unknown>): R {
@@ -197,9 +213,13 @@ export async function handleNodePause(
     const pausedMap = loadNodePauseMap(deps.db);
     pausedMap[id] = until;
     saveNodePauseMap(deps.db, pausedMap);
-    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
+    const failedIds = new Set<number>();
+    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes), undefined, failedIds);
+    const okIds = otherNodes.filter((nid) => deps.messenger.nodeOnline(nid) && !failedIds.has(nid));
+    if (failedIds.size > 0) markNodesSyncDirty(deps.db, failedIds);
+    if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
     if (errs.length > 0) {
-      return fail(`节点已标记暂停，但部分关联节点路由同步失败（重连后自动生效）：${errs.join("；")}`);
+      return fail(`节点已标记暂停，但部分关联节点路由同步失败（后台将自动重试，重连也会自动对账）：${errs.join("；")}`);
     }
     return ok({ id, paused: true, pausedUntil: until });
   });
@@ -240,9 +260,13 @@ export async function handleNodeResume(
       }
     }
 
-    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes));
+    const failedIds = new Set<number>();
+    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes), undefined, failedIds);
+    const okIds = otherNodes.filter((nid) => deps.messenger.nodeOnline(nid) && !failedIds.has(nid));
+    if (failedIds.size > 0) markNodesSyncDirty(deps.db, failedIds);
+    if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
     if (errs.length > 0) {
-      return fail(`节点已标记恢复，但部分关联节点路由同步失败（重连后自动生效）：${errs.join("；")}`);
+      return fail(`节点已标记恢复，但部分关联节点路由同步失败（后台将自动重试，重连也会自动对账）：${errs.join("；")}`);
     }
     return ok({ id, paused: false, pausedUntil: null });
   });
@@ -639,15 +663,18 @@ export async function handleNodeUpdate(
     const before = desiredStates(deps.db, related);
     const autoInIP = new Set<number>();
     for (const t of deps.db.tunnelsWithEntry(node.id)) {
-      if (!t.inIp || t.inIp === deps.db.entryIPs(t.id)) {
+      const curNorm = normalizeInIpList(t.inIp);
+      if (!curNorm || curNorm === normalizeInIpList(deps.db.entryIPs(t.id))) {
         autoInIP.add(t.id);
       }
     }
 
     const { chainMoves, portMoves } = planPortMoves(deps.db, node.id, port.v);
 
-    const tcp = tcpListenAddr.valid ? tcpListenAddr.v : "0.0.0.0";
-    const udp = udpListenAddr.valid ? udpListenAddr.v : "0.0.0.0";
+    const prevServerIp = node.serverIp.trim();
+    const nextServerIp = serverIp.v.trim();
+    const tcp = tcpListenAddr.valid ? tcpListenAddr.v : node.tcpListenAddr || "0.0.0.0";
+    const udp = udpListenAddr.valid ? udpListenAddr.v : node.udpListenAddr || "0.0.0.0";
     const sets = [
       "name = ?",
       "server_ip = ?",
@@ -656,7 +683,7 @@ export async function handleNodeUpdate(
       "tcp_listen_addr = ?",
       "udp_listen_addr = ?",
     ];
-    const args: unknown[] = [name.v, serverIp.v, port.v, Date.now(), tcp, udp];
+    const args: unknown[] = [name.v, nextServerIp, port.v, Date.now(), tcp, udp];
     for (const [col, v] of [
       ["http", http],
       ["tls", tls],
@@ -684,10 +711,40 @@ export async function handleNodeUpdate(
       deps.db.sql.exec("UPDATE tunnel SET in_ip = ? WHERE id = ?", deps.db.entryIPs(tid), tid);
     }
 
-    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, related));
+    const after = desiredStates(deps.db, related);
+    const dirtyBefore = loadDirtySyncNodes(deps.db);
+    const failedIds = new Set<number>();
+    const errs = await pushChanges(deps.messenger, before, after, undefined, failedIds);
+
+    const dirtyRelatedNodes: NodeRow[] = [];
+    for (const nid of related) {
+      if (dirtyBefore.has(nid) && !failedIds.has(nid) && deps.messenger.nodeOnline(nid)) {
+        const rn = deps.db.getNode(nid);
+        if (rn) dirtyRelatedNodes.push(rn);
+      }
+    }
+    if (dirtyRelatedNodes.length > 0) {
+      const repairRes = await forceSyncNodeStates(deps.messenger, dirtyRelatedNodes, after);
+      for (const rr of repairRes) {
+        if (rr.status === "failed") {
+          failedIds.add(rr.nodeId);
+          errs.push(`节点${rr.nodeId} 补偿同步失败: ${rr.message}`);
+        }
+      }
+    }
+
+    const okIds = related.filter((nid) => deps.messenger.nodeOnline(nid) && !failedIds.has(nid));
+    if (failedIds.size > 0) markNodesSyncDirty(deps.db, failedIds);
+    if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
+
+    if (nextServerIp !== prevServerIp && deps.onNodeIpChanged) {
+      const dnsErrs = await deps.onNodeIpChanged(node.id, nextServerIp);
+      errs.push(...dnsErrs);
+    }
+
     if (errs.length > 0) {
       return fail(
-        `节点已保存，但以下配置同步失败（节点重新连接后会自动重试）：${errs.join("；")}`,
+        `节点已保存，但以下配置同步失败（后台将自动重试，节点重连也会自动对账）：${errs.join("；")}`,
       );
     }
     return ok();
@@ -1274,8 +1331,12 @@ export async function handleNodeSyncConfig(
       pushFlowPolicy(loadFlowReportPolicy(deps.db));
     }
 
-    const synced = results.filter((r) => r.status === "synced").length;
-    const failed = results.filter((r) => r.status === "failed").length;
+    const syncedIds = results.filter((r) => r.status === "synced").map((r) => r.nodeId);
+    const failedIds = results.filter((r) => r.status === "failed").map((r) => r.nodeId);
+    if (syncedIds.length > 0) clearNodesSyncDirty(deps.db, syncedIds);
+    if (failedIds.length > 0) markNodesSyncDirty(deps.db, failedIds);
+    const synced = syncedIds.length;
+    const failed = failedIds.length;
     const offline = results.filter((r) => r.status === "offline").length;
     return ok({
       total: results.length,

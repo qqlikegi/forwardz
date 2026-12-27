@@ -148,14 +148,23 @@ func nodeUpdate(c *Ctx) any {
 	before := desiredStates(related)
 	autoInIP := map[int64]bool{}
 	for _, t := range tunnelsWithEntry(node.ID) {
-		if t.InIP == nil || *t.InIP == "" || *t.InIP == entryIPs(t.ID) {
+		curNorm := normalizeInIPList(t.inIP())
+		if curNorm == "" || curNorm == normalizeInIPList(entryIPs(t.ID)) {
 			autoInIP[t.ID] = true
 		}
 	}
 	// 端口范围变化：不在新范围内的隧道端口、转发端口重新分配（不够时直接报错，不做任何修改）
 	chainMoves, portMoves := planPortMoves(node.ID, d.Port.V)
 
-	tcp, udp := "0.0.0.0", "0.0.0.0" // 未传时的默认值与 Java 版一致
+	prevServerIP := strings.TrimSpace(node.ServerIP)
+	nextServerIP := strings.TrimSpace(d.ServerIP.V)
+	tcp, udp := node.TCPListenAddr, node.UDPListenAddr
+	if tcp == "" {
+		tcp = "0.0.0.0"
+	}
+	if udp == "" {
+		udp = "0.0.0.0"
+	}
 	if d.TCPListenAddr.Valid {
 		tcp = d.TCPListenAddr.V
 	}
@@ -163,7 +172,7 @@ func nodeUpdate(c *Ctx) any {
 		udp = d.UDPListenAddr.V
 	}
 	sets := []string{"name = ?", "server_ip = ?", "port = ?", "updated_time = ?", "tcp_listen_addr = ?", "udp_listen_addr = ?"}
-	args := []any{d.Name.V, d.ServerIP.V, d.Port.V, nowMs(), tcp, udp}
+	args := []any{d.Name.V, nextServerIP, d.Port.V, nowMs(), tcp, udp}
 	for col, v := range map[string]Num{"http": d.HTTP, "tls": d.TLS, "socks": d.Socks} {
 		if v.Valid {
 			sets = append(sets, col+" = ?")
@@ -189,11 +198,49 @@ func nodeUpdate(c *Ctx) any {
 		log.Printf("节点 %d 端口范围变更，重新分配隧道端口 %d 个、转发端口 %d 个", node.ID, len(chainMoves), len(portMoves))
 	}
 
-	// 修改后：把差异下发到相关的在线节点（离线节点上线后自动对账）
-	if errs := pushChanges(before, desiredStates(related)); len(errs) > 0 {
-		return fail("节点已保存，但以下配置同步失败（节点重新连接后会自动重试）：" + strings.Join(errs, "；"))
+	// 修改后：把差异下发到相关的在线节点（若关联节点此前同步失败处于脏状态，顺手做全量拉齐）
+	after := desiredStates(related)
+	dirtyBefore := loadDirtySyncNodes()
+	errs, _, failed := pushChangesTracked(before, after)
+	var dirtyTargets []*Node
+	for _, nid := range related {
+		if dirtyBefore[nid] && !failed[nid] && nodeOnline(nid) {
+			if rn := getNode(nid); rn != nil {
+				dirtyTargets = append(dirtyTargets, rn)
+			}
+		}
+	}
+	if len(dirtyTargets) > 0 {
+		for _, rr := range forceSyncNodeStates(dirtyTargets, after) {
+			if rr.Status == "failed" {
+				failed[rr.NodeID] = true
+				errs = append(errs, fmt.Sprintf("节点%d 补偿同步失败: %s", rr.NodeID, rr.Message))
+			}
+		}
+	}
+	recordPushSyncStatus(related, failed)
+	if nextServerIP != prevServerIP {
+		if _, dnsErrs := syncStrategyDNSOnNodeIPChange(node.ID, nextServerIP); len(dnsErrs) > 0 {
+			errs = append(errs, dnsErrs...)
+		}
+	}
+	if len(errs) > 0 {
+		return fail("节点已保存，但以下配置同步失败（后台将自动重试，节点重连也会自动对账）：" + strings.Join(errs, "；"))
 	}
 	return ok()
+}
+
+func normalizeInIPList(raw string) string {
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return strings.Join(out, ",")
 }
 
 // tunnelsWithEntry 以该节点为入口的隧道

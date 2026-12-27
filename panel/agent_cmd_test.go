@@ -136,4 +136,25 @@ func TestAnyTLSChainAndServiceCommands(t *testing.T) {
 	if len(pwD) != 32 || pwD != pwL || pwD == sec {
 		t.Fatalf("invalid derived anytls password: dialer=%q listener=%q", pwD, pwL)
 	}
+
+	// 验证 serviceFP / chainFP 会检测 AnyTLS 密码变化，防止密钥漂移被对账漏掉
+	svcAlt := chainServiceData(2, ct, map[int64]*Node{
+		2: {ID: 2, ServerIP: "2.2.2.2", TCPListenAddr: "0.0.0.0", Secret: strPtrForTest("another-secret")},
+	}, 0)
+	if serviceFP(svc) == serviceFP(svcAlt) {
+		t.Fatalf("serviceFP failed to detect AnyTLS password change")
+	}
+	chainAlt := chainData(1, []*ChainTunnel{ct}, map[int64]*Node{
+		1: {ID: 1, ServerIP: "1.1.1.1", TCPListenAddr: "0.0.0.0"},
+		2: {ID: 2, ServerIP: "2.2.2.2", TCPListenAddr: "0.0.0.0", Secret: strPtrForTest("another-secret")},
+	})
+	if chainFP(chain) == chainFP(chainAlt) {
+		t.Fatalf("chainFP failed to detect AnyTLS password change")
+	}
+
+	if got := normalizeInIPList(" 1.1.1.1 \n 2.2.2.2 , 3.3.3.3 "); got != "1.1.1.1,2.2.2.2,3.3.3.3" {
+		t.Fatalf("normalizeInIPList = %q", got)
+	}
 }
+
+func strPtrForTest(s string) *string { return &s }

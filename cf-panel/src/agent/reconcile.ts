@@ -267,6 +267,7 @@ function serviceFP(m: Record<string, unknown>): string {
     intStr(handler.retries),
     strVal(listener.type),
     strVal(listenerMeta["mux.keepaliveTimeout"]),
+    strVal(listenerMeta.password),
     targets.join(","),
     strVal(subObj(fwd, "selector").strategy),
     strVal(meta.interface),
@@ -285,7 +286,7 @@ function chainFP(m: Record<string, unknown>): string {
       const dialer = subObj(n, "dialer");
       const dMeta = subObj(dialer, "metadata");
       parts.push(
-        `${strVal(n.addr)}:${strVal(dialer.type)}:${strVal(dMeta.handshakeTimeout)}:${strVal(dMeta["mux.keepaliveTimeout"])}:${strVal(subObj(n, "connector").type)}`,
+        `${strVal(n.addr)}:${strVal(dialer.type)}:${strVal(dMeta.handshakeTimeout)}:${strVal(dMeta["mux.keepaliveTimeout"])}:${strVal(dMeta.password)}:${strVal(subObj(n, "connector").type)}`,
       );
     }
   }
@@ -516,11 +517,59 @@ function getOrInitSet(m: Map<number, Set<string>> | undefined, nodeId: number): 
  * 2. 再更新已有转发链（切换路由指向已就绪的新节点）并同步入口转发服务；
  * 3. 最后清理废弃的服务 / 转发链 / 限速器，避免切换瞬间出现“先切路由后开端口”导致的误杀拉黑。
  */
+export const SYNC_DIRTY_NODES_KEY = "sync_dirty_nodes";
+
+export function loadDirtySyncNodes(db: PanelDB): Set<number> {
+  const raw = db.getSetting(SYNC_DIRTY_NODES_KEY).trim();
+  const out = new Set<number>();
+  if (!raw) return out;
+  try {
+    const arr = JSON.parse(raw) as unknown;
+    if (Array.isArray(arr)) {
+      for (const v of arr) {
+        const id = Number(v);
+        if (Number.isInteger(id) && id > 0) out.add(id);
+      }
+    }
+  } catch {
+    // 忽略损坏数据
+  }
+  return out;
+}
+
+function saveDirtySyncNodes(db: PanelDB, set: Set<number>): void {
+  const list = Array.from(set).sort((a, b) => a - b);
+  db.setSetting(SYNC_DIRTY_NODES_KEY, JSON.stringify(list));
+}
+
+export function markNodesSyncDirty(db: PanelDB, nodeIds: Iterable<number>): void {
+  const set = loadDirtySyncNodes(db);
+  let changed = false;
+  for (const id of nodeIds) {
+    if (Number.isInteger(id) && id > 0 && !set.has(id)) {
+      set.add(id);
+      changed = true;
+    }
+  }
+  if (changed) saveDirtySyncNodes(db, set);
+}
+
+export function clearNodesSyncDirty(db: PanelDB, nodeIds: Iterable<number>): void {
+  const set = loadDirtySyncNodes(db);
+  if (set.size === 0) return;
+  let changed = false;
+  for (const id of nodeIds) {
+    if (set.delete(id)) changed = true;
+  }
+  if (changed) saveDirtySyncNodes(db, set);
+}
+
 export async function pushChanges(
   messenger: AgentMessenger,
   before: Map<number, NodeState>,
   after: Map<number, NodeState>,
   touched?: PushTouched,
+  failedNodeIds?: Set<number>,
 ): Promise<string[]> {
   const errs: string[] = [];
   const onlineIds = Array.from(after.keys())
@@ -529,6 +578,7 @@ export async function pushChanges(
 
   const nodeNote = (id: number): DiffNote => (action, name, r) => {
     if (resultOk(r)) return true;
+    failedNodeIds?.add(id);
     errs.push(`节点${id} ${action} ${name}: ${r.msg}`);
     return false;
   };
@@ -614,6 +664,8 @@ export async function ensureTunnelSynced(
   forwardIds: Set<number>,
   after: Map<number, NodeState>,
   pushed?: PushTouched,
+  forceUpdateNodeIds?: ReadonlySet<number>,
+  failedNodeIds?: Set<number>,
 ): Promise<string[]> {
   const errs: string[] = [];
   const onlineIds = Array.from(new Set(nodeIds))
@@ -638,6 +690,7 @@ export async function ensureTunnelSynced(
     if (!want) continue;
     const touchedLim = pushed?.limiters.get(id);
     const touchedSvc = pushed?.services.get(id);
+    const forceUpdate = forceUpdateNodeIds?.has(id) ?? false;
 
     const neededLimiters = new Set<string>();
     for (const name of sortedKeys(want.services)) {
@@ -653,23 +706,48 @@ export async function ensureTunnelSynced(
         r = okIf(await messenger.sendMsg(id, d, "AddLimiters"), "exists");
       }
       if (!resultOk(r)) {
+        failedNodeIds?.add(id);
         errs.push(`节点${id} 校验限速器 ${limName}: ${r.msg}`);
       }
     }
 
     if (want.services.has(tlsName) && !touchedSvc?.has(tlsName)) {
       const d = want.services.get(tlsName)!;
-      const raw = await messenger.sendMsg(id, [d], "AddService");
-      const created = resultOk(raw);
-      const r = okIf(raw, "exists");
-      if (!resultOk(r)) {
-        errs.push(`节点${id} 校验隧道服务 ${tlsName}: ${r.msg}`);
-      } else if (created && want.paused.get(tlsName)) {
-        const pr = await messenger.sendMsg(id, { services: [tlsName] }, "PauseService");
-        if (!resultOk(pr)) errs.push(`节点${id} 暂停隧道服务 ${tlsName}: ${pr.msg}`);
-      } else if (!created && !want.paused.get(tlsName)) {
-        const rr = await messenger.sendMsg(id, { services: [tlsName] }, "ResumeService");
-        if (!resultOk(rr)) errs.push(`节点${id} 恢复隧道服务 ${tlsName}: ${rr.msg}`);
+      if (forceUpdate) {
+        let r = await messenger.sendMsg(id, [d], "UpdateService");
+        if (r.msg.includes("not found")) {
+          r = okIf(await messenger.sendMsg(id, [d], "AddService"), "exists");
+        }
+        if (!resultOk(r)) {
+          failedNodeIds?.add(id);
+          errs.push(`节点${id} 同步隧道服务 ${tlsName}: ${r.msg}`);
+        } else if (want.paused.get(tlsName)) {
+          const pr = await messenger.sendMsg(id, { services: [tlsName] }, "PauseService");
+          if (!resultOk(pr)) {
+            failedNodeIds?.add(id);
+            errs.push(`节点${id} 暂停隧道服务 ${tlsName}: ${pr.msg}`);
+          }
+        }
+      } else {
+        const raw = await messenger.sendMsg(id, [d], "AddService");
+        const created = resultOk(raw);
+        const r = okIf(raw, "exists");
+        if (!resultOk(r)) {
+          failedNodeIds?.add(id);
+          errs.push(`节点${id} 校验隧道服务 ${tlsName}: ${r.msg}`);
+        } else if (created && want.paused.get(tlsName)) {
+          const pr = await messenger.sendMsg(id, { services: [tlsName] }, "PauseService");
+          if (!resultOk(pr)) {
+            failedNodeIds?.add(id);
+            errs.push(`节点${id} 暂停隧道服务 ${tlsName}: ${pr.msg}`);
+          }
+        } else if (!created && !want.paused.get(tlsName)) {
+          const rr = await messenger.sendMsg(id, { services: [tlsName] }, "ResumeService");
+          if (!resultOk(rr)) {
+            failedNodeIds?.add(id);
+            errs.push(`节点${id} 恢复隧道服务 ${tlsName}: ${rr.msg}`);
+          }
+        }
       }
     }
   }
@@ -685,6 +763,7 @@ export async function ensureTunnelSynced(
       r = okIf(await messenger.sendMsg(id, d, "AddChains"), "exists");
     }
     if (!resultOk(r)) {
+      failedNodeIds?.add(id);
       errs.push(`节点${id} 校验转发链 ${chainName}: ${r.msg}`);
     }
   }
@@ -694,23 +773,50 @@ export async function ensureTunnelSynced(
     const want = after.get(id);
     if (!want) continue;
     const touchedSvc = pushed?.services.get(id);
+    const forceUpdate = forceUpdateNodeIds?.has(id) ?? false;
     for (const name of sortedKeys(want.services)) {
       if (!isTunnelForwardService(name)) continue;
       if (touchedSvc?.has(name)) continue;
       const d = want.services.get(name)!;
+      if (forceUpdate) {
+        let r = await messenger.sendMsg(id, [d], "UpdateService");
+        if (r.msg.includes("not found")) {
+          r = okIf(await messenger.sendMsg(id, [d], "AddService"), "exists");
+        }
+        if (!resultOk(r)) {
+          failedNodeIds?.add(id);
+          errs.push(`节点${id} 同步服务 ${name}: ${r.msg}`);
+          continue;
+        }
+        if (want.paused.get(name)) {
+          const pr = await messenger.sendMsg(id, { services: [name] }, "PauseService");
+          if (!resultOk(pr)) {
+            failedNodeIds?.add(id);
+            errs.push(`节点${id} 暂停服务 ${name}: ${pr.msg}`);
+          }
+        }
+        continue;
+      }
       const raw = await messenger.sendMsg(id, [d], "AddService");
       const created = resultOk(raw);
       const r = okIf(raw, "exists");
       if (!resultOk(r)) {
+        failedNodeIds?.add(id);
         errs.push(`节点${id} 校验服务 ${name}: ${r.msg}`);
         continue;
       }
       if (created && want.paused.get(name)) {
         const pr = await messenger.sendMsg(id, { services: [name] }, "PauseService");
-        if (!resultOk(pr)) errs.push(`节点${id} 暂停服务 ${name}: ${pr.msg}`);
+        if (!resultOk(pr)) {
+          failedNodeIds?.add(id);
+          errs.push(`节点${id} 暂停服务 ${name}: ${pr.msg}`);
+        }
       } else if (!created && !want.paused.get(name)) {
         const rr = await messenger.sendMsg(id, { services: [name] }, "ResumeService");
-        if (!resultOk(rr)) errs.push(`节点${id} 恢复服务 ${name}: ${rr.msg}`);
+        if (!resultOk(rr)) {
+          failedNodeIds?.add(id);
+          errs.push(`节点${id} 恢复服务 ${name}: ${rr.msg}`);
+        }
       }
     }
   }
@@ -834,5 +940,45 @@ export async function forceSyncNodeStates(
       syncedItems: st.syncedItems,
       message: `已同步 ${st.syncedItems} 项配置`,
     };
+  });
+}
+
+/**
+ * 自动补偿同步：将此前因超时/抖动同步失败的在线节点重新全量拉齐，成功后自动清除脏标记。
+ */
+export async function retryDirtyNodesSync(
+  db: PanelDB,
+  messenger: AgentMessenger,
+  withLock: <T>(fn: () => Promise<T>) => Promise<T>,
+): Promise<number> {
+  const dirty = loadDirtySyncNodes(db);
+  if (dirty.size === 0) return 0;
+
+  return withLock(async () => {
+    const curDirty = loadDirtySyncNodes(db);
+    if (curDirty.size === 0) return 0;
+    const targets: NodeRow[] = [];
+    const staleIds: number[] = [];
+    for (const id of curDirty) {
+      const n = db.getNode(id);
+      if (!n) {
+        staleIds.push(id);
+      } else if (messenger.nodeOnline(id)) {
+        targets.push(n);
+      }
+    }
+    if (staleIds.length > 0) clearNodesSyncDirty(db, staleIds);
+    if (targets.length === 0) return 0;
+
+    const wantMap = desiredStates(
+      db,
+      targets.map((n) => n.id),
+    );
+    const results = await forceSyncNodeStates(messenger, targets, wantMap);
+    const okIds = results.filter((r) => r.status === "synced").map((r) => r.nodeId);
+    if (okIds.length > 0) {
+      clearNodesSyncDirty(db, okIds);
+    }
+    return okIds.length;
   });
 }

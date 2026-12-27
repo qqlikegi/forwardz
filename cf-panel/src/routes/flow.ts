@@ -1,5 +1,11 @@
 import { agentPauseResume, type AgentMessenger } from "../agent/commands";
-import { applyDiff, desiredStates, stateFromReport } from "../agent/reconcile";
+import {
+  applyDiff,
+  clearNodesSyncDirty,
+  desiredStates,
+  markNodesSyncDirty,
+  stateFromReport,
+} from "../agent/reconcile";
 import { decryptIfNeeded } from "../crypto";
 import { type ForwardRow, type PanelDB, serviceName, type UserRow } from "../db/queries";
 import {
@@ -182,7 +188,10 @@ export async function handleFlowConfig(
     if (!want) return;
     const errs = await applyDiff(messenger, node.id, actual, want);
     if (errs.length > 0) {
+      markNodesSyncDirty(db, [node.id]);
       console.error(JSON.stringify({ event: "reconcile_failed", nodeId: node.id, errs }));
+    } else {
+      clearNodesSyncDirty(db, [node.id]);
     }
   });
 

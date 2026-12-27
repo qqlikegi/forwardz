@@ -8,7 +8,15 @@ import {
   resultOk,
 } from "../agent/commands";
 import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
-import { desiredStates, ensureTunnelSynced, newPushTouched, pushChanges } from "../agent/reconcile";
+import {
+  clearNodesSyncDirty,
+  desiredStates,
+  ensureTunnelSynced,
+  loadDirtySyncNodes,
+  markNodesSyncDirty,
+  newPushTouched,
+  pushChanges,
+} from "../agent/reconcile";
 import type { Claims } from "../crypto";
 import {
   type ChainTunnelRow,
@@ -526,9 +534,17 @@ export async function handleTunnelUpdate(
     const dnsInput = body.dnsPolicy !== undefined ? parseTunnelDnsPolicyInput(body.dnsPolicy) : null;
     const prevDns = loadTunnelDnsPolicies(deps.db).get(id);
     const prevDnsDomain = prevDns?.enabled && prevDns.domain ? normalizeDomain(prevDns.domain) : "";
+    const normalizeIpList = (raw: string | null | undefined): string =>
+      (raw ?? "")
+        .split(/[\r\n,]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .join(",");
     const autoIP = inNodes.map((ct) => nodes.get(ct.nodeId)!.serverIp).join(",");
     const curInIp = (t.inIp ?? "").trim();
-    const oldAuto = curInIp === "" || curInIp === deps.db.entryIPs(id);
+    const oldAuto =
+      normalizeIpList(curInIp) === "" ||
+      normalizeIpList(curInIp) === normalizeIpList(deps.db.entryIPs(id));
     const wasDnsSynced = Boolean(prevDnsDomain && normalizeDomain(curInIp) === prevDnsDomain);
     const disablingDnsSync = Boolean(dnsInput && (!dnsInput.enabled || dnsInput.syncInIp === false));
     let inIP = inIpParam.v.trim();
@@ -585,8 +601,10 @@ export async function handleTunnelUpdate(
     }
 
     const after = desiredStates(deps.db, affected);
+    const dirtyBefore = loadDirtySyncNodes(deps.db);
+    const failedIds = new Set<number>();
     const touched = newPushTouched();
-    const errs = await pushChanges(deps.messenger, before, after, touched);
+    const errs = await pushChanges(deps.messenger, before, after, touched, failedIds);
     const tunnelNodeIds = Array.from(new Set(newChains.map((ct) => ct.nodeId)));
     const tunnelForwardIds = new Set(forwards.map((f) => f.id));
     errs.push(
@@ -597,14 +615,20 @@ export async function handleTunnelUpdate(
         tunnelForwardIds,
         after,
         touched,
+        dirtyBefore,
+        failedIds,
       )),
     );
+    const okIds = affected.filter((nid) => deps.messenger.nodeOnline(nid) && !failedIds.has(nid));
+    if (failedIds.size > 0) markNodesSyncDirty(deps.db, failedIds);
+    if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
 
+    const entryIdList = inNodes.map((c) => c.nodeId);
     if (dnsInput) {
       const dnsRes = await applyTunnelDnsPolicyOnSave(
         deps.db,
         id,
-        inNodes.map((c) => c.nodeId),
+        entryIdList,
         dnsInput,
         deps.getTelemetryMap?.(),
         deps.fetchImpl,
@@ -613,11 +637,42 @@ export async function handleTunnelUpdate(
         return fail(`隧道配置已保存，但策略 DNS 应用失败：${dnsRes.msg}`);
       }
       deps.onDnsPolicyChanged?.();
+    } else if (prevDns?.enabled) {
+      const activeStillIn = entryIdList.includes(prevDns.activeNodeId);
+      const activeNode = activeStillIn ? nodes.get(prevDns.activeNodeId) : undefined;
+      const ipDrifted = Boolean(
+        activeNode && activeNode.serverIp.trim() !== prevDns.activeIp.trim(),
+      );
+      if (!activeStillIn || ipDrifted) {
+        const dnsRes = await applyTunnelDnsPolicyOnSave(
+          deps.db,
+          id,
+          entryIdList,
+          {
+            enabled: true,
+            domain: prevDns.domain,
+            ttl: prevDns.ttl,
+            syncInIp: prevDns.syncInIp,
+            peakBandwidthMbps: prevDns.peakBandwidthMbps,
+            peakDurationSec: prevDns.peakDurationSec,
+            trafficLimitMb: prevDns.trafficLimitMb,
+            cooldownSec: prevDns.cooldownSec,
+            deferOnLargeDownload: prevDns.deferOnLargeDownload,
+          },
+          deps.getTelemetryMap?.(),
+          deps.fetchImpl,
+        );
+        if (!dnsRes.ok) {
+          errs.push(`策略 DNS 同步失败: ${dnsRes.msg}`);
+        } else {
+          deps.onDnsPolicyChanged?.();
+        }
+      }
     }
 
     if (errs.length > 0) {
       return fail(
-        `隧道已保存，但以下配置同步失败（节点重新连接后会自动重试）：${errs.join("；")}`,
+        `隧道已保存，但以下配置同步失败（后台将自动重试，节点重连也会自动对账）：${errs.join("；")}`,
       );
     }
     return ok();
@@ -726,7 +781,8 @@ export async function tcpPing(
     toChainType: null,
     toInx: null,
   };
-  const r = await messenger.sendMsg(node.id, { ip, port, count: 4, timeout: 5000 }, "TcpPing");
+  // 单次探测 2s × 4 次 = 8s < 10s WS 指令超时，确保防火墙静默丢包/IP 被墙时返回真实超时错误而非“等待响应超时”
+  const r = await messenger.sendMsg(node.id, { ip, port, count: 4, timeout: 2000 }, "TcpPing");
   if (resultOk(r)) {
     if (r.data) {
       const success = r.data.success === true;

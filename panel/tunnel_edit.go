@@ -238,7 +238,7 @@ func tunnelUpdate(c *Ctx) any {
 		prevDNSDomain = normalizeDNSDomain(prevDNS.Domain)
 	}
 	curInIP := strings.TrimSpace(t.inIP())
-	oldAuto := curInIP == "" || curInIP == entryIPs(id)
+	oldAuto := normalizeInIPList(curInIP) == "" || normalizeInIPList(curInIP) == normalizeInIPList(entryIPs(id))
 	wasDNSSynced := prevDNSDomain != "" && normalizeDNSDomain(curInIP) == prevDNSDomain
 	disablingDNSSync := d.DNSPolicy != nil && (!d.DNSPolicy.Enabled || (d.DNSPolicy.SyncInIP != nil && !*d.DNSPolicy.SyncInIP))
 	inIP := strings.TrimSpace(d.InIP.V)
@@ -301,7 +301,8 @@ func tunnelUpdate(c *Ctx) any {
 
 	// ---------- 实时下发 ----------
 	after := desiredStates(affected)
-	errs, touched := pushChangesTracked(before, after)
+	dirtyBefore := loadDirtySyncNodes()
+	errs, touched, failed := pushChangesTracked(before, after)
 	tunnelNodeIDs := make([]int64, 0, len(newChains))
 	for _, ct := range newChains {
 		tunnelNodeIDs = append(tunnelNodeIDs, ct.NodeID)
@@ -310,18 +311,47 @@ func tunnelUpdate(c *Ctx) any {
 	for _, f := range forwards {
 		tunnelForwardIDs[f.ID] = true
 	}
-	errs = append(errs, ensureTunnelSynced(id, tunnelNodeIDs, tunnelForwardIDs, after, touched)...)
+	errs = append(errs, ensureTunnelSynced(id, tunnelNodeIDs, tunnelForwardIDs, after, touched, dirtyBefore, failed)...)
+	recordPushSyncStatus(affected, failed)
+
+	inIDs := make([]int64, 0, len(inNodes))
+	inSet := make(map[int64]bool, len(inNodes))
+	for _, ct := range inNodes {
+		inIDs = append(inIDs, ct.NodeID)
+		inSet[ct.NodeID] = true
+	}
 	if d.DNSPolicy != nil {
-		inIDs := make([]int64, 0, len(inNodes))
-		for _, ct := range inNodes {
-			inIDs = append(inIDs, ct.NodeID)
-		}
 		if err := applyTunnelDNSPolicyOnSave(id, inIDs, d.DNSPolicy); err != nil {
 			return fail("隧道配置已保存，但策略 DNS 应用失败：" + err.Error())
 		}
+	} else if prevDNS != nil && prevDNS.Enabled {
+		activeNode := nodes[prevDNS.ActiveNodeID]
+		ipDrifted := activeNode != nil && strings.TrimSpace(activeNode.ServerIP) != strings.TrimSpace(prevDNS.ActiveIP)
+		if !inSet[prevDNS.ActiveNodeID] || ipDrifted {
+			ttl := prevDNS.TTL
+			syncInIP := prevDNS.SyncInIP
+			peakBw := prevDNS.PeakBandwidthMbps
+			peakDur := prevDNS.PeakDurationSec
+			trafficLim := prevDNS.TrafficLimitMB
+			cooldown := prevDNS.CooldownSec
+			deferDL := prevDNS.DeferOnLargeDownload
+			if err := applyTunnelDNSPolicyOnSave(id, inIDs, &TunnelDNSPolicyInput{
+				Enabled:              true,
+				Domain:               prevDNS.Domain,
+				TTL:                  &ttl,
+				SyncInIP:             &syncInIP,
+				PeakBandwidthMbps:    &peakBw,
+				PeakDurationSec:      &peakDur,
+				TrafficLimitMB:       &trafficLim,
+				CooldownSec:          &cooldown,
+				DeferOnLargeDownload: &deferDL,
+			}); err != nil {
+				errs = append(errs, "策略 DNS 同步失败: "+err.Error())
+			}
+		}
 	}
 	if len(errs) > 0 {
-		return fail("隧道已保存，但以下配置同步失败（节点重新连接后会自动重试）：" + strings.Join(errs, "；"))
+		return fail("隧道已保存，但以下配置同步失败（后台将自动重试，节点重连也会自动对账）：" + strings.Join(errs, "；"))
 	}
 	return ok()
 }

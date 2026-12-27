@@ -8,6 +8,7 @@ import {
   type NodeTrafficPausePolicy,
   saveNodeTrafficPauseMap,
 } from "./agent/node-traffic-pause";
+import { retryDirtyNodesSync } from "./agent/reconcile";
 import {
   type Claims,
   decryptIfNeeded,
@@ -35,6 +36,7 @@ import {
   handleDnsConfigSave,
   handleDnsZonesSync,
   StrategyDnsEngine,
+  syncStrategyDnsOnNodeIpChange,
   type StrategyDnsRuntimeHost,
 } from "./routes/dns";
 import {
@@ -615,6 +617,13 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
         }
         this.reloadTrafficPauseCache();
       },
+      onNodeIpChanged: async (nodeId, newIp) => {
+        const res = await syncStrategyDnsOnNodeIpChange(this.db, nodeId, newIp);
+        if (res.updated > 0) {
+          this.dnsEngine.reload(this.db);
+        }
+        return res.errs;
+      },
     };
   }
 
@@ -669,6 +678,7 @@ export class PanelHub extends DurableObject<Env> implements AgentMessenger {
     }
     await cleanupExpiredSpeedRules(this.forwardDeps());
     await this.dnsEngine.checkHealthAndFailover(this.dnsHost());
+    await retryDirtyNodesSync(this.db, this, (fn) => this.withLock(fn));
     return resumed;
   }
 

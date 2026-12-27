@@ -355,7 +355,7 @@ func serviceFP(raw map[string]any) string {
 	return strings.Join([]string{
 		str(m["addr"]), str(m["limiter"]),
 		str(handler["type"]), str(handler["chain"]), intStr(handler["retries"]),
-		str(listener["type"]), str(listenerMeta["mux.keepaliveTimeout"]),
+		str(listener["type"]), str(listenerMeta["mux.keepaliveTimeout"]), str(listenerMeta["password"]),
 		strings.Join(targets, ","), str(sub(fwd, "selector")["strategy"]),
 		str(meta["interface"]), str(meta["dialTimeout"]),
 	}, "|")
@@ -370,7 +370,7 @@ func chainFP(raw map[string]any) string {
 		for _, n := range list(hop, "nodes") {
 			dialer := sub(n, "dialer")
 			dMeta := sub(dialer, "metadata")
-			parts = append(parts, str(n["addr"])+":"+str(dialer["type"])+":"+str(dMeta["handshakeTimeout"])+":"+str(dMeta["mux.keepaliveTimeout"])+":"+str(sub(n, "connector")["type"]))
+			parts = append(parts, str(n["addr"])+":"+str(dialer["type"])+":"+str(dMeta["handshakeTimeout"])+":"+str(dMeta["mux.keepaliveTimeout"])+":"+str(dMeta["password"])+":"+str(sub(n, "connector")["type"]))
 		}
 	}
 	return strings.Join(parts, "|")
@@ -553,6 +553,96 @@ func applyDiff(nodeID int64, have, want *nodeState) []string {
 	return errs
 }
 
+const syncDirtyNodesKey = "sync_dirty_nodes"
+
+func loadDirtySyncNodes() map[int64]bool {
+	out := map[int64]bool{}
+	raw := strings.TrimSpace(getSetting(syncDirtyNodesKey))
+	if raw == "" {
+		return out
+	}
+	var ids []int64
+	if err := json.Unmarshal([]byte(raw), &ids); err == nil {
+		for _, id := range ids {
+			if id > 0 {
+				out[id] = true
+			}
+		}
+	}
+	return out
+}
+
+func saveDirtySyncNodes(m map[int64]bool) {
+	ids := make([]int64, 0, len(m))
+	for id := range m {
+		if id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	b, _ := json.Marshal(ids)
+	setSetting(syncDirtyNodesKey, string(b))
+}
+
+func markNodesSyncDirty(ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	m := loadDirtySyncNodes()
+	changed := false
+	for _, id := range ids {
+		if id > 0 && !m[id] {
+			m[id] = true
+			changed = true
+		}
+	}
+	if changed {
+		saveDirtySyncNodes(m)
+	}
+}
+
+func clearNodesSyncDirty(ids []int64) {
+	if len(ids) == 0 {
+		return
+	}
+	m := loadDirtySyncNodes()
+	if len(m) == 0 {
+		return
+	}
+	changed := false
+	for _, id := range ids {
+		if m[id] {
+			delete(m, id)
+			changed = true
+		}
+	}
+	if changed {
+		saveDirtySyncNodes(m)
+	}
+}
+
+func recordPushSyncStatus(nodeIDs []int64, failed map[int64]bool) {
+	var okIDs, failIDs []int64
+	seen := map[int64]bool{}
+	for _, id := range nodeIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if failed[id] {
+			failIDs = append(failIDs, id)
+		} else if nodeOnline(id) {
+			okIDs = append(okIDs, id)
+		}
+	}
+	if len(failIDs) > 0 {
+		markNodesSyncDirty(failIDs)
+	}
+	if len(okIDs) > 0 {
+		clearNodesSyncDirty(okIDs)
+	}
+}
+
 // reconcileNode 按节点上报的实际配置对账
 func reconcileNode(nodeID int64, actual *nodeState) {
 	forwardMu.Lock()
@@ -563,8 +653,14 @@ func reconcileNode(nodeID int64, actual *nodeState) {
 	if want == nil {
 		return
 	}
-	for _, e := range applyDiff(nodeID, actual, want) {
-		log.Printf("节点 %d 配置同步失败: %s", nodeID, e)
+	errs := applyDiff(nodeID, actual, want)
+	if len(errs) > 0 {
+		markNodesSyncDirty([]int64{nodeID})
+		for _, e := range errs {
+			log.Printf("节点 %d 配置同步失败: %s", nodeID, e)
+		}
+	} else {
+		clearNodesSyncDirty([]int64{nodeID})
 	}
 }
 
@@ -599,13 +695,19 @@ func touchedNodeSet(m map[int64]map[string]bool, id int64) map[string]bool {
 // 2. 再更新已有转发链与入口转发服务，避免入口先切路由再开端口导致的瞬时失败拉黑；
 // 3. 最后删除废弃配置。
 func pushChanges(before, after map[int64]*nodeState) []string {
-	errs, _ := pushChangesTracked(before, after)
+	errs, _, failed := pushChangesTracked(before, after)
+	ids := make([]int64, 0, len(after))
+	for id := range after {
+		ids = append(ids, id)
+	}
+	recordPushSyncStatus(ids, failed)
 	return errs
 }
 
-func pushChangesTracked(before, after map[int64]*nodeState) ([]string, *pushTouched) {
+func pushChangesTracked(before, after map[int64]*nodeState) ([]string, *pushTouched, map[int64]bool) {
 	var errs []string
 	touched := newPushTouched()
+	failed := map[int64]bool{}
 	ids := make([]int64, 0, len(after))
 	for id := range after {
 		if nodeOnline(id) {
@@ -625,6 +727,7 @@ func pushChangesTracked(before, after map[int64]*nodeState) ([]string, *pushTouc
 			if r.ok() {
 				return true
 			}
+			failed[id] = true
 			errs = append(errs, fmt.Sprintf("节点%d %s %s: %s", id, action, name, r.Msg))
 			return false
 		}
@@ -653,12 +756,12 @@ func pushChangesTracked(before, after map[int64]*nodeState) ([]string, *pushTouc
 		syncServices(id, have, want, "tls", "pause-only", note, restartedTLS[id], touchedNodeSet(touched.services, id))
 		deleteExtras(id, have, want, note)
 	}
-	return errs, touched
+	return errs, touched, failed
 }
 
 // ensureTunnelSynced 隧道编辑后的零中断自愈校验：
-// 仅针对本隧道在线节点上未被 pushChanges 触及的配置做幂等补齐（不重启已运行的监听服务）。
-func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bool, after map[int64]*nodeState, pushed *pushTouched) []string {
+// 仅针对本隧道在线节点上未被 pushChanges 触及的配置做幂等补齐（对历史同步失败的脏节点自动强制 UpdateService 拉齐）。
+func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bool, after map[int64]*nodeState, pushed *pushTouched, forceUpdateNodes map[int64]bool, failed map[int64]bool) []string {
 	var errs []string
 	seen := map[int64]bool{}
 	var onlineIDs []int64
@@ -689,6 +792,13 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 		return err == nil && forwardIDs[fid]
 	}
 
+	markFail := func(id int64, msg string) {
+		if failed != nil {
+			failed[id] = true
+		}
+		errs = append(errs, msg)
+	}
+
 	// Stage 1: 关联限速器 + 下游 *_tls 隧道监听服务
 	for _, id := range onlineIDs {
 		want := after[id]
@@ -700,6 +810,7 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 			touchedLim = pushed.limiters[id]
 			touchedSvc = pushed.services[id]
 		}
+		forceUpdate := forceUpdateNodes != nil && forceUpdateNodes[id]
 		neededLimiters := map[string]bool{}
 		for _, name := range sortedKeys(want.services) {
 			if !isTunnelForwardSvc(name) {
@@ -722,22 +833,36 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 				r = okIf(sendMsg(id, d, "AddLimiters"), "exists")
 			}
 			if !r.ok() {
-				errs = append(errs, fmt.Sprintf("节点%d 校验限速器 %s: %s", id, limName, r.Msg))
+				markFail(id, fmt.Sprintf("节点%d 校验限速器 %s: %s", id, limName, r.Msg))
 			}
 		}
 		if d, ok := want.services[tlsName]; ok && (touchedSvc == nil || !touchedSvc[tlsName]) {
-			raw := sendMsg(id, []any{d}, "AddService")
-			created := raw.ok()
-			r := okIf(raw, "exists")
-			if !r.ok() {
-				errs = append(errs, fmt.Sprintf("节点%d 校验隧道服务 %s: %s", id, tlsName, r.Msg))
-			} else if created && want.paused[tlsName] {
-				if pr := sendMsg(id, map[string]any{"services": []string{tlsName}}, "PauseService"); !pr.ok() {
-					errs = append(errs, fmt.Sprintf("节点%d 暂停隧道服务 %s: %s", id, tlsName, pr.Msg))
+			if forceUpdate {
+				r := sendMsg(id, []any{d}, "UpdateService")
+				if strings.Contains(r.Msg, "not found") {
+					r = okIf(sendMsg(id, []any{d}, "AddService"), "exists")
 				}
-			} else if !created && !want.paused[tlsName] {
-				if rr := sendMsg(id, map[string]any{"services": []string{tlsName}}, "ResumeService"); !rr.ok() {
-					errs = append(errs, fmt.Sprintf("节点%d 恢复隧道服务 %s: %s", id, tlsName, rr.Msg))
+				if !r.ok() {
+					markFail(id, fmt.Sprintf("节点%d 同步隧道服务 %s: %s", id, tlsName, r.Msg))
+				} else if want.paused[tlsName] {
+					if pr := sendMsg(id, map[string]any{"services": []string{tlsName}}, "PauseService"); !pr.ok() {
+						markFail(id, fmt.Sprintf("节点%d 暂停隧道服务 %s: %s", id, tlsName, pr.Msg))
+					}
+				}
+			} else {
+				raw := sendMsg(id, []any{d}, "AddService")
+				created := raw.ok()
+				r := okIf(raw, "exists")
+				if !r.ok() {
+					markFail(id, fmt.Sprintf("节点%d 校验隧道服务 %s: %s", id, tlsName, r.Msg))
+				} else if created && want.paused[tlsName] {
+					if pr := sendMsg(id, map[string]any{"services": []string{tlsName}}, "PauseService"); !pr.ok() {
+						markFail(id, fmt.Sprintf("节点%d 暂停隧道服务 %s: %s", id, tlsName, pr.Msg))
+					}
+				} else if !created && !want.paused[tlsName] {
+					if rr := sendMsg(id, map[string]any{"services": []string{tlsName}}, "ResumeService"); !rr.ok() {
+						markFail(id, fmt.Sprintf("节点%d 恢复隧道服务 %s: %s", id, tlsName, rr.Msg))
+					}
 				}
 			}
 		}
@@ -761,7 +886,7 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 			r = okIf(sendMsg(id, d, "AddChains"), "exists")
 		}
 		if !r.ok() {
-			errs = append(errs, fmt.Sprintf("节点%d 校验转发链 %s: %s", id, chainName, r.Msg))
+			markFail(id, fmt.Sprintf("节点%d 校验转发链 %s: %s", id, chainName, r.Msg))
 		}
 	}
 
@@ -775,6 +900,7 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 		if pushed != nil {
 			touchedSvc = pushed.services[id]
 		}
+		forceUpdate := forceUpdateNodes != nil && forceUpdateNodes[id]
 		for _, name := range sortedKeys(want.services) {
 			if !isTunnelForwardSvc(name) {
 				continue
@@ -783,20 +909,36 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 				continue
 			}
 			d := want.services[name]
+			if forceUpdate {
+				r := sendMsg(id, []any{d}, "UpdateService")
+				if strings.Contains(r.Msg, "not found") {
+					r = okIf(sendMsg(id, []any{d}, "AddService"), "exists")
+				}
+				if !r.ok() {
+					markFail(id, fmt.Sprintf("节点%d 同步服务 %s: %s", id, name, r.Msg))
+					continue
+				}
+				if want.paused[name] {
+					if pr := sendMsg(id, map[string]any{"services": []string{name}}, "PauseService"); !pr.ok() {
+						markFail(id, fmt.Sprintf("节点%d 暂停服务 %s: %s", id, name, pr.Msg))
+					}
+				}
+				continue
+			}
 			raw := sendMsg(id, []any{d}, "AddService")
 			created := raw.ok()
 			r := okIf(raw, "exists")
 			if !r.ok() {
-				errs = append(errs, fmt.Sprintf("节点%d 校验服务 %s: %s", id, name, r.Msg))
+				markFail(id, fmt.Sprintf("节点%d 校验服务 %s: %s", id, name, r.Msg))
 				continue
 			}
 			if created && want.paused[name] {
 				if pr := sendMsg(id, map[string]any{"services": []string{name}}, "PauseService"); !pr.ok() {
-					errs = append(errs, fmt.Sprintf("节点%d 暂停服务 %s: %s", id, name, pr.Msg))
+					markFail(id, fmt.Sprintf("节点%d 暂停服务 %s: %s", id, name, pr.Msg))
 				}
 			} else if !created && !want.paused[name] {
 				if rr := sendMsg(id, map[string]any{"services": []string{name}}, "ResumeService"); !rr.ok() {
-					errs = append(errs, fmt.Sprintf("节点%d 恢复服务 %s: %s", id, name, rr.Msg))
+					markFail(id, fmt.Sprintf("节点%d 恢复服务 %s: %s", id, name, rr.Msg))
 				}
 			}
 		}
@@ -957,5 +1099,58 @@ func forceSyncNodeStates(nodes []*Node, wantMap map[int64]*nodeState) []nodeSync
 			Message:     fmt.Sprintf("已同步 %d 项配置", st.synced),
 		})
 	}
+	var syncedIDs, failedIDs []int64
+	for _, r := range out {
+		switch r.Status {
+		case "synced":
+			syncedIDs = append(syncedIDs, r.NodeID)
+		case "failed":
+			failedIDs = append(failedIDs, r.NodeID)
+		}
+	}
+	clearNodesSyncDirty(syncedIDs)
+	markNodesSyncDirty(failedIDs)
 	return out
+}
+
+// retryDirtyNodesSync 定时补偿同步：对历史同步失败且当前在线的节点自动重新下发完整期望配置
+func retryDirtyNodesSync() int {
+	dirty := loadDirtySyncNodes()
+	if len(dirty) == 0 {
+		return 0
+	}
+	forwardMu.Lock()
+	defer forwardMu.Unlock()
+	reconcileMu.Lock()
+	defer reconcileMu.Unlock()
+
+	curDirty := loadDirtySyncNodes()
+	if len(curDirty) == 0 {
+		return 0
+	}
+	var targets []*Node
+	var ids, staleIDs []int64
+	for id := range curDirty {
+		n := getNode(id)
+		if n == nil {
+			staleIDs = append(staleIDs, id)
+		} else if nodeOnline(id) {
+			targets = append(targets, n)
+			ids = append(ids, id)
+		}
+	}
+	if len(staleIDs) > 0 {
+		clearNodesSyncDirty(staleIDs)
+	}
+	if len(targets) == 0 {
+		return 0
+	}
+	results := forceSyncNodeStates(targets, desiredStates(ids))
+	okCount := 0
+	for _, r := range results {
+		if r.Status == "synced" {
+			okCount++
+		}
+	}
+	return okCount
 }

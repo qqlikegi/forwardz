@@ -132,8 +132,9 @@ func updateServices(req updateServicesRequest) error {
 			time.Sleep(100 * time.Millisecond)
 		}
 
-		// 4. 解析新服务配置
-		svc, err := parser.ParseService(&serviceConfig)
+		// 4. 解析并重新绑定新服务配置：同端口热切协议/配置时，内核异步关闭旧监听可能短暂报 address already in use，
+		// 做短退避重试避免服务在 Unregister 后掉线丢失
+		svc, err := parseServiceWithRetry(&serviceConfig)
 		if err != nil {
 			return errors.New("create service " + name + " failed: " + err.Error())
 		}
@@ -536,6 +537,42 @@ func rollbackResumedServices(resumedServices []struct {
 			return nil
 		})
 	}
+}
+
+func isAddrInUseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "address already in use") ||
+		strings.Contains(msg, "only one usage of each socket address")
+}
+
+// parseServiceWithRetry 同端口热更新（如切换 tls <-> anytls 或修改转发目标）时，
+// 旧服务 Close() 释放监听句柄可能存在短暂异步窗口，遇到 address already in use 时做短退避重试。
+func parseServiceWithRetry(cfg *config.ServiceConfig) (service.Service, error) {
+	backoffs := []time.Duration{
+		50 * time.Millisecond,
+		100 * time.Millisecond,
+		150 * time.Millisecond,
+		250 * time.Millisecond,
+		400 * time.Millisecond,
+	}
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if attempt > 0 {
+			time.Sleep(backoffs[attempt-1])
+		}
+		svc, err := parser.ParseService(cfg)
+		if err == nil {
+			return svc, nil
+		}
+		lastErr = err
+		if !isAddrInUseErr(err) {
+			return nil, err
+		}
+	}
+	return nil, lastErr
 }
 
 type resumeServicesRequest struct {

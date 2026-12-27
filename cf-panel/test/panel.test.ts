@@ -12,6 +12,7 @@ import { processServerAddress, speedToLimitRate, speedToMBps } from "../src/util
 import { formatLocalWeekStart, localDayStartMs } from "../src/utils/timezone";
 import { computeUserFlowSummary } from "../src/routes/flow";
 import { anytlsPassword, chainData, chainServiceData } from "../src/agent/commands";
+import { ensureTunnelSynced, newNodeState } from "../src/agent/reconcile";
 import { parseReleaseAtom } from "../src/routes/node";
 import {
   computeTrafficCycleWindow,
@@ -23,8 +24,10 @@ import {
   applyTunnelDnsPolicyOnSave,
   cleanupTunnelDnsPolicyOnDelete,
   handleDnsConfigSave,
+  loadTunnelDnsPolicies,
   matchZoneForDomain,
   StrategyDnsEngine,
+  syncStrategyDnsOnNodeIpChange,
   type FetchLike,
 } from "../src/routes/dns";
 import type { PanelDB } from "../src/db/queries";
@@ -3298,5 +3301,84 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(listener.metadata.password).toBe(dialer.metadata.password);
     expect(dialer.metadata.password).toHaveLength(32);
     expect(dialer.metadata.password).not.toBe(exitSecret);
+  });
+
+  it("forces UpdateService on dirty nodes in ensureTunnelSynced and patches Strategy DNS on node IP change", async () => {
+    const sent: Array<{ nodeId: number; typ: string }> = [];
+    const messenger = {
+      nodeOnline: () => true,
+      async sendMsg(nodeId: number, _data: unknown, typ: string) {
+        sent.push({ nodeId, typ });
+        return { msg: "OK" };
+      },
+    };
+    const want = newNodeState();
+    want.services.set("9_tls", { name: "9_tls", addr: "0.0.0.0:1000", listener: { type: "anytls" } });
+    const after = new Map([[2, want]]);
+
+    // 非脏节点走零中断 AddService
+    await ensureTunnelSynced(messenger, 9, [2], new Set(), after, undefined, new Set());
+    expect(sent.map((x) => x.typ)).toEqual(["AddService"]);
+
+    // 脏节点（上次同步失败漂移）强制走 UpdateService 拉齐
+    sent.length = 0;
+    await ensureTunnelSynced(messenger, 9, [2], new Set(), after, undefined, new Set([2]));
+    expect(sent.map((x) => x.typ)).toEqual(["UpdateService"]);
+
+    // 节点换 IP 联动更新策略 DNS A 记录
+    const settings = new Map<string, string>();
+    settings.set(
+      "cf_dns_config",
+      JSON.stringify({
+        authMode: "token",
+        email: "",
+        apiKey: "test-token",
+        zones: [{ id: "z1", name: "example.com", status: "active" }],
+        updatedAt: 1,
+      }),
+    );
+    settings.set(
+      "tunnel_dns_policies",
+      JSON.stringify({
+        "5": {
+          enabled: true,
+          domain: "hk.example.com",
+          zoneId: "z1",
+          zoneName: "example.com",
+          recordId: "rec-1",
+          ttl: 60,
+          syncInIp: true,
+          activeNodeId: 10,
+          activeIp: "1.1.1.1",
+        },
+      }),
+    );
+    const mockDb = {
+      getSetting: (k: string) => settings.get(k) ?? "",
+      setSetting: (k: string, v: string) => {
+        settings.set(k, v);
+      },
+    } as unknown as PanelDB;
+
+    const cfCalls: Array<{ method: string; url: string; body: any }> = [];
+    const mockFetch: FetchLike = async (url, init) => {
+      cfCalls.push({
+        method: init?.method ?? "GET",
+        url: String(url),
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return new Response(
+        JSON.stringify({ success: true, result: { id: "rec-1", name: "hk.example.com", content: "2.2.2.2" } }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const syncRes = await syncStrategyDnsOnNodeIpChange(mockDb, 10, "2.2.2.2", mockFetch);
+    expect(syncRes.updated).toBe(1);
+    expect(syncRes.errs).toEqual([]);
+    expect(cfCalls).toHaveLength(1);
+    expect(cfCalls[0].method).toBe("PATCH");
+    expect(cfCalls[0].body.content).toBe("2.2.2.2");
+    expect(loadTunnelDnsPolicies(mockDb).get(5)?.activeIp).toBe("2.2.2.2");
   });
 });

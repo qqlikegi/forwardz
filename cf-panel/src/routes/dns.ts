@@ -832,6 +832,68 @@ export async function cleanupTunnelDnsPolicyOnDelete(
   saveTunnelDnsPolicies(db, policies);
 }
 
+/**
+ * 节点更换服务器 IP 时，联动同步所有以该节点为当前活跃入口的策略 DNS A 记录，避免解析卡在旧 IP。
+ */
+export async function syncStrategyDnsOnNodeIpChange(
+  db: PanelDB,
+  nodeId: number,
+  newIp: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<{ updated: number; errs: string[] }> {
+  const ip = newIp.trim();
+  const policies = loadTunnelDnsPolicies(db);
+  if (policies.size === 0) return { updated: 0, errs: [] };
+
+  const targets: Array<[number, TunnelDnsPolicy]> = [];
+  for (const [tid, pol] of policies.entries()) {
+    if (pol.enabled && pol.activeNodeId === nodeId && pol.activeIp.trim() !== ip) {
+      targets.push([tid, pol]);
+    }
+  }
+  if (targets.length === 0) return { updated: 0, errs: [] };
+
+  const errs: string[] = [];
+  if (!isValidIpv4(ip)) {
+    for (const [tid, pol] of targets) {
+      const msg = `策略域名 ${pol.domain} 未同步：新 IP (${ip}) 不是有效 IPv4`;
+      pol.lastError = msg;
+      errs.push(`隧道#${tid} ${msg}`);
+    }
+    saveTunnelDnsPolicies(db, policies);
+    return { updated: 0, errs };
+  }
+
+  const cfCfg = loadCfDnsConfig(db);
+  let updated = 0;
+  const now = Date.now();
+  for (const [tid, pol] of targets) {
+    try {
+      const nextRecId = await updateOrReplaceCfARecord(
+        cfCfg,
+        pol.zoneId,
+        pol.recordId,
+        pol.domain,
+        ip,
+        pol.ttl,
+        fetchImpl,
+      );
+      pol.recordId = nextRecId;
+      pol.activeIp = ip;
+      pol.lastSwitchAt = now;
+      pol.lastSwitchReason = `入口节点更换 IP，自动更新解析 → ${ip}`;
+      pol.lastError = "";
+      updated++;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      pol.lastError = `入口换 IP 同步 CF 解析失败: ${msg}`;
+      errs.push(`隧道#${tid} (${pol.domain}): ${msg}`);
+    }
+  }
+  saveTunnelDnsPolicies(db, policies);
+  return { updated, errs };
+}
+
 /** 返回当前所有需要轻量保活监控（10s 遥测）的活跃策略 DNS 入口节点集合 */
 export function getActiveStrategyDnsNodeIds(db: PanelDB): Set<number> {
   const set = new Set<number>();
@@ -1046,6 +1108,17 @@ export class StrategyDnsEngine {
             ? `入口「${curNode.name}」已暂停，自动切换`
             : `入口「${curNode.name}」离线，自动切换`;
         await this.performSwitch(host, tunnelId, reason, undefined, true, nowMs);
+      } else if (curNode.serverIp.trim() && curNode.serverIp.trim() !== pol.activeIp.trim()) {
+        // 节点换 IP 后若首次 CF API 抖动未更新，巡检时自动兜底拉齐 A 记录
+        const res = await syncStrategyDnsOnNodeIpChange(
+          host.db,
+          curNode.id,
+          curNode.serverIp.trim(),
+          host.fetchImpl,
+        );
+        if (res.updated > 0) {
+          this.reload(host.db);
+        }
       }
     }
   }

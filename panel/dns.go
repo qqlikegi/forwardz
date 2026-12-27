@@ -1014,6 +1014,57 @@ func cleanupTunnelDNSPolicyOnDelete(tunnelID int64) {
 	hub.syncAllNodeReportIntervals(loadFlowReportPolicy())
 }
 
+// syncStrategyDNSOnNodeIPChange 节点换 IP 后联动 PATCH 所有以该节点为当前活跃入口的策略 DNS A 记录
+func syncStrategyDNSOnNodeIPChange(nodeID int64, newIP string) (int, []string) {
+	ip := strings.TrimSpace(newIP)
+	policies := loadTunnelDNSPoliciesMap()
+	if len(policies) == 0 {
+		return 0, nil
+	}
+	var targetTIDs []int64
+	for tid, pol := range policies {
+		if pol != nil && pol.Enabled && pol.ActiveNodeID == nodeID && strings.TrimSpace(pol.ActiveIP) != ip {
+			targetTIDs = append(targetTIDs, tid)
+		}
+	}
+	if len(targetTIDs) == 0 {
+		return 0, nil
+	}
+	var errs []string
+	if !isValidIPv4(ip) {
+		for _, tid := range targetTIDs {
+			pol := policies[tid]
+			msg := fmt.Sprintf("策略域名 %s 未同步：新 IP (%s) 不是有效 IPv4", pol.Domain, ip)
+			pol.LastError = msg
+			errs = append(errs, fmt.Sprintf("隧道#%d %s", tid, msg))
+		}
+		saveTunnelDNSPoliciesMap(policies)
+		dnsEngine.reload()
+		return 0, errs
+	}
+	cfCfg := loadCfDNSConfig()
+	updated := 0
+	now := nowMs()
+	for _, tid := range targetTIDs {
+		pol := policies[tid]
+		nextRecID, err := updateOrReplaceCFARecord(cfCfg, pol.ZoneID, pol.RecordID, pol.Domain, ip, pol.TTL)
+		if err != nil {
+			pol.LastError = "入口换 IP 同步 CF 解析失败: " + err.Error()
+			errs = append(errs, fmt.Sprintf("隧道#%d (%s): %s", tid, pol.Domain, err.Error()))
+			continue
+		}
+		pol.RecordID = nextRecID
+		pol.ActiveIP = ip
+		pol.LastSwitchAt = now
+		pol.LastSwitchReason = "入口节点更换 IP，自动更新解析 → " + ip
+		pol.LastError = ""
+		updated++
+	}
+	saveTunnelDNSPoliciesMap(policies)
+	dnsEngine.reload()
+	return updated, errs
+}
+
 func (e *StrategyDNSEngine) onTelemetrySample(nodeID int64, snap *NodeSystemInfo) {
 	if snap == nil {
 		return
@@ -1154,6 +1205,9 @@ func (e *StrategyDNSEngine) checkHealthAndFailover(onlyNodeID int64) {
 		cur := getNode(pol.ActiveNodeID)
 		unhealthy := cur == nil || cur.Status != 1 || isNodePaused(pausedMap, pol.ActiveNodeID, now)
 		if !unhealthy {
+			if curIP := strings.TrimSpace(cur.ServerIP); curIP != "" && curIP != strings.TrimSpace(pol.ActiveIP) {
+				_, _ = syncStrategyDNSOnNodeIPChange(cur.ID, curIP)
+			}
 			continue
 		}
 		reason := "原入口节点已删除，自动切换"
