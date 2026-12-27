@@ -690,27 +690,62 @@ func touchedNodeSet(m map[int64]map[string]bool, id int64) map[string]bool {
 	return s
 }
 
-// pushChanges 数据库变更前后的期望配置对比，按三阶段安全下发到在线节点（离线节点上线后自动对账）：
+func pausedSkipSet(ids []int64, pausedMap map[int64]int64, now int64) map[int64]bool {
+	out := map[int64]bool{}
+	for _, id := range ids {
+		if isNodePaused(pausedMap, id, now) {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+func recordPushSyncStatusWithSkip(nodeIDs []int64, failed map[int64]bool, skipped map[int64]bool) {
+	var okIDs, dirtyIDs []int64
+	seen := map[int64]bool{}
+	for _, id := range nodeIDs {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if failed[id] || skipped[id] {
+			dirtyIDs = append(dirtyIDs, id)
+		} else if nodeOnline(id) {
+			okIDs = append(okIDs, id)
+		}
+	}
+	if len(dirtyIDs) > 0 {
+		markNodesSyncDirty(dirtyIDs)
+	}
+	if len(okIDs) > 0 {
+		clearNodesSyncDirty(okIDs)
+	}
+}
+
+// pushChanges 数据库变更前后的期望配置对比，按三阶段安全下发到在线且未暂停的节点（已暂停/离线节点记脏待恢复或上线对账）：
 // 1. 先创建/更新限速器、新建转发链和 *_tls 隧道监听服务，确保新加入的下游节点端口先就绪；
 // 2. 再更新已有转发链与入口转发服务，避免入口先切路由再开端口导致的瞬时失败拉黑；
 // 3. 最后删除废弃配置。
 func pushChanges(before, after map[int64]*nodeState) []string {
-	errs, _, failed := pushChangesTracked(before, after)
 	ids := make([]int64, 0, len(after))
 	for id := range after {
 		ids = append(ids, id)
 	}
-	recordPushSyncStatus(ids, failed)
+	skipped := pausedSkipSet(ids, loadNodePauseMap(), nowMs())
+	errs, _, failed := pushChangesTracked(before, after, skipped)
+	recordPushSyncStatusWithSkip(ids, failed, skipped)
 	return errs
 }
 
-func pushChangesTracked(before, after map[int64]*nodeState) ([]string, *pushTouched, map[int64]bool) {
+func pushChangesTracked(before, after map[int64]*nodeState, skipNodes map[int64]bool) ([]string, *pushTouched, map[int64]bool) {
 	var errs []string
+	var errMu sync.Mutex
 	touched := newPushTouched()
+	var touchedMu sync.Mutex
 	failed := map[int64]bool{}
 	ids := make([]int64, 0, len(after))
 	for id := range after {
-		if nodeOnline(id) {
+		if (skipNodes == nil || !skipNodes[id]) && nodeOnline(id) {
 			ids = append(ids, id)
 		}
 	}
@@ -727,46 +762,72 @@ func pushChangesTracked(before, after map[int64]*nodeState) ([]string, *pushTouc
 			if r.ok() {
 				return true
 			}
+			errMu.Lock()
 			failed[id] = true
 			errs = append(errs, fmt.Sprintf("节点%d %s %s: %s", id, action, name, r.Msg))
+			errMu.Unlock()
 			return false
 		}
 	}
 
 	restartedTLS := map[int64]map[string]bool{}
+	for _, id := range ids {
+		restartedTLS[id] = map[string]bool{}
+		touchedNodeSet(touched.limiters, id)
+		touchedNodeSet(touched.chains, id)
+		touchedNodeSet(touched.services, id)
+	}
+	_ = touchedMu
 
-	// Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls) 启动/恢复（先就绪再切入路由）
+	// Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls) 启动/恢复（跨节点并发）
+	var wg sync.WaitGroup
 	for _, id := range ids {
-		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
-		restarted := map[string]bool{}
-		restartedTLS[id] = restarted
-		syncLimiters(id, have, want, note, touchedNodeSet(touched.limiters, id))
-		syncChains(id, have, want, "add", note, touchedNodeSet(touched.chains, id))
-		syncServices(id, have, want, "tls", "resume-only", note, restarted, touchedNodeSet(touched.services, id))
+		wg.Add(1)
+		go func(nodeID int64) {
+			defer wg.Done()
+			have, want, note := stateOrEmpty(before, nodeID), after[nodeID], nodeNote(nodeID)
+			syncLimiters(nodeID, have, want, note, touched.limiters[nodeID])
+			syncChains(nodeID, have, want, "add", note, touched.chains[nodeID])
+			syncServices(nodeID, have, want, "tls", "resume-only", note, restartedTLS[nodeID], touched.services[nodeID])
+		}(id)
 	}
-	// Phase 2: 更新已有转发链（切换路由：恢复时切入、暂停时摘除） + 入口转发服务
+	wg.Wait()
+
+	// Phase 2: 更新已有转发链 + 入口转发服务（跨节点并发）
 	for _, id := range ids {
-		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
-		syncChains(id, have, want, "update", note, touchedNodeSet(touched.chains, id))
-		syncServices(id, have, want, "forward", "all", note, nil, touchedNodeSet(touched.services, id))
+		wg.Add(1)
+		go func(nodeID int64) {
+			defer wg.Done()
+			have, want, note := stateOrEmpty(before, nodeID), after[nodeID], nodeNote(nodeID)
+			syncChains(nodeID, have, want, "update", note, touched.chains[nodeID])
+			syncServices(nodeID, have, want, "forward", "all", note, nil, touched.services[nodeID])
+		}(id)
 	}
-	// Phase 3: 暂停已被摘除的 *_tls 隧道监听服务（先摘流后停端口，含 Phase 1 更新后需重新暂停的服务） + 删除废弃配置
+	wg.Wait()
+
+	// Phase 3: 暂停已被摘除的 *_tls 隧道监听服务 + 删除废弃配置（跨节点并发）
 	for _, id := range ids {
-		have, want, note := stateOrEmpty(before, id), after[id], nodeNote(id)
-		syncServices(id, have, want, "tls", "pause-only", note, restartedTLS[id], touchedNodeSet(touched.services, id))
-		deleteExtras(id, have, want, note)
+		wg.Add(1)
+		go func(nodeID int64) {
+			defer wg.Done()
+			have, want, note := stateOrEmpty(before, nodeID), after[nodeID], nodeNote(nodeID)
+			syncServices(nodeID, have, want, "tls", "pause-only", note, restartedTLS[nodeID], touched.services[nodeID])
+			deleteExtras(nodeID, have, want, note)
+		}(id)
 	}
+	wg.Wait()
+
 	return errs, touched, failed
 }
 
-// ensureTunnelSynced 隧道编辑后的零中断自愈校验：
-// 仅针对本隧道在线节点上未被 pushChanges 触及的配置做幂等补齐（对历史同步失败的脏节点自动强制 UpdateService 拉齐）。
-func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bool, after map[int64]*nodeState, pushed *pushTouched, forceUpdateNodes map[int64]bool, failed map[int64]bool) []string {
+// ensureTunnelSynced 隧道编辑后的零中断自愈校验（跨节点并发 + 批量 Pause/Resume + 跳过已暂停节点）
+func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bool, after map[int64]*nodeState, pushed *pushTouched, forceUpdateNodes map[int64]bool, failed map[int64]bool, skipNodes map[int64]bool) []string {
 	var errs []string
+	var mu sync.Mutex
 	seen := map[int64]bool{}
 	var onlineIDs []int64
 	for _, id := range nodeIDs {
-		if seen[id] || !nodeOnline(id) {
+		if seen[id] || (skipNodes != nil && skipNodes[id]) || !nodeOnline(id) {
 			continue
 		}
 		seen[id] = true
@@ -793,156 +854,195 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 	}
 
 	markFail := func(id int64, msg string) {
+		mu.Lock()
 		if failed != nil {
 			failed[id] = true
 		}
 		errs = append(errs, msg)
+		mu.Unlock()
 	}
 
-	// Stage 1: 关联限速器 + 下游 *_tls 隧道监听服务
+	// Stage 1: 关联限速器 + 下游 *_tls 隧道监听服务（跨节点并发）
+	var wg sync.WaitGroup
 	for _, id := range onlineIDs {
-		want := after[id]
-		if want == nil {
-			continue
-		}
-		var touchedLim, touchedSvc map[string]bool
-		if pushed != nil {
-			touchedLim = pushed.limiters[id]
-			touchedSvc = pushed.services[id]
-		}
-		forceUpdate := forceUpdateNodes != nil && forceUpdateNodes[id]
-		neededLimiters := map[string]bool{}
-		for _, name := range sortedKeys(want.services) {
-			if !isTunnelForwardSvc(name) {
-				continue
+		wg.Add(1)
+		go func(nodeID int64) {
+			defer wg.Done()
+			want := after[nodeID]
+			if want == nil {
+				return
 			}
-			lim := str(want.services[name]["limiter"])
-			if lim != "" {
-				if _, ok := want.limiters[lim]; ok {
-					neededLimiters[lim] = true
-				}
+			var touchedLim, touchedSvc map[string]bool
+			if pushed != nil {
+				touchedLim = pushed.limiters[nodeID]
+				touchedSvc = pushed.services[nodeID]
 			}
-		}
-		for _, limName := range sortedKeys(neededLimiters) {
-			if touchedLim != nil && touchedLim[limName] {
-				continue
-			}
-			d := want.limiters[limName]
-			r := sendMsg(id, map[string]any{"limiter": limName, "data": d}, "UpdateLimiters")
-			if strings.Contains(r.Msg, "not found") {
-				r = okIf(sendMsg(id, d, "AddLimiters"), "exists")
-			}
-			if !r.ok() {
-				markFail(id, fmt.Sprintf("节点%d 校验限速器 %s: %s", id, limName, r.Msg))
-			}
-		}
-		if d, ok := want.services[tlsName]; ok && (touchedSvc == nil || !touchedSvc[tlsName]) {
-			if forceUpdate {
-				r := sendMsg(id, []any{d}, "UpdateService")
-				if strings.Contains(r.Msg, "not found") {
-					r = okIf(sendMsg(id, []any{d}, "AddService"), "exists")
-				}
-				if !r.ok() {
-					markFail(id, fmt.Sprintf("节点%d 同步隧道服务 %s: %s", id, tlsName, r.Msg))
-				} else if want.paused[tlsName] {
-					if pr := sendMsg(id, map[string]any{"services": []string{tlsName}}, "PauseService"); !pr.ok() {
-						markFail(id, fmt.Sprintf("节点%d 暂停隧道服务 %s: %s", id, tlsName, pr.Msg))
-					}
-				}
-			} else {
-				raw := sendMsg(id, []any{d}, "AddService")
-				created := raw.ok()
-				r := okIf(raw, "exists")
-				if !r.ok() {
-					markFail(id, fmt.Sprintf("节点%d 校验隧道服务 %s: %s", id, tlsName, r.Msg))
-				} else if created && want.paused[tlsName] {
-					if pr := sendMsg(id, map[string]any{"services": []string{tlsName}}, "PauseService"); !pr.ok() {
-						markFail(id, fmt.Sprintf("节点%d 暂停隧道服务 %s: %s", id, tlsName, pr.Msg))
-					}
-				} else if !created && !want.paused[tlsName] {
-					if rr := sendMsg(id, map[string]any{"services": []string{tlsName}}, "ResumeService"); !rr.ok() {
-						markFail(id, fmt.Sprintf("节点%d 恢复隧道服务 %s: %s", id, tlsName, rr.Msg))
-					}
-				}
-			}
-		}
-	}
-
-	// Stage 2: 转发链 chains_{tunnelID}（原子热更新路由，不中断存量连接）
-	for _, id := range onlineIDs {
-		want := after[id]
-		if want == nil {
-			continue
-		}
-		d, ok := want.chains[chainName]
-		if !ok {
-			continue
-		}
-		if pushed != nil && pushed.chains[id] != nil && pushed.chains[id][chainName] {
-			continue
-		}
-		r := sendMsg(id, map[string]any{"chain": chainName, "data": d}, "UpdateChains")
-		if strings.Contains(r.Msg, "not found") {
-			r = okIf(sendMsg(id, d, "AddChains"), "exists")
-		}
-		if !r.ok() {
-			markFail(id, fmt.Sprintf("节点%d 校验转发链 %s: %s", id, chainName, r.Msg))
-		}
-	}
-
-	// Stage 3: 本隧道入口转发服务
-	for _, id := range onlineIDs {
-		want := after[id]
-		if want == nil {
-			continue
-		}
-		var touchedSvc map[string]bool
-		if pushed != nil {
-			touchedSvc = pushed.services[id]
-		}
-		forceUpdate := forceUpdateNodes != nil && forceUpdateNodes[id]
-		for _, name := range sortedKeys(want.services) {
-			if !isTunnelForwardSvc(name) {
-				continue
-			}
-			if touchedSvc != nil && touchedSvc[name] {
-				continue
-			}
-			d := want.services[name]
-			if forceUpdate {
-				r := sendMsg(id, []any{d}, "UpdateService")
-				if strings.Contains(r.Msg, "not found") {
-					r = okIf(sendMsg(id, []any{d}, "AddService"), "exists")
-				}
-				if !r.ok() {
-					markFail(id, fmt.Sprintf("节点%d 同步服务 %s: %s", id, name, r.Msg))
+			forceUpdate := forceUpdateNodes != nil && forceUpdateNodes[nodeID]
+			neededLimiters := map[string]bool{}
+			for _, name := range sortedKeys(want.services) {
+				if !isTunnelForwardSvc(name) {
 					continue
 				}
-				if want.paused[name] {
-					if pr := sendMsg(id, map[string]any{"services": []string{name}}, "PauseService"); !pr.ok() {
-						markFail(id, fmt.Sprintf("节点%d 暂停服务 %s: %s", id, name, pr.Msg))
+				lim := str(want.services[name]["limiter"])
+				if lim != "" {
+					if _, ok := want.limiters[lim]; ok {
+						neededLimiters[lim] = true
 					}
 				}
-				continue
 			}
-			raw := sendMsg(id, []any{d}, "AddService")
-			created := raw.ok()
-			r := okIf(raw, "exists")
-			if !r.ok() {
-				markFail(id, fmt.Sprintf("节点%d 校验服务 %s: %s", id, name, r.Msg))
-				continue
-			}
-			if created && want.paused[name] {
-				if pr := sendMsg(id, map[string]any{"services": []string{name}}, "PauseService"); !pr.ok() {
-					markFail(id, fmt.Sprintf("节点%d 暂停服务 %s: %s", id, name, pr.Msg))
+			for _, limName := range sortedKeys(neededLimiters) {
+				if touchedLim != nil && touchedLim[limName] {
+					continue
 				}
-			} else if !created && !want.paused[name] {
-				if rr := sendMsg(id, map[string]any{"services": []string{name}}, "ResumeService"); !rr.ok() {
-					markFail(id, fmt.Sprintf("节点%d 恢复服务 %s: %s", id, name, rr.Msg))
+				d := want.limiters[limName]
+				r := sendMsg(nodeID, map[string]any{"limiter": limName, "data": d}, "UpdateLimiters")
+				if strings.Contains(r.Msg, "not found") {
+					r = okIf(sendMsg(nodeID, d, "AddLimiters"), "exists")
+				}
+				if !r.ok() {
+					markFail(nodeID, fmt.Sprintf("节点%d 校验限速器 %s: %s", nodeID, limName, r.Msg))
 				}
 			}
-		}
+			if d, ok := want.services[tlsName]; ok && (touchedSvc == nil || !touchedSvc[tlsName]) {
+				if forceUpdate {
+					r := sendMsg(nodeID, []any{d}, "UpdateService")
+					if strings.Contains(r.Msg, "not found") {
+						r = okIf(sendMsg(nodeID, []any{d}, "AddService"), "exists")
+					}
+					if !r.ok() {
+						markFail(nodeID, fmt.Sprintf("节点%d 同步隧道服务 %s: %s", nodeID, tlsName, r.Msg))
+					} else if want.paused[tlsName] {
+						if pr := sendMsg(nodeID, map[string]any{"services": []string{tlsName}}, "PauseService"); !pr.ok() {
+							markFail(nodeID, fmt.Sprintf("节点%d 暂停隧道服务 %s: %s", nodeID, tlsName, pr.Msg))
+						}
+					}
+				} else {
+					raw := sendMsg(nodeID, []any{d}, "AddService")
+					created := raw.ok()
+					r := okIf(raw, "exists")
+					if !r.ok() {
+						markFail(nodeID, fmt.Sprintf("节点%d 校验隧道服务 %s: %s", nodeID, tlsName, r.Msg))
+					} else if created && want.paused[tlsName] {
+						if pr := sendMsg(nodeID, map[string]any{"services": []string{tlsName}}, "PauseService"); !pr.ok() {
+							markFail(nodeID, fmt.Sprintf("节点%d 暂停隧道服务 %s: %s", nodeID, tlsName, pr.Msg))
+						}
+					} else if !created && !want.paused[tlsName] {
+						if rr := sendMsg(nodeID, map[string]any{"services": []string{tlsName}}, "ResumeService"); !rr.ok() {
+							markFail(nodeID, fmt.Sprintf("节点%d 恢复隧道服务 %s: %s", nodeID, tlsName, rr.Msg))
+						}
+					}
+				}
+			}
+		}(id)
 	}
+	wg.Wait()
+
+	// Stage 2: 转发链 chains_{tunnelID}（跨节点并发，原子热更新路由）
+	for _, id := range onlineIDs {
+		wg.Add(1)
+		go func(nodeID int64) {
+			defer wg.Done()
+			want := after[nodeID]
+			if want == nil {
+				return
+			}
+			d, ok := want.chains[chainName]
+			if !ok {
+				return
+			}
+			if pushed != nil && pushed.chains[nodeID] != nil && pushed.chains[nodeID][chainName] {
+				return
+			}
+			r := sendMsg(nodeID, map[string]any{"chain": chainName, "data": d}, "UpdateChains")
+			if strings.Contains(r.Msg, "not found") {
+				r = okIf(sendMsg(nodeID, d, "AddChains"), "exists")
+			}
+			if !r.ok() {
+				markFail(nodeID, fmt.Sprintf("节点%d 校验转发链 %s: %s", nodeID, chainName, r.Msg))
+			}
+		}(id)
+	}
+	wg.Wait()
+
+	// Stage 3: 本隧道入口转发服务（跨节点并发 + 批量 PauseService/ResumeService）
+	for _, id := range onlineIDs {
+		wg.Add(1)
+		go func(nodeID int64) {
+			defer wg.Done()
+			want := after[nodeID]
+			if want == nil {
+				return
+			}
+			var touchedSvc map[string]bool
+			if pushed != nil {
+				touchedSvc = pushed.services[nodeID]
+			}
+			forceUpdate := forceUpdateNodes != nil && forceUpdateNodes[nodeID]
+			var toPause, toResume []string
+			var listMu sync.Mutex
+			sem := make(chan struct{}, 6)
+			var svcWg sync.WaitGroup
+			for _, name := range sortedKeys(want.services) {
+				if !isTunnelForwardSvc(name) {
+					continue
+				}
+				if touchedSvc != nil && touchedSvc[name] {
+					continue
+				}
+				svcWg.Add(1)
+				sem <- struct{}{}
+				go func(svcName string) {
+					defer svcWg.Done()
+					defer func() { <-sem }()
+					d := want.services[svcName]
+					if forceUpdate {
+						r := sendMsg(nodeID, []any{d}, "UpdateService")
+						if strings.Contains(r.Msg, "not found") {
+							r = okIf(sendMsg(nodeID, []any{d}, "AddService"), "exists")
+						}
+						if !r.ok() {
+							markFail(nodeID, fmt.Sprintf("节点%d 同步服务 %s: %s", nodeID, svcName, r.Msg))
+							return
+						}
+						if want.paused[svcName] {
+							listMu.Lock()
+							toPause = append(toPause, svcName)
+							listMu.Unlock()
+						}
+						return
+					}
+					raw := sendMsg(nodeID, []any{d}, "AddService")
+					created := raw.ok()
+					r := okIf(raw, "exists")
+					if !r.ok() {
+						markFail(nodeID, fmt.Sprintf("节点%d 校验服务 %s: %s", nodeID, svcName, r.Msg))
+						return
+					}
+					if created && want.paused[svcName] {
+						listMu.Lock()
+						toPause = append(toPause, svcName)
+						listMu.Unlock()
+					} else if !created && !want.paused[svcName] {
+						listMu.Lock()
+						toResume = append(toResume, svcName)
+						listMu.Unlock()
+					}
+				}(name)
+			}
+			svcWg.Wait()
+			if len(toPause) > 0 {
+				if pr := sendMsg(nodeID, map[string]any{"services": toPause}, "PauseService"); !pr.ok() {
+					markFail(nodeID, fmt.Sprintf("节点%d 批量暂停服务: %s", nodeID, pr.Msg))
+				}
+			}
+			if len(toResume) > 0 {
+				if rr := sendMsg(nodeID, map[string]any{"services": toResume}, "ResumeService"); !rr.ok() {
+					markFail(nodeID, fmt.Sprintf("节点%d 批量恢复服务: %s", nodeID, rr.Msg))
+				}
+			}
+		}(id)
+	}
+	wg.Wait()
 
 	return errs
 }
@@ -1128,13 +1228,15 @@ func retryDirtyNodesSync() int {
 	if len(curDirty) == 0 {
 		return 0
 	}
+	pausedMap := loadNodePauseMap()
+	now := nowMs()
 	var targets []*Node
 	var ids, staleIDs []int64
 	for id := range curDirty {
 		n := getNode(id)
 		if n == nil {
 			staleIDs = append(staleIDs, id)
-		} else if nodeOnline(id) {
+		} else if !isNodePaused(pausedMap, id, now) && nodeOnline(id) {
 			targets = append(targets, n)
 			ids = append(ids, id)
 		}

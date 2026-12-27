@@ -362,6 +362,24 @@ async function syncChains(
   }
 }
 
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  const width = Math.max(1, Math.min(limit, items.length));
+  let idx = 0;
+  await Promise.all(
+    Array.from({ length: width }, async () => {
+      while (idx < items.length) {
+        const cur = idx++;
+        await fn(items[cur]);
+      }
+    }),
+  );
+}
+
 async function syncServices(
   messenger: AgentMessenger,
   nodeId: number,
@@ -373,6 +391,8 @@ async function syncServices(
   restarted?: Set<string>,
   touched?: Set<string>,
 ): Promise<void> {
+  const toPause: string[] = [];
+  const toResume: string[] = [];
   for (const name of sortedKeys(want.services)) {
     const isTls = name.endsWith("_tls");
     if (kind === "tls" && !isTls) continue;
@@ -406,11 +426,17 @@ async function syncServices(
     const wantPaused = !!want.paused.get(name);
     if (wantPaused && running && pauseMode !== "resume-only") {
       touched?.add(name);
-      note("暂停服务", name, await messenger.sendMsg(nodeId, { services: [name] }, "PauseService"));
+      toPause.push(name);
     } else if (!wantPaused && !running && pauseMode !== "pause-only") {
       touched?.add(name);
-      note("恢复服务", name, await messenger.sendMsg(nodeId, { services: [name] }, "ResumeService"));
+      toResume.push(name);
     }
+  }
+  if (toPause.length > 0) {
+    note("暂停服务", toPause.join(","), await messenger.sendMsg(nodeId, { services: toPause }, "PauseService"));
+  }
+  if (toResume.length > 0) {
+    note("恢复服务", toResume.join(","), await messenger.sendMsg(nodeId, { services: toResume }, "ResumeService"));
   }
 }
 
@@ -570,11 +596,12 @@ export async function pushChanges(
   after: Map<number, NodeState>,
   touched?: PushTouched,
   failedNodeIds?: Set<number>,
+  skipNodeIds?: ReadonlySet<number>,
 ): Promise<string[]> {
   const errs: string[] = [];
   const onlineIds = Array.from(after.keys())
     .sort((a, b) => a - b)
-    .filter((id) => messenger.nodeOnline(id));
+    .filter((id) => !skipNodeIds?.has(id) && messenger.nodeOnline(id));
 
   const nodeNote = (id: number): DiffNote => (action, name, r) => {
     if (resultOk(r)) return true;
@@ -585,65 +612,71 @@ export async function pushChanges(
 
   const restartedTls = new Map<number, Set<string>>();
 
-  // Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls) 启动/恢复（先就绪再切入路由）
-  for (const id of onlineIds) {
-    const have = before.get(id) ?? newNodeState();
-    const want = after.get(id)!;
-    const note = nodeNote(id);
-    const restarted = new Set<string>();
-    restartedTls.set(id, restarted);
-    await syncLimiters(messenger, id, have, want, note, getOrInitSet(touched?.limiters, id));
-    await syncChains(messenger, id, have, want, "add", note, getOrInitSet(touched?.chains, id));
-    await syncServices(
-      messenger,
-      id,
-      have,
-      want,
-      "tls",
-      note,
-      "resume-only",
-      restarted,
-      getOrInitSet(touched?.services, id),
-    );
-  }
+  // Phase 1: 限速器 + 新建转发链 + 隧道监听服务 (*_tls) 启动/恢复（跨节点并发，先就绪再切入路由）
+  await Promise.all(
+    onlineIds.map(async (id) => {
+      const have = before.get(id) ?? newNodeState();
+      const want = after.get(id)!;
+      const note = nodeNote(id);
+      const restarted = new Set<string>();
+      restartedTls.set(id, restarted);
+      await syncLimiters(messenger, id, have, want, note, getOrInitSet(touched?.limiters, id));
+      await syncChains(messenger, id, have, want, "add", note, getOrInitSet(touched?.chains, id));
+      await syncServices(
+        messenger,
+        id,
+        have,
+        want,
+        "tls",
+        note,
+        "resume-only",
+        restarted,
+        getOrInitSet(touched?.services, id),
+      );
+    }),
+  );
 
-  // Phase 2: 更新已有转发链（切换路由：恢复时切入、暂停时摘除） + 入口转发服务
-  for (const id of onlineIds) {
-    const have = before.get(id) ?? newNodeState();
-    const want = after.get(id)!;
-    const note = nodeNote(id);
-    await syncChains(messenger, id, have, want, "update", note, getOrInitSet(touched?.chains, id));
-    await syncServices(
-      messenger,
-      id,
-      have,
-      want,
-      "forward",
-      note,
-      "all",
-      undefined,
-      getOrInitSet(touched?.services, id),
-    );
-  }
+  // Phase 2: 更新已有转发链（切换路由：恢复时切入、暂停时摘除） + 入口转发服务（跨节点并发）
+  await Promise.all(
+    onlineIds.map(async (id) => {
+      const have = before.get(id) ?? newNodeState();
+      const want = after.get(id)!;
+      const note = nodeNote(id);
+      await syncChains(messenger, id, have, want, "update", note, getOrInitSet(touched?.chains, id));
+      await syncServices(
+        messenger,
+        id,
+        have,
+        want,
+        "forward",
+        note,
+        "all",
+        undefined,
+        getOrInitSet(touched?.services, id),
+      );
+    }),
+  );
 
-  // Phase 3: 暂停已被摘除的 *_tls 隧道监听服务（先摘流后停端口，含 Phase 1 更新后需重新暂停的服务） + 删除废弃配置
-  for (const id of onlineIds) {
-    const have = before.get(id) ?? newNodeState();
-    const want = after.get(id)!;
-    const note = nodeNote(id);
-    await syncServices(
-      messenger,
-      id,
-      have,
-      want,
-      "tls",
-      note,
-      "pause-only",
-      restartedTls.get(id),
-      getOrInitSet(touched?.services, id),
-    );
-    await deleteExtras(messenger, id, have, want, note);
-  }
+  // Phase 3: 暂停已被摘除的 *_tls 隧道监听服务 + 删除废弃配置（跨节点并发）
+  await Promise.all(
+    onlineIds.map(async (id) => {
+      const have = before.get(id) ?? newNodeState();
+      const want = after.get(id)!;
+      const note = nodeNote(id);
+      await syncServices(
+        messenger,
+        id,
+        have,
+        want,
+        "tls",
+        note,
+        "pause-only",
+        restartedTls.get(id),
+        getOrInitSet(touched?.services, id),
+      );
+      await deleteExtras(messenger, id, have, want, note);
+    }),
+  );
 
   return errs;
 }
@@ -666,11 +699,12 @@ export async function ensureTunnelSynced(
   pushed?: PushTouched,
   forceUpdateNodeIds?: ReadonlySet<number>,
   failedNodeIds?: Set<number>,
+  skipNodeIds?: ReadonlySet<number>,
 ): Promise<string[]> {
   const errs: string[] = [];
   const onlineIds = Array.from(new Set(nodeIds))
     .sort((a, b) => a - b)
-    .filter((id) => messenger.nodeOnline(id));
+    .filter((id) => !skipNodeIds?.has(id) && messenger.nodeOnline(id));
   if (onlineIds.length === 0) return errs;
 
   const tlsName = `${tunnelId}_tls`;
@@ -684,142 +718,157 @@ export async function ensureTunnelSynced(
     return Number.isInteger(fid) && forwardIds.has(fid);
   };
 
-  // Stage 1: 关联限速器 + 下游 *_tls 隧道监听服务
-  for (const id of onlineIds) {
-    const want = after.get(id);
-    if (!want) continue;
-    const touchedLim = pushed?.limiters.get(id);
-    const touchedSvc = pushed?.services.get(id);
-    const forceUpdate = forceUpdateNodeIds?.has(id) ?? false;
+  // Stage 1: 关联限速器 + 下游 *_tls 隧道监听服务（跨节点并发）
+  await Promise.all(
+    onlineIds.map(async (id) => {
+      const want = after.get(id);
+      if (!want) return;
+      const touchedLim = pushed?.limiters.get(id);
+      const touchedSvc = pushed?.services.get(id);
+      const forceUpdate = forceUpdateNodeIds?.has(id) ?? false;
 
-    const neededLimiters = new Set<string>();
-    for (const name of sortedKeys(want.services)) {
-      if (!isTunnelForwardService(name)) continue;
-      const lim = strVal(want.services.get(name)?.limiter);
-      if (lim && want.limiters.has(lim)) neededLimiters.add(lim);
-    }
-    for (const limName of Array.from(neededLimiters).sort()) {
-      if (touchedLim?.has(limName)) continue;
-      const d = want.limiters.get(limName)!;
-      let r = await messenger.sendMsg(id, { limiter: limName, data: d }, "UpdateLimiters");
-      if (r.msg.includes("not found")) {
-        r = okIf(await messenger.sendMsg(id, d, "AddLimiters"), "exists");
+      const neededLimiters = new Set<string>();
+      for (const name of sortedKeys(want.services)) {
+        if (!isTunnelForwardService(name)) continue;
+        const lim = strVal(want.services.get(name)?.limiter);
+        if (lim && want.limiters.has(lim)) neededLimiters.add(lim);
       }
-      if (!resultOk(r)) {
-        failedNodeIds?.add(id);
-        errs.push(`节点${id} 校验限速器 ${limName}: ${r.msg}`);
-      }
-    }
-
-    if (want.services.has(tlsName) && !touchedSvc?.has(tlsName)) {
-      const d = want.services.get(tlsName)!;
-      if (forceUpdate) {
-        let r = await messenger.sendMsg(id, [d], "UpdateService");
+      await runWithConcurrency(Array.from(neededLimiters).sort(), 6, async (limName) => {
+        if (touchedLim?.has(limName)) return;
+        const d = want.limiters.get(limName)!;
+        let r = await messenger.sendMsg(id, { limiter: limName, data: d }, "UpdateLimiters");
         if (r.msg.includes("not found")) {
-          r = okIf(await messenger.sendMsg(id, [d], "AddService"), "exists");
+          r = okIf(await messenger.sendMsg(id, d, "AddLimiters"), "exists");
         }
         if (!resultOk(r)) {
           failedNodeIds?.add(id);
-          errs.push(`节点${id} 同步隧道服务 ${tlsName}: ${r.msg}`);
-        } else if (want.paused.get(tlsName)) {
-          const pr = await messenger.sendMsg(id, { services: [tlsName] }, "PauseService");
-          if (!resultOk(pr)) {
+          errs.push(`节点${id} 校验限速器 ${limName}: ${r.msg}`);
+        }
+      });
+
+      if (want.services.has(tlsName) && !touchedSvc?.has(tlsName)) {
+        const d = want.services.get(tlsName)!;
+        if (forceUpdate) {
+          let r = await messenger.sendMsg(id, [d], "UpdateService");
+          if (r.msg.includes("not found")) {
+            r = okIf(await messenger.sendMsg(id, [d], "AddService"), "exists");
+          }
+          if (!resultOk(r)) {
             failedNodeIds?.add(id);
-            errs.push(`节点${id} 暂停隧道服务 ${tlsName}: ${pr.msg}`);
+            errs.push(`节点${id} 同步隧道服务 ${tlsName}: ${r.msg}`);
+          } else if (want.paused.get(tlsName)) {
+            const pr = await messenger.sendMsg(id, { services: [tlsName] }, "PauseService");
+            if (!resultOk(pr)) {
+              failedNodeIds?.add(id);
+              errs.push(`节点${id} 暂停隧道服务 ${tlsName}: ${pr.msg}`);
+            }
+          }
+        } else {
+          const raw = await messenger.sendMsg(id, [d], "AddService");
+          const created = resultOk(raw);
+          const r = okIf(raw, "exists");
+          if (!resultOk(r)) {
+            failedNodeIds?.add(id);
+            errs.push(`节点${id} 校验隧道服务 ${tlsName}: ${r.msg}`);
+          } else if (created && want.paused.get(tlsName)) {
+            const pr = await messenger.sendMsg(id, { services: [tlsName] }, "PauseService");
+            if (!resultOk(pr)) {
+              failedNodeIds?.add(id);
+              errs.push(`节点${id} 暂停隧道服务 ${tlsName}: ${pr.msg}`);
+            }
+          } else if (!created && !want.paused.get(tlsName)) {
+            const rr = await messenger.sendMsg(id, { services: [tlsName] }, "ResumeService");
+            if (!resultOk(rr)) {
+              failedNodeIds?.add(id);
+              errs.push(`节点${id} 恢复隧道服务 ${tlsName}: ${rr.msg}`);
+            }
           }
         }
-      } else {
+      }
+    }),
+  );
+
+  // Stage 2: 转发链 chains_{tunnelId}（跨节点并发，原子替换路由不中断存量连接）
+  await Promise.all(
+    onlineIds.map(async (id) => {
+      const want = after.get(id);
+      if (!want || !want.chains.has(chainName)) return;
+      if (pushed?.chains.get(id)?.has(chainName)) return;
+      const d = want.chains.get(chainName)!;
+      let r = await messenger.sendMsg(id, { chain: chainName, data: d }, "UpdateChains");
+      if (r.msg.includes("not found")) {
+        r = okIf(await messenger.sendMsg(id, d, "AddChains"), "exists");
+      }
+      if (!resultOk(r)) {
+        failedNodeIds?.add(id);
+        errs.push(`节点${id} 校验转发链 ${chainName}: ${r.msg}`);
+      }
+    }),
+  );
+
+  // Stage 3: 本隧道入口转发服务（跨节点并发 + 单节点管线化 + PauseService/ResumeService 批量合并为单次请求）
+  await Promise.all(
+    onlineIds.map(async (id) => {
+      const want = after.get(id);
+      if (!want) return;
+      const touchedSvc = pushed?.services.get(id);
+      const forceUpdate = forceUpdateNodeIds?.has(id) ?? false;
+      const names = sortedKeys(want.services).filter(
+        (name) => isTunnelForwardService(name) && !touchedSvc?.has(name),
+      );
+      if (names.length === 0) return;
+
+      const toPause: string[] = [];
+      const toResume: string[] = [];
+
+      await runWithConcurrency(names, 6, async (name) => {
+        const d = want.services.get(name)!;
+        if (forceUpdate) {
+          let r = await messenger.sendMsg(id, [d], "UpdateService");
+          if (r.msg.includes("not found")) {
+            r = okIf(await messenger.sendMsg(id, [d], "AddService"), "exists");
+          }
+          if (!resultOk(r)) {
+            failedNodeIds?.add(id);
+            errs.push(`节点${id} 同步服务 ${name}: ${r.msg}`);
+            return;
+          }
+          if (want.paused.get(name)) {
+            toPause.push(name);
+          }
+          return;
+        }
         const raw = await messenger.sendMsg(id, [d], "AddService");
         const created = resultOk(raw);
         const r = okIf(raw, "exists");
         if (!resultOk(r)) {
           failedNodeIds?.add(id);
-          errs.push(`节点${id} 校验隧道服务 ${tlsName}: ${r.msg}`);
-        } else if (created && want.paused.get(tlsName)) {
-          const pr = await messenger.sendMsg(id, { services: [tlsName] }, "PauseService");
-          if (!resultOk(pr)) {
-            failedNodeIds?.add(id);
-            errs.push(`节点${id} 暂停隧道服务 ${tlsName}: ${pr.msg}`);
-          }
-        } else if (!created && !want.paused.get(tlsName)) {
-          const rr = await messenger.sendMsg(id, { services: [tlsName] }, "ResumeService");
-          if (!resultOk(rr)) {
-            failedNodeIds?.add(id);
-            errs.push(`节点${id} 恢复隧道服务 ${tlsName}: ${rr.msg}`);
-          }
+          errs.push(`节点${id} 校验服务 ${name}: ${r.msg}`);
+          return;
         }
-      }
-    }
-  }
+        if (created && want.paused.get(name)) {
+          toPause.push(name);
+        } else if (!created && !want.paused.get(name)) {
+          toResume.push(name);
+        }
+      });
 
-  // Stage 2: 转发链 chains_{tunnelId}（原子替换路由，不中断存量连接）
-  for (const id of onlineIds) {
-    const want = after.get(id);
-    if (!want || !want.chains.has(chainName)) continue;
-    if (pushed?.chains.get(id)?.has(chainName)) continue;
-    const d = want.chains.get(chainName)!;
-    let r = await messenger.sendMsg(id, { chain: chainName, data: d }, "UpdateChains");
-    if (r.msg.includes("not found")) {
-      r = okIf(await messenger.sendMsg(id, d, "AddChains"), "exists");
-    }
-    if (!resultOk(r)) {
-      failedNodeIds?.add(id);
-      errs.push(`节点${id} 校验转发链 ${chainName}: ${r.msg}`);
-    }
-  }
-
-  // Stage 3: 本隧道入口转发服务
-  for (const id of onlineIds) {
-    const want = after.get(id);
-    if (!want) continue;
-    const touchedSvc = pushed?.services.get(id);
-    const forceUpdate = forceUpdateNodeIds?.has(id) ?? false;
-    for (const name of sortedKeys(want.services)) {
-      if (!isTunnelForwardService(name)) continue;
-      if (touchedSvc?.has(name)) continue;
-      const d = want.services.get(name)!;
-      if (forceUpdate) {
-        let r = await messenger.sendMsg(id, [d], "UpdateService");
-        if (r.msg.includes("not found")) {
-          r = okIf(await messenger.sendMsg(id, [d], "AddService"), "exists");
-        }
-        if (!resultOk(r)) {
-          failedNodeIds?.add(id);
-          errs.push(`节点${id} 同步服务 ${name}: ${r.msg}`);
-          continue;
-        }
-        if (want.paused.get(name)) {
-          const pr = await messenger.sendMsg(id, { services: [name] }, "PauseService");
-          if (!resultOk(pr)) {
-            failedNodeIds?.add(id);
-            errs.push(`节点${id} 暂停服务 ${name}: ${pr.msg}`);
-          }
-        }
-        continue;
-      }
-      const raw = await messenger.sendMsg(id, [d], "AddService");
-      const created = resultOk(raw);
-      const r = okIf(raw, "exists");
-      if (!resultOk(r)) {
-        failedNodeIds?.add(id);
-        errs.push(`节点${id} 校验服务 ${name}: ${r.msg}`);
-        continue;
-      }
-      if (created && want.paused.get(name)) {
-        const pr = await messenger.sendMsg(id, { services: [name] }, "PauseService");
+      if (toPause.length > 0) {
+        const pr = await messenger.sendMsg(id, { services: toPause }, "PauseService");
         if (!resultOk(pr)) {
           failedNodeIds?.add(id);
-          errs.push(`节点${id} 暂停服务 ${name}: ${pr.msg}`);
-        }
-      } else if (!created && !want.paused.get(name)) {
-        const rr = await messenger.sendMsg(id, { services: [name] }, "ResumeService");
-        if (!resultOk(rr)) {
-          failedNodeIds?.add(id);
-          errs.push(`节点${id} 恢复服务 ${name}: ${rr.msg}`);
+          errs.push(`节点${id} 批量暂停服务: ${pr.msg}`);
         }
       }
-    }
-  }
+      if (toResume.length > 0) {
+        const rr = await messenger.sendMsg(id, { services: toResume }, "ResumeService");
+        if (!resultOk(rr)) {
+          failedNodeIds?.add(id);
+          errs.push(`节点${id} 批量恢复服务: ${rr.msg}`);
+        }
+      }
+    }),
+  );
 
   return errs;
 }
@@ -857,61 +906,81 @@ export async function forceSyncNodeStates(
     return false;
   };
 
-  // Stage 1: 协议开关 + 限速器 + 隧道监听服务 (*_tls) 先就绪
-  for (const n of onlineNodes) {
-    const want = wantMap.get(n.id) ?? newNodeState();
-    record(
-      n.id,
-      "同步协议",
-      "protocol",
-      await messenger.sendMsg(n.id, { http: n.http, tls: n.tls, socks: n.socks }, "SetProtocol"),
-    );
-    for (const name of sortedKeys(want.limiters)) {
-      const d = want.limiters.get(name)!;
-      let r = await messenger.sendMsg(n.id, { limiter: name, data: d }, "UpdateLimiters");
-      if (r.msg.includes("not found")) {
-        r = okIf(await messenger.sendMsg(n.id, d, "AddLimiters"), "exists");
+  // Stage 1: 协议开关 + 限速器 + 隧道监听服务 (*_tls) 先就绪（跨节点并发）
+  await Promise.all(
+    onlineNodes.map(async (n) => {
+      const want = wantMap.get(n.id) ?? newNodeState();
+      record(
+        n.id,
+        "同步协议",
+        "protocol",
+        await messenger.sendMsg(n.id, { http: n.http, tls: n.tls, socks: n.socks }, "SetProtocol"),
+      );
+      await runWithConcurrency(sortedKeys(want.limiters), 6, async (name) => {
+        const d = want.limiters.get(name)!;
+        let r = await messenger.sendMsg(n.id, { limiter: name, data: d }, "UpdateLimiters");
+        if (r.msg.includes("not found")) {
+          r = okIf(await messenger.sendMsg(n.id, d, "AddLimiters"), "exists");
+        }
+        record(n.id, "同步限速器", name, r);
+      });
+      const tlsNames = sortedKeys(want.services).filter((name) => name.endsWith("_tls"));
+      const tlsToPause: string[] = [];
+      await runWithConcurrency(tlsNames, 6, async (name) => {
+        const d = want.services.get(name)!;
+        let r = await messenger.sendMsg(n.id, [d], "UpdateService");
+        if (r.msg.includes("not found")) {
+          r = okIf(await messenger.sendMsg(n.id, [d], "AddService"), "exists");
+        }
+        if (record(n.id, "同步隧道服务", name, r) && want.paused.get(name)) {
+          tlsToPause.push(name);
+        }
+      });
+      if (tlsToPause.length > 0) {
+        record(
+          n.id,
+          "暂停隧道服务",
+          tlsToPause.join(","),
+          await messenger.sendMsg(n.id, { services: tlsToPause }, "PauseService"),
+        );
       }
-      record(n.id, "同步限速器", name, r);
-    }
-    for (const name of sortedKeys(want.services)) {
-      if (!name.endsWith("_tls")) continue;
-      const d = want.services.get(name)!;
-      let r = await messenger.sendMsg(n.id, [d], "UpdateService");
-      if (r.msg.includes("not found")) {
-        r = okIf(await messenger.sendMsg(n.id, [d], "AddService"), "exists");
-      }
-      if (!record(n.id, "同步隧道服务", name, r)) continue;
-      if (want.paused.get(name)) {
-        record(n.id, "暂停隧道服务", name, await messenger.sendMsg(n.id, { services: [name] }, "PauseService"));
-      }
-    }
-  }
+    }),
+  );
 
-  // Stage 2: 转发链 + 入口转发服务及暂停状态
-  for (const n of onlineNodes) {
-    const want = wantMap.get(n.id) ?? newNodeState();
-    for (const name of sortedKeys(want.chains)) {
-      const d = want.chains.get(name)!;
-      let r = await messenger.sendMsg(n.id, { chain: name, data: d }, "UpdateChains");
-      if (r.msg.includes("not found")) {
-        r = okIf(await messenger.sendMsg(n.id, d, "AddChains"), "exists");
+  // Stage 2: 转发链 + 入口转发服务及暂停状态（跨节点并发 + 批量暂停）
+  await Promise.all(
+    onlineNodes.map(async (n) => {
+      const want = wantMap.get(n.id) ?? newNodeState();
+      await runWithConcurrency(sortedKeys(want.chains), 6, async (name) => {
+        const d = want.chains.get(name)!;
+        let r = await messenger.sendMsg(n.id, { chain: name, data: d }, "UpdateChains");
+        if (r.msg.includes("not found")) {
+          r = okIf(await messenger.sendMsg(n.id, d, "AddChains"), "exists");
+        }
+        record(n.id, "同步转发链", name, r);
+      });
+      const fwdNames = sortedKeys(want.services).filter((name) => !name.endsWith("_tls"));
+      const fwdToPause: string[] = [];
+      await runWithConcurrency(fwdNames, 6, async (name) => {
+        const d = want.services.get(name)!;
+        let r = await messenger.sendMsg(n.id, [d], "UpdateService");
+        if (r.msg.includes("not found")) {
+          r = okIf(await messenger.sendMsg(n.id, [d], "AddService"), "exists");
+        }
+        if (record(n.id, "同步转发服务", name, r) && want.paused.get(name)) {
+          fwdToPause.push(name);
+        }
+      });
+      if (fwdToPause.length > 0) {
+        record(
+          n.id,
+          "暂停转发服务",
+          fwdToPause.join(","),
+          await messenger.sendMsg(n.id, { services: fwdToPause }, "PauseService"),
+        );
       }
-      record(n.id, "同步转发链", name, r);
-    }
-    for (const name of sortedKeys(want.services)) {
-      if (name.endsWith("_tls")) continue;
-      const d = want.services.get(name)!;
-      let r = await messenger.sendMsg(n.id, [d], "UpdateService");
-      if (r.msg.includes("not found")) {
-        r = okIf(await messenger.sendMsg(n.id, [d], "AddService"), "exists");
-      }
-      if (!record(n.id, "同步转发服务", name, r)) continue;
-      if (want.paused.get(name)) {
-        record(n.id, "暂停转发服务", name, await messenger.sendMsg(n.id, { services: [name] }, "PauseService"));
-      }
-    }
-  }
+    }),
+  );
 
   return nodes.map((n) => {
     const st = stats.get(n.id);
@@ -957,13 +1026,15 @@ export async function retryDirtyNodesSync(
   return withLock(async () => {
     const curDirty = loadDirtySyncNodes(db);
     if (curDirty.size === 0) return 0;
+    const pausedMap = loadNodePauseMap(db);
+    const nowMs = Date.now();
     const targets: NodeRow[] = [];
     const staleIds: number[] = [];
     for (const id of curDirty) {
       const n = db.getNode(id);
       if (!n) {
         staleIds.push(id);
-      } else if (messenger.nodeOnline(id)) {
+      } else if (!isNodePaused(pausedMap, id, nowMs) && messenger.nodeOnline(id)) {
         targets.push(n);
       }
     }

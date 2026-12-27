@@ -876,7 +876,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
         .some((m) => m.type === "TcpPing" && m.data?.ip === "2.2.2.2"),
     ).toBe(false);
 
-    // 暂停期间编辑隧道（例如切换协议 tcp -> tls）：出口 B 正常更新服务但不发送 PauseService，入口 A 仍仅路由到出口 C
+    // 暂停期间编辑隧道（例如切换协议 tcp -> tls）：跳过已暂停出口 B 的同步下发（避免断网/半开连接拖慢编辑超时）并标脏，入口 A 仍仅路由到出口 C
     const bLenBeforeEditPaused = agentB.received.length;
     const aLenBeforeEditPaused = agentA.received.length;
     const editWhilePaused = await apiPost(
@@ -898,17 +898,17 @@ describe("ForwardZ CF Panel End-to-End", () => {
     );
     expect(editWhilePaused.code).toBe(0);
     const bCmdsEditPaused = agentB.received.slice(bLenBeforeEditPaused).map((m) => m.type);
-    expect(bCmdsEditPaused).toContain("UpdateService");
-    expect(bCmdsEditPaused).not.toContain("PauseService");
+    expect(bCmdsEditPaused).toHaveLength(0);
     const aChainEditPaused = agentA.received.slice(aLenBeforeEditPaused).find((m) => m.type === "UpdateChains");
     expect(aChainEditPaused).toBeDefined();
     expect(aChainEditPaused!.data.data.hops[0].nodes).toHaveLength(1);
     expect(aChainEditPaused!.data.data.hops[0].nodes[0].name).toBe(`node_${nodeC.id}`);
 
-    // 若旧版本逻辑曾把出口 B 停掉过（上报 metadata.paused=true 且 status.state="closed"），对账会自动拉起使其恢复正常热备态
-    const bLastTlsSvc = agentB.received
-      .slice(bLenBeforeEditPaused)
-      .find((m) => m.type === "UpdateService")!.data[0];
+    // 上报旧配置（tcp + paused=true）：对账自动通过 UpdateService 一次性同步为新协议 tls 并拉起运行
+    const bPrevSvcCmd = [...agentB.received]
+      .reverse()
+      .find((m) => m.type === "UpdateService" || m.type === "AddService");
+    const bPrevSvc = bPrevSvcCmd!.data[0];
     const bLenBeforeWarmup = agentB.received.length;
     const warmupResp = await SELF.fetch(
       `https://panel.test/flow/config?secret=${secretB}`,
@@ -921,8 +921,8 @@ describe("ForwardZ CF Panel End-to-End", () => {
             chains: [],
             services: [
               {
-                ...bLastTlsSvc,
-                metadata: { ...(bLastTlsSvc.metadata ?? {}), paused: true },
+                ...bPrevSvc,
+                metadata: { ...(bPrevSvc.metadata ?? {}), paused: true },
                 status: { state: "closed" },
               },
             ],
@@ -932,9 +932,41 @@ describe("ForwardZ CF Panel End-to-End", () => {
     );
     expect(await warmupResp.text()).toBe("ok");
     await sleep(100);
-    expect(agentB.received.slice(bLenBeforeWarmup).some((m) => m.type === "ResumeService")).toBe(true);
+    const bWarmupCmds = agentB.received.slice(bLenBeforeWarmup).map((m) => m.type);
+    expect(bWarmupCmds).toContain("UpdateService");
 
-    // 恢复节点 B：不向出口 B 发任何指令，入口 A 立刻 UpdateChains 将出口 B 切回轮询
+    // 若新协议服务被旧版逻辑暂停（同指纹 + metadata.paused=true & status.state="closed"），对账应通过 ResumeService 拉起热备态
+    const bUpdatedTlsSvc = agentB.received
+      .slice(bLenBeforeWarmup)
+      .find((m) => m.type === "UpdateService")!.data[0];
+    const bLenBeforeResumeWarmup = agentB.received.length;
+    const warmupResumeResp = await SELF.fetch(
+      `https://panel.test/flow/config?secret=${secretB}`,
+      {
+        method: "POST",
+        body: encryptForNode(
+          secretB,
+          JSON.stringify({
+            limiters: [],
+            chains: [],
+            services: [
+              {
+                ...bUpdatedTlsSvc,
+                metadata: { ...(bUpdatedTlsSvc.metadata ?? {}), paused: true },
+                status: { state: "closed" },
+              },
+            ],
+          }),
+        ),
+      },
+    );
+    expect(await warmupResumeResp.text()).toBe("ok");
+    await sleep(100);
+    expect(
+      agentB.received.slice(bLenBeforeResumeWarmup).some((m) => m.type === "ResumeService"),
+    ).toBe(true);
+
+    // 恢复节点 B（对账已清理 dirty 标记）：不向出口 B 重复发指令，入口 A 立刻 UpdateChains 将出口 B 切回轮询
     const aLenBeforeResume = agentA.received.length;
     const bLenBeforeResume = agentB.received.length;
     const resumeRes = await apiPost<{ paused: boolean; pausedUntil: number | null }>(
@@ -951,7 +983,7 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(aChainAfterResume!.data.data.hops[0].nodes).toHaveLength(2);
     expect(agentB.received.slice(bLenBeforeResume)).toHaveLength(0);
 
-    // 永久暂停也应正确返回 pausedUntil = 0
+    // 永久暂停期间再次编辑隧道（无中途 /flow/config 上报）：恢复时应先补偿同步出口 B，再切回入口 A 路由
     const permPauseRes = await apiPost<{ paused: boolean; pausedUntil: number }>(
       "/api/v1/node/pause",
       { id: exitNodeId, permanent: true },
@@ -959,7 +991,30 @@ describe("ForwardZ CF Panel End-to-End", () => {
     );
     expect(permPauseRes.code).toBe(0);
     expect(permPauseRes.data.pausedUntil).toBe(0);
+    const bLenBeforeDirtyEdit = agentB.received.length;
+    const editWhilePermPaused = await apiPost(
+      "/api/v1/tunnel/update",
+      {
+        id: tunnelId,
+        name: "测试隧道1",
+        type: 2,
+        flow: 2,
+        trafficRatio: 1,
+        inNodeId: [{ nodeId: entryNodeId, chainType: 1 }],
+        chainNodes: [],
+        outNodeId: [
+          { nodeId: exitNodeId, chainType: 3, protocol: "tls", strategy: "round" },
+          { nodeId: nodeC.id, chainType: 3, protocol: "tls", strategy: "round" },
+        ],
+      },
+      adminToken,
+    );
+    expect(editWhilePermPaused.code).toBe(0);
+    expect(agentB.received.slice(bLenBeforeDirtyEdit)).toHaveLength(0);
+    const bLenBeforeDirtyResume = agentB.received.length;
     expect((await apiPost("/api/v1/node/resume", { id: exitNodeId }, adminToken)).code).toBe(0);
+    const bDirtyResumeCmds = agentB.received.slice(bLenBeforeDirtyResume).map((m) => m.type);
+    expect(bDirtyResumeCmds.some((t) => t === "AddService" || t === "UpdateService")).toBe(true);
 
     // 9d. 验证整段出口全部暂停时，入口转发端口级联暂停（不收流），且出口节点本身不收到任何指令；恢复任一出口后入口转发自动恢复
     expect(
@@ -3380,5 +3435,49 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(cfCalls[0].method).toBe("PATCH");
     expect(cfCalls[0].body.content).toBe("2.2.2.2");
     expect(loadTunnelDnsPolicies(mockDb).get(5)?.activeIp).toBe("2.2.2.2");
+  });
+
+  it("skips paused nodes and batches ResumeService in ensureTunnelSynced to avoid 30s timeouts", async () => {
+    const calls: Array<{ nodeId: number; typ: string; data: any }> = [];
+    const messenger = {
+      nodeOnline: () => true,
+      async sendMsg(nodeId: number, data: unknown, typ: string) {
+        calls.push({ nodeId, typ, data });
+        if (typ === "AddService") return { msg: "service already exists" };
+        return { msg: "OK" };
+      },
+    };
+
+    const entryWant = newNodeState();
+    for (let i = 1; i <= 5; i++) {
+      entryWant.services.set(`${i}_1_0_tcp`, { name: `${i}_1_0_tcp`, addr: `0.0.0.0:${10000 + i}` });
+      entryWant.services.set(`${i}_1_0_udp`, { name: `${i}_1_0_udp`, addr: `0.0.0.0:${10000 + i}` });
+    }
+    const pausedExitWant = newNodeState();
+    pausedExitWant.services.set("9_tls", { name: "9_tls", addr: "0.0.0.0:1000" });
+
+    const after = new Map([
+      [1, entryWant],
+      [99, pausedExitWant],
+    ]);
+
+    await ensureTunnelSynced(
+      messenger,
+      9,
+      [1, 99],
+      new Set([1, 2, 3, 4, 5]),
+      after,
+      undefined,
+      new Set(),
+      new Set(),
+      new Set([99]), // 节点 99 已暂停，必须跳过
+    );
+
+    // 绝不向已暂停节点 99 发任何指令
+    expect(calls.some((c) => c.nodeId === 99)).toBe(false);
+    // 10 个已存在转发服务只合并发 1 次批量 ResumeService，而不是 10 次串行
+    const resumeCalls = calls.filter((c) => c.typ === "ResumeService");
+    expect(resumeCalls).toHaveLength(1);
+    expect(resumeCalls[0].data.services).toHaveLength(10);
   });
 });

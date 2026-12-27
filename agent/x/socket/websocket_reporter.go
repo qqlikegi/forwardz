@@ -102,6 +102,7 @@ type WebSocketReporter struct {
 	connecting        bool              // 新增：正在连接状态
 	connMutex         sync.Mutex        // 新增：连接状态锁
 	aesCrypto         *crypto.AESCrypto // 新增：AES加密器
+	tcpPingSem        chan struct{}     // 限制并发 TcpPing 数量，避免阻塞主 WS 读取循环
 }
 
 // buildPanelWSCandidates 根据配置地址生成待尝试的 WebSocket 基准地址列表：
@@ -164,6 +165,7 @@ func NewWebSocketReporter(serverURL string, secret string) *WebSocketReporter {
 		connected:         false,
 		connecting:        false,
 		aesCrypto:         aesCrypto,
+		tcpPingSem:        make(chan struct{}, 16),
 	}
 }
 
@@ -652,6 +654,13 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 	}
 
 	fmt.Println("🔔 收到命令: ", string(jsonBytes))
+	// TCP Ping 诊断命令：放进独立 goroutine 并发执行，绝不阻塞主 WebSocket 读取循环，
+	// 防止单个被墙/丢包目标拖死同一节点上的其他探针与 AddService/UpdateService 对账指令。
+	if cmd.Type == "TcpPing" {
+		go w.handleTcpPingAsync(cmd)
+		return
+	}
+
 	var err error
 	var response CommandResponse
 
@@ -698,13 +707,6 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 		err = w.handleDeleteLimiter(cmd.Data)
 		response.Type = "DeleteLimitersResponse"
 
-	// TCP Ping 诊断命令
-	case "TcpPing":
-		var tcpPingResult TcpPingResponse
-		tcpPingResult, err = w.handleTcpPing(cmd.Data)
-		response.Type = "TcpPingResponse"
-		response.Data = tcpPingResult
-
 	// Protocol blocking switches
 	case "SetProtocol":
 		err = w.handleSetProtocol(cmd.Data)
@@ -722,17 +724,50 @@ func (w *WebSocketReporter) routeCommand(cmd CommandMessage) {
 		response.Type = "UnknownCommandResponse"
 	}
 
-	// 发送响应
+	// 发送响应（仅在配置变更类命令成功时落盘，避免 TcpPing 或 AddService already exists 频繁写磁盘）
 	if err != nil {
-		saveConfig()
 		response.Success = false
 		response.Message = err.Error()
 	} else {
-		saveConfig()
+		if cmd.Type != "TcpPing" && cmd.Type != "UpgradeAgent" {
+			saveConfig()
+		}
 		response.Success = true
 		response.Message = "OK"
 	}
 
+	w.sendResponse(response)
+}
+
+// handleTcpPingAsync 异步执行 TcpPing 并回传响应，通过信号量限制并发上限
+func (w *WebSocketReporter) handleTcpPingAsync(cmd CommandMessage) {
+	if sem := w.tcpPingSem; sem != nil {
+		if w.ctx != nil {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-w.ctx.Done():
+				return
+			}
+		} else {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+		}
+	}
+
+	var response CommandResponse
+	response.RequestId = cmd.RequestId
+	response.Type = "TcpPingResponse"
+
+	tcpPingResult, err := w.handleTcpPing(cmd.Data)
+	response.Data = tcpPingResult
+	if err != nil {
+		response.Success = false
+		response.Message = err.Error()
+	} else {
+		response.Success = true
+		response.Message = "OK"
+	}
 	w.sendResponse(response)
 }
 
@@ -1404,6 +1439,7 @@ func tcpPingHost(ip string, port int, count int, timeoutMs int) (float64, float6
 		fmt.Printf("🎯 使用IP地址进行测试: %s\n", target)
 	}
 
+	var lastErr error
 	for i := 0; i < count; i++ {
 		start := time.Now()
 
@@ -1413,6 +1449,7 @@ func tcpPingHost(ip string, port int, count int, timeoutMs int) (float64, float6
 		elapsed := time.Since(start)
 
 		if err != nil {
+			lastErr = err
 			fmt.Printf("  第%d次连接失败: %v (%.2fms)\n", i+1, err, elapsed.Seconds()*1000)
 		} else {
 			fmt.Printf("  第%d次连接成功: %.2fms\n", i+1, elapsed.Seconds()*1000)
@@ -1428,6 +1465,9 @@ func tcpPingHost(ip string, port int, count int, timeoutMs int) (float64, float6
 	}
 
 	if successCount == 0 {
+		if lastErr != nil {
+			return 0, 100.0, fmt.Errorf("所有TCP连接尝试都失败 (%v)", lastErr)
+		}
 		return 0, 100.0, fmt.Errorf("所有TCP连接尝试都失败")
 	}
 

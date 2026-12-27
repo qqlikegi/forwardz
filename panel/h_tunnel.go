@@ -416,8 +416,8 @@ func i64(v int64) *int64 { return &v }
 
 func tcpPing(node *Node, ip string, port int64, desc string) *diagResult {
 	res := &diagResult{NodeID: node.ID, NodeName: node.Name, SourceIP: node.ServerIP, TargetIP: ip, TargetPort: port, Description: desc, Timestamp: nowMs()}
-	// 单次探测 2s × 4 次 = 8s < 10s WS 指令超时，确保防火墙静默丢包/IP 被墙时返回真实超时错误
-	r := sendMsg(node.ID, map[string]any{"ip": ip, "port": port, "count": 4, "timeout": 2000}, "TcpPing")
+	// 单次探测 1.5s × 3 次 ≈ 4.7s：兼容尚未升级的旧版串行 Agent，避免单个丢包目标拖死同节点其他探针
+	r := sendMsg(node.ID, map[string]any{"ip": ip, "port": port, "count": 3, "timeout": 1500}, "TcpPing")
 	if r.ok() {
 		if r.Data != nil {
 			success, _ := r.Data["success"].(bool)

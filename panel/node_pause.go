@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log"
 	"sort"
 	"strconv"
@@ -134,7 +135,8 @@ func nodeResume(c *Ctx) any {
 	reconcileMu.Lock()
 	defer reconcileMu.Unlock()
 
-	if getNode(id) == nil {
+	node := getNode(id)
+	if node == nil {
 		return fail("节点不存在")
 	}
 	var otherNodes []int64
@@ -148,8 +150,20 @@ func nodeResume(c *Ctx) any {
 	delete(pausedMap, id)
 	saveNodePauseMap(pausedMap)
 	markNodeTrafficPauseBypassOnResume(id)
-	if errs := pushChanges(before, desiredStates(otherNodes)); len(errs) > 0 {
-		return fail("节点已标记恢复，但部分关联节点路由同步失败（重连后自动生效）：" + strings.Join(errs, "；"))
+
+	// 若该节点在暂停期间错过隧道/配置改动（被记脏），切入上游流量前先将其自身配置同步就绪
+	var errs []string
+	dirtyBefore := loadDirtySyncNodes()
+	if dirtyBefore[id] && nodeOnline(id) {
+		for _, rr := range forceSyncNodeStates([]*Node{node}, desiredStates([]int64{id})) {
+			if rr.Status == "failed" {
+				errs = append(errs, fmt.Sprintf("节点%d 恢复前补偿同步失败: %s", rr.NodeID, rr.Message))
+			}
+		}
+	}
+	errs = append(errs, pushChanges(before, desiredStates(otherNodes))...)
+	if len(errs) > 0 {
+		return fail("节点已标记恢复，但部分关联节点路由同步失败（后台将自动重试，重连也会自动对账）：" + strings.Join(errs, "；"))
 	}
 	return ok(map[string]any{"id": id, "paused": false, "pausedUntil": nil})
 }
@@ -196,6 +210,21 @@ func resumeDuePausedNodes() int {
 		delete(pausedMap, id)
 	}
 	saveNodePauseMap(pausedMap)
+
+	dirtyBefore := loadDirtySyncNodes()
+	var dirtyResumed []*Node
+	var dirtyResumedIDs []int64
+	for _, id := range dueIDs {
+		if dirtyBefore[id] && nodeOnline(id) {
+			if n := getNode(id); n != nil {
+				dirtyResumed = append(dirtyResumed, n)
+				dirtyResumedIDs = append(dirtyResumedIDs, id)
+			}
+		}
+	}
+	if len(dirtyResumed) > 0 {
+		forceSyncNodeStates(dirtyResumed, desiredStates(dirtyResumedIDs))
+	}
 
 	after := desiredStates(related)
 	errs := pushChanges(before, after)

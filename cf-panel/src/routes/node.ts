@@ -213,10 +213,23 @@ export async function handleNodePause(
     const pausedMap = loadNodePauseMap(deps.db);
     pausedMap[id] = until;
     saveNodePauseMap(deps.db, pausedMap);
+    const pausedSkipIds = new Set<number>(
+      otherNodes.filter((nid) => isNodePaused(pausedMap, nid, Date.now())),
+    );
     const failedIds = new Set<number>();
-    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes), undefined, failedIds);
-    const okIds = otherNodes.filter((nid) => deps.messenger.nodeOnline(nid) && !failedIds.has(nid));
-    if (failedIds.size > 0) markNodesSyncDirty(deps.db, failedIds);
+    const errs = await pushChanges(
+      deps.messenger,
+      before,
+      desiredStates(deps.db, otherNodes),
+      undefined,
+      failedIds,
+      pausedSkipIds,
+    );
+    const dirtyToMark = new Set<number>([...failedIds, ...pausedSkipIds]);
+    const okIds = otherNodes.filter(
+      (nid) => !pausedSkipIds.has(nid) && deps.messenger.nodeOnline(nid) && !failedIds.has(nid),
+    );
+    if (dirtyToMark.size > 0) markNodesSyncDirty(deps.db, dirtyToMark);
     if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
     if (errs.length > 0) {
       return fail(`节点已标记暂停，但部分关联节点路由同步失败（后台将自动重试，重连也会自动对账）：${errs.join("；")}`);
@@ -260,10 +273,39 @@ export async function handleNodeResume(
       }
     }
 
+    // 若该节点在暂停期间错过隧道/配置修改（被记脏），恢复切流前先将其自身配置拉齐，确保监听端口/协议就绪再切入上游路由
+    const errs: string[] = [];
+    const dirtyBefore = loadDirtySyncNodes(deps.db);
     const failedIds = new Set<number>();
-    const errs = await pushChanges(deps.messenger, before, desiredStates(deps.db, otherNodes), undefined, failedIds);
-    const okIds = otherNodes.filter((nid) => deps.messenger.nodeOnline(nid) && !failedIds.has(nid));
-    if (failedIds.size > 0) markNodesSyncDirty(deps.db, failedIds);
+    if (dirtyBefore.has(id) && deps.messenger.nodeOnline(id)) {
+      const selfWant = desiredStates(deps.db, [id]);
+      const selfRes = await forceSyncNodeStates(deps.messenger, [node], selfWant);
+      if (selfRes[0]?.status === "synced") {
+        clearNodesSyncDirty(deps.db, [id]);
+      } else if (selfRes[0]?.status === "failed") {
+        failedIds.add(id);
+        errs.push(`节点${id} 恢复前补偿同步失败: ${selfRes[0].message}`);
+      }
+    }
+
+    const pausedSkipIds = new Set<number>(
+      otherNodes.filter((nid) => isNodePaused(pausedMap, nid, Date.now())),
+    );
+    errs.push(
+      ...(await pushChanges(
+        deps.messenger,
+        before,
+        desiredStates(deps.db, otherNodes),
+        undefined,
+        failedIds,
+        pausedSkipIds,
+      )),
+    );
+    const dirtyToMark = new Set<number>([...failedIds, ...pausedSkipIds]);
+    const okIds = otherNodes.filter(
+      (nid) => !pausedSkipIds.has(nid) && deps.messenger.nodeOnline(nid) && !failedIds.has(nid),
+    );
+    if (dirtyToMark.size > 0) markNodesSyncDirty(deps.db, dirtyToMark);
     if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
     if (errs.length > 0) {
       return fail(`节点已标记恢复，但部分关联节点路由同步失败（后台将自动重试，重连也会自动对账）：${errs.join("；")}`);
@@ -557,8 +599,34 @@ export async function resumeDuePausedNodes(deps: NodeRouteDeps): Promise<number>
     saveNodePauseMap(deps.db, pausedMap);
     resumed = dueIds.length;
 
+    // 若到期恢复的节点在暂停期间有配置变动（脏标记），切回流量前先同步其自身配置
+    const dirtyBefore = loadDirtySyncNodes(deps.db);
+    const dirtyResumedNodes = dueIds
+      .filter((id) => dirtyBefore.has(id) && deps.messenger.nodeOnline(id))
+      .map((id) => deps.db.getNode(id))
+      .filter((n): n is NodeRow => Boolean(n));
+    if (dirtyResumedNodes.length > 0) {
+      const selfWant = desiredStates(
+        deps.db,
+        dirtyResumedNodes.map((n) => n.id),
+      );
+      const selfRes = await forceSyncNodeStates(deps.messenger, dirtyResumedNodes, selfWant);
+      const okSelf = selfRes.filter((r) => r.status === "synced").map((r) => r.nodeId);
+      if (okSelf.length > 0) clearNodesSyncDirty(deps.db, okSelf);
+    }
+
+    const pausedSkipIds = new Set<number>(
+      related.filter((nid) => isNodePaused(pausedMap, nid, curNow)),
+    );
     const after = desiredStates(deps.db, related);
-    const errs = await pushChanges(deps.messenger, before, after);
+    const failedIds = new Set<number>();
+    const errs = await pushChanges(deps.messenger, before, after, undefined, failedIds, pausedSkipIds);
+    const dirtyToMark = new Set<number>([...failedIds, ...pausedSkipIds]);
+    const okIds = related.filter(
+      (nid) => !pausedSkipIds.has(nid) && deps.messenger.nodeOnline(nid) && !failedIds.has(nid),
+    );
+    if (dirtyToMark.size > 0) markNodesSyncDirty(deps.db, dirtyToMark);
+    if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
     console.log(
       JSON.stringify({
         event: "node_auto_resume",
@@ -713,12 +781,22 @@ export async function handleNodeUpdate(
 
     const after = desiredStates(deps.db, related);
     const dirtyBefore = loadDirtySyncNodes(deps.db);
+    const pausedMap = loadNodePauseMap(deps.db);
+    const pauseNow = Date.now();
+    const pausedSkipIds = new Set<number>(
+      related.filter((nid) => isNodePaused(pausedMap, nid, pauseNow)),
+    );
     const failedIds = new Set<number>();
-    const errs = await pushChanges(deps.messenger, before, after, undefined, failedIds);
+    const errs = await pushChanges(deps.messenger, before, after, undefined, failedIds, pausedSkipIds);
 
     const dirtyRelatedNodes: NodeRow[] = [];
     for (const nid of related) {
-      if (dirtyBefore.has(nid) && !failedIds.has(nid) && deps.messenger.nodeOnline(nid)) {
+      if (
+        !pausedSkipIds.has(nid) &&
+        dirtyBefore.has(nid) &&
+        !failedIds.has(nid) &&
+        deps.messenger.nodeOnline(nid)
+      ) {
         const rn = deps.db.getNode(nid);
         if (rn) dirtyRelatedNodes.push(rn);
       }
@@ -733,8 +811,11 @@ export async function handleNodeUpdate(
       }
     }
 
-    const okIds = related.filter((nid) => deps.messenger.nodeOnline(nid) && !failedIds.has(nid));
-    if (failedIds.size > 0) markNodesSyncDirty(deps.db, failedIds);
+    const dirtyToMark = new Set<number>([...failedIds, ...pausedSkipIds]);
+    const okIds = related.filter(
+      (nid) => !pausedSkipIds.has(nid) && deps.messenger.nodeOnline(nid) && !failedIds.has(nid),
+    );
+    if (dirtyToMark.size > 0) markNodesSyncDirty(deps.db, dirtyToMark);
     if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
 
     if (nextServerIp !== prevServerIp && deps.onNodeIpChanged) {

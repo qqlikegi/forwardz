@@ -302,7 +302,8 @@ func tunnelUpdate(c *Ctx) any {
 	// ---------- 实时下发 ----------
 	after := desiredStates(affected)
 	dirtyBefore := loadDirtySyncNodes()
-	errs, touched, failed := pushChangesTracked(before, after)
+	pausedSkip := pausedSkipSet(affected, loadNodePauseMap(), nowMs())
+	errs, touched, failed := pushChangesTracked(before, after, pausedSkip)
 	tunnelNodeIDs := make([]int64, 0, len(newChains))
 	for _, ct := range newChains {
 		tunnelNodeIDs = append(tunnelNodeIDs, ct.NodeID)
@@ -311,8 +312,8 @@ func tunnelUpdate(c *Ctx) any {
 	for _, f := range forwards {
 		tunnelForwardIDs[f.ID] = true
 	}
-	errs = append(errs, ensureTunnelSynced(id, tunnelNodeIDs, tunnelForwardIDs, after, touched, dirtyBefore, failed)...)
-	recordPushSyncStatus(affected, failed)
+	errs = append(errs, ensureTunnelSynced(id, tunnelNodeIDs, tunnelForwardIDs, after, touched, dirtyBefore, failed, pausedSkip)...)
+	recordPushSyncStatusWithSkip(affected, failed, pausedSkip)
 
 	inIDs := make([]int64, 0, len(inNodes))
 	inSet := make(map[int64]bool, len(inNodes))

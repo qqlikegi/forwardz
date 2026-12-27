@@ -602,9 +602,22 @@ export async function handleTunnelUpdate(
 
     const after = desiredStates(deps.db, affected);
     const dirtyBefore = loadDirtySyncNodes(deps.db);
+    const pausedMap = loadNodePauseMap(deps.db);
+    const pauseNow = Date.now();
+    // 跳过已暂停节点（避免已暂停/断网节点产生 10s×N 超时拖垮正常保存），并记脏等其恢复或重连时自动补齐
+    const pausedSkipIds = new Set<number>(
+      affected.filter((nid) => isNodePaused(pausedMap, nid, pauseNow)),
+    );
     const failedIds = new Set<number>();
     const touched = newPushTouched();
-    const errs = await pushChanges(deps.messenger, before, after, touched, failedIds);
+    const errs = await pushChanges(
+      deps.messenger,
+      before,
+      after,
+      touched,
+      failedIds,
+      pausedSkipIds,
+    );
     const tunnelNodeIds = Array.from(new Set(newChains.map((ct) => ct.nodeId)));
     const tunnelForwardIds = new Set(forwards.map((f) => f.id));
     errs.push(
@@ -617,10 +630,14 @@ export async function handleTunnelUpdate(
         touched,
         dirtyBefore,
         failedIds,
+        pausedSkipIds,
       )),
     );
-    const okIds = affected.filter((nid) => deps.messenger.nodeOnline(nid) && !failedIds.has(nid));
-    if (failedIds.size > 0) markNodesSyncDirty(deps.db, failedIds);
+    const dirtyToMark = new Set<number>([...failedIds, ...pausedSkipIds]);
+    const okIds = affected.filter(
+      (nid) => !pausedSkipIds.has(nid) && deps.messenger.nodeOnline(nid) && !failedIds.has(nid),
+    );
+    if (dirtyToMark.size > 0) markNodesSyncDirty(deps.db, dirtyToMark);
     if (okIds.length > 0) clearNodesSyncDirty(deps.db, okIds);
 
     const entryIdList = inNodes.map((c) => c.nodeId);
@@ -781,8 +798,9 @@ export async function tcpPing(
     toChainType: null,
     toInx: null,
   };
-  // 单次探测 2s × 4 次 = 8s < 10s WS 指令超时，确保防火墙静默丢包/IP 被墙时返回真实超时错误而非“等待响应超时”
-  const r = await messenger.sendMsg(node.id, { ip, port, count: 4, timeout: 2000 }, "TcpPing");
+  // 单次探测 1.5s × 3 次 ≈ 4.7s：兼容尚未升级的旧版串行 Agent（2 个目标总耗时仍 < 10s WS 超时），
+  // 避免单个被墙/静默丢包目标把同节点健康目标一起拖成“等待响应超时”
+  const r = await messenger.sendMsg(node.id, { ip, port, count: 3, timeout: 1500 }, "TcpPing");
   if (resultOk(r)) {
     if (r.data) {
       const success = r.data.success === true;
@@ -1053,7 +1071,7 @@ export async function quickTcpPing(
   }
   const r = await messenger.sendMsg(
     nodeId,
-    { ip, port, count: fastMode ? 1 : 3, timeout: fastMode ? 2000 : 3000 },
+    { ip, port, count: fastMode ? 1 : 3, timeout: 1500 },
     "TcpPing",
   );
   if (!resultOk(r) || !r.data) {

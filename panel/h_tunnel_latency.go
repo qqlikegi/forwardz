@@ -457,10 +457,9 @@ func quickTcpPing(nodeID int64, ip string, port int64, fastMode bool) quickPingR
 		return quickPingRes{ok: false, ms: -1, loss: 100}
 	}
 	count := 3
-	timeout := 3000
+	timeout := 1500
 	if fastMode {
 		count = 1
-		timeout = 2000
 	}
 	r := sendMsg(nodeID, map[string]any{"ip": ip, "port": port, "count": count, "timeout": timeout}, "TcpPing")
 	if !r.ok() || r.Data == nil {

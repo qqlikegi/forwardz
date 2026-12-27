@@ -198,13 +198,14 @@ func nodeUpdate(c *Ctx) any {
 		log.Printf("节点 %d 端口范围变更，重新分配隧道端口 %d 个、转发端口 %d 个", node.ID, len(chainMoves), len(portMoves))
 	}
 
-	// 修改后：把差异下发到相关的在线节点（若关联节点此前同步失败处于脏状态，顺手做全量拉齐）
+	// 修改后：把差异下发到相关的在线且未暂停节点（已暂停节点记脏待恢复/重连对账）
 	after := desiredStates(related)
 	dirtyBefore := loadDirtySyncNodes()
-	errs, _, failed := pushChangesTracked(before, after)
+	pausedSkip := pausedSkipSet(related, loadNodePauseMap(), nowMs())
+	errs, _, failed := pushChangesTracked(before, after, pausedSkip)
 	var dirtyTargets []*Node
 	for _, nid := range related {
-		if dirtyBefore[nid] && !failed[nid] && nodeOnline(nid) {
+		if !pausedSkip[nid] && dirtyBefore[nid] && !failed[nid] && nodeOnline(nid) {
 			if rn := getNode(nid); rn != nil {
 				dirtyTargets = append(dirtyTargets, rn)
 			}
@@ -218,7 +219,7 @@ func nodeUpdate(c *Ctx) any {
 			}
 		}
 	}
-	recordPushSyncStatus(related, failed)
+	recordPushSyncStatusWithSkip(related, failed, pausedSkip)
 	if nextServerIP != prevServerIP {
 		if _, dnsErrs := syncStrategyDNSOnNodeIPChange(node.ID, nextServerIP); len(dnsErrs) > 0 {
 			errs = append(errs, dnsErrs...)
