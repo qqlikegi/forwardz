@@ -133,36 +133,32 @@ func tunnelUpdate(c *Ctx) any {
 	}
 
 	// ---------- 端口规划（全部算好再写库，不够用直接报错，不做任何修改） ----------
-	oldHeld := map[int64]map[int64]bool{} // 本隧道原来在各节点上占用的转发链端口
+	// - 隧道通信端口（chainType=2/3）：TLS 族协议优先 443 并允许同协议出口复用，否则高可靠随机端口；
+	// - 入口转发端口（forward_port）：原样保持原有逻辑，绝不改动存量转发端口。
 	oldPort := map[int64]int64{}
+	oldProto := map[int64]string{}
 	for _, ct := range oldChains {
 		if ct.Port != nil && ct.ChainType != 1 {
-			if oldHeld[ct.NodeID] == nil {
-				oldHeld[ct.NodeID] = map[int64]bool{}
-			}
-			oldHeld[ct.NodeID][*ct.Port] = true
 			oldPort[ct.NodeID] = *ct.Port
+			oldProto[ct.NodeID] = strOr(ct.Protocol, "")
 		}
 	}
 	usedCache := map[int64]map[int64]bool{}
 	rangeCache := map[int64][]int64{}
 	inRange := map[int64]map[int64]bool{}
+	reserved443 := map[int64][]port443Reservation{}
 	prepare := func(nid int64) {
 		if usedCache[nid] != nil {
 			return
 		}
-		u := usedPorts(nid, 0)
-		for p := range oldHeld[nid] {
-			delete(u, p)
-		}
-		usedCache[nid] = u
+		usedCache[nid] = usedPortsExcludingTunnel(nid, id)
 		rangeCache[nid] = parsePorts(nodes[nid].Port)
 		inRange[nid] = map[int64]bool{}
 		for _, p := range rangeCache[nid] {
 			inRange[nid][p] = true
 		}
 	}
-	take := func(nid, prefer int64) (int64, bool) {
+	takeForwardPort := func(nid, prefer int64) (int64, bool) {
 		prepare(nid)
 		u := usedCache[nid]
 		if prefer > 0 && inRange[nid][prefer] && !u[prefer] {
@@ -181,14 +177,37 @@ func tunnelUpdate(c *Ctx) any {
 		if ct.ChainType == 1 {
 			continue
 		}
-		p, ok := take(ct.NodeID, oldPort[ct.NodeID])
+		prepare(ct.NodeID)
+		node := nodes[ct.NodeID]
+		u := usedCache[ct.NodeID]
+		parsed := rangeCache[ct.NodeID]
+		proto := strOr(ct.Protocol, "")
+		can443 := canUsePort443OnNode(ct.NodeID, ct.ChainType, proto, id, reserved443)
+		prevP := oldPort[ct.NodeID]
+		keepOld := shouldKeepExistingTunnelPort(prevP, oldProto[ct.NodeID], proto, node.Port, parsed, inRange[ct.NodeID], u, can443)
+
+		var p int64
+		var ok bool
+		if keepOld {
+			p, ok = prevP, true
+		} else {
+			p, ok = allocateTunnelChainPort(ct.NodeID, node.Port, parsed, ct.ChainType, proto, u, id, nil, reserved443)
+		}
 		if !ok {
-			return fail(fmt.Sprintf("节点 %s 端口已满，无可用端口", nodes[ct.NodeID].Name))
+			return fail(fmt.Sprintf("节点 %s 端口已满，无可用端口", node.Name))
 		}
 		ct.Port = &p
+		if p == 443 {
+			reserved443[ct.NodeID] = append(reserved443[ct.NodeID], port443Reservation{
+				chainType: ct.ChainType,
+				protocol:  normalizeProtocol(proto),
+			})
+		} else {
+			u[p] = true
+		}
 	}
 
-	// 已有转发：移除的入口节点删掉端口，新加的入口节点分配端口（优先沿用原端口）
+	// 已有转发：移除的入口节点删掉端口，新加的入口节点分配端口（优先沿用原端口，绝不改旧端口逻辑）
 	entrySet := map[int64]bool{}
 	for _, ct := range inNodes {
 		entrySet[ct.NodeID] = true
@@ -218,7 +237,7 @@ func tunnelUpdate(c *Ctx) any {
 			if have[ct.NodeID] {
 				continue
 			}
-			p, ok := take(ct.NodeID, prefer)
+			p, ok := takeForwardPort(ct.NodeID, prefer)
 			if !ok {
 				return fail(fmt.Sprintf("入口节点 %s 的空闲端口不够分配给隧道下已有的 %d 个转发", nodes[ct.NodeID].Name, len(forwards)))
 			}
@@ -286,8 +305,12 @@ func tunnelUpdate(c *Ctx) any {
 	exec("UPDATE tunnel SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 	exec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", id)
 	for _, ct := range newChains {
-		exec("INSERT INTO chain_tunnel (tunnel_id, chain_type, node_id, port, strategy, inx, protocol) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		ct.TunnelID = id
+		r, err := tx.Exec("INSERT INTO chain_tunnel (tunnel_id, chain_type, node_id, port, strategy, inx, protocol) VALUES (?, ?, ?, ?, ?, ?, ?)",
 			id, ct.ChainType, ct.NodeID, ct.Port, ct.Strategy, ct.Inx, ct.Protocol)
+		must(err)
+		cid, _ := r.LastInsertId()
+		ct.ID = &cid
 	}
 	for _, fpID := range dels {
 		exec("DELETE FROM forward_port WHERE id = ?", fpID)
@@ -303,6 +326,12 @@ func tunnelUpdate(c *Ctx) any {
 	after := desiredStates(affected)
 	dirtyBefore := loadDirtySyncNodes()
 	pausedSkip := pausedSkipSet(affected, loadNodePauseMap(), nowMs())
+	tlsSvcByNode := map[int64]string{}
+	for _, ct := range newChains {
+		if ct.ChainType != 1 {
+			tlsSvcByNode[ct.NodeID] = chainServiceName(ct)
+		}
+	}
 	errs, touched, failed := pushChangesTracked(before, after, pausedSkip)
 	tunnelNodeIDs := make([]int64, 0, len(newChains))
 	for _, ct := range newChains {
@@ -312,7 +341,67 @@ func tunnelUpdate(c *Ctx) any {
 	for _, f := range forwards {
 		tunnelForwardIDs[f.ID] = true
 	}
-	errs = append(errs, ensureTunnelSynced(id, tunnelNodeIDs, tunnelForwardIDs, after, touched, dirtyBefore, failed, pausedSkip)...)
+	errs = append(errs, ensureTunnelSynced(id, tunnelNodeIDs, tunnelForwardIDs, after, touched, dirtyBefore, failed, pausedSkip, tlsSvcByNode)...)
+
+	// 若出口/中转节点尝试绑定 443 时被系统外部进程（如 nginx/caddy）占用，自动无感降级到高可靠随机端口并重推
+	if len(errs) > 0 {
+		var conflictChains []*ChainTunnel
+		for _, ct := range newChains {
+			if ct.ChainType == 1 || ct.port() != 443 {
+				continue
+			}
+			svcName := chainServiceName(ct)
+			prefix := fmt.Sprintf("节点%d ", ct.NodeID)
+			for _, e := range errs {
+				if strings.HasPrefix(e, prefix) && strings.Contains(e, svcName) && isBindConflictError(e) {
+					conflictChains = append(conflictChains, ct)
+					break
+				}
+			}
+		}
+		if len(conflictChains) > 0 {
+			beforeFallback := after
+			conflictNodeSet := map[int64]bool{}
+			downgraded := false
+			for _, ct := range conflictChains {
+				node := nodes[ct.NodeID]
+				used := usedPortsExcludingTunnel(ct.NodeID, id)
+				if fb, ok := pickRandomReliablePort(parsePorts(node.Port), used, map[int64]bool{443: true}); ok && ct.ID != nil {
+					ct.Port = &fb
+					mustExec("UPDATE chain_tunnel SET port = ? WHERE id = ?", fb, *ct.ID)
+					tlsSvcByNode[ct.NodeID] = chainServiceName(ct)
+					conflictNodeSet[ct.NodeID] = true
+					downgraded = true
+				}
+			}
+			if downgraded {
+				var remaining []string
+				for _, e := range errs {
+					drop := false
+					for nid := range conflictNodeSet {
+						if strings.HasPrefix(e, fmt.Sprintf("节点%d ", nid)) && isBindConflictError(e) {
+							drop = true
+							break
+						}
+					}
+					if !drop {
+						remaining = append(remaining, e)
+					}
+				}
+				errs = remaining
+				for nid := range conflictNodeSet {
+					delete(failed, nid)
+				}
+				after = desiredStates(affected)
+				fbErrs, fbTouched, fbFailed := pushChangesTracked(beforeFallback, after, pausedSkip)
+				for nid := range fbFailed {
+					failed[nid] = true
+				}
+				errs = append(errs, fbErrs...)
+				errs = append(errs, ensureTunnelSynced(id, tunnelNodeIDs, tunnelForwardIDs, after, fbTouched, conflictNodeSet, failed, pausedSkip, tlsSvcByNode)...)
+			}
+		}
+	}
 	recordPushSyncStatusWithSkip(affected, failed, pausedSkip)
 
 	inIDs := make([]int64, 0, len(inNodes))

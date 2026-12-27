@@ -389,7 +389,7 @@ func limiterFP(raw map[string]any) string {
 
 // 面板管理的配置名称；不符合的（如 web_api）不会被删除
 var (
-	panelServiceRe = regexp.MustCompile(`^(\d+_\d+_\d+_(tcp|udp)|\d+_tls)$`)
+	panelServiceRe = regexp.MustCompile(`^(\d+_\d+_\d+_(tcp|udp)|\d+_tls|shared_443_[a-z0-9]+_tls)$`)
 	panelChainRe   = regexp.MustCompile(`^chains_\d+$`)
 	panelLimiterRe = regexp.MustCompile(`^(\d+|u_\d+(_t_\d+)?)$`)
 )
@@ -821,7 +821,7 @@ func pushChangesTracked(before, after map[int64]*nodeState, skipNodes map[int64]
 }
 
 // ensureTunnelSynced 隧道编辑后的零中断自愈校验（跨节点并发 + 批量 Pause/Resume + 跳过已暂停节点）
-func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bool, after map[int64]*nodeState, pushed *pushTouched, forceUpdateNodes map[int64]bool, failed map[int64]bool, skipNodes map[int64]bool) []string {
+func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bool, after map[int64]*nodeState, pushed *pushTouched, forceUpdateNodes map[int64]bool, failed map[int64]bool, skipNodes map[int64]bool, tlsSvcByNode map[int64]string) []string {
 	var errs []string
 	var mu sync.Mutex
 	seen := map[int64]bool{}
@@ -838,7 +838,7 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 	}
 	sort.Slice(onlineIDs, func(i, j int) bool { return onlineIDs[i] < onlineIDs[j] })
 
-	tlsName := fmt.Sprintf("%d_tls", tunnelID)
+	defaultTLSName := fmt.Sprintf("%d_tls", tunnelID)
 	chainName := fmt.Sprintf("chains_%d", tunnelID)
 
 	isTunnelForwardSvc := func(name string) bool {
@@ -902,6 +902,10 @@ func ensureTunnelSynced(tunnelID int64, nodeIDs []int64, forwardIDs map[int64]bo
 				if !r.ok() {
 					markFail(nodeID, fmt.Sprintf("节点%d 校验限速器 %s: %s", nodeID, limName, r.Msg))
 				}
+			}
+			tlsName := defaultTLSName
+			if tlsSvcByNode != nil && tlsSvcByNode[nodeID] != "" {
+				tlsName = tlsSvcByNode[nodeID]
 			}
 			if d, ok := want.services[tlsName]; ok && (touchedSvc == nil || !touchedSvc[tlsName]) {
 				if forceUpdate {

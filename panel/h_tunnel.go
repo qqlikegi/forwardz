@@ -32,8 +32,8 @@ func validRatio(n Num) {
 	}
 }
 
-// nodePortForChain 为转发链/出口节点分配一个未被占用的端口
-func nodePortForChain(nodeID int64, reserved map[int64]map[int64]bool) int64 {
+// nodePortForChain 为转发链/出口节点分配隧道通信端口：TLS 族协议优先 443（允许同协议出口复用），否则高可靠随机端口
+func nodePortForChain(nodeID, chainType int64, protocol string, reserved map[int64]map[int64]bool, reserved443 map[int64][]port443Reservation) int64 {
 	node := getNode(nodeID)
 	if node == nil {
 		throw("节点不存在")
@@ -42,13 +42,51 @@ func nodePortForChain(nodeID int64, reserved map[int64]map[int64]bool) int64 {
 	for p := range reserved[nodeID] {
 		used[p] = true
 	}
-	for _, p := range parsePorts(node.Port) {
-		if !used[p] {
-			return p
-		}
+	if p, ok := allocateTunnelChainPort(nodeID, node.Port, nil, chainType, protocol, used, 0, nil, reserved443); ok {
+		return p
 	}
 	throw("节点端口已满，无可用端口")
 	return 0
+}
+
+type createdChainSvc struct {
+	nodeID  int64
+	svcName string
+	created bool
+}
+
+func addChainServiceWithFallback(ct *ChainTunnel, nodes map[int64]*Node, retries int) (res *AgentResult, created bool, svcName string) {
+	node := nodes[ct.NodeID]
+	tried := map[int64]bool{}
+	maxAttempts := 1
+	if ct.port() == 443 {
+		maxAttempts = 4
+	}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		svcName = chainServiceName(ct)
+		raw := sendMsg(ct.NodeID, []any{chainServiceData(ct.NodeID, ct, nodes, retries)}, "AddService")
+		created = raw.ok()
+		r := okIf(raw, "exists")
+		if r.ok() {
+			return r, created, svcName
+		}
+		if ct.port() == 443 && isBindConflictError(r.Msg) {
+			tried[443] = true
+			used := usedPortsExcludingTunnel(ct.NodeID, ct.TunnelID)
+			fb, ok := pickRandomReliablePort(parsePorts(node.Port), used, tried)
+			if !ok {
+				return r, false, svcName
+			}
+			tried[fb] = true
+			ct.Port = &fb
+			if ct.ID != nil {
+				mustExec("UPDATE chain_tunnel SET port = ? WHERE id = ?", fb, *ct.ID)
+			}
+			continue
+		}
+		return r, false, svcName
+	}
+	return &AgentResult{Msg: "节点端口分配冲突，请检查可用端口范围"}, false, chainServiceName(ct)
 }
 
 // usedPorts 节点上已被隧道和转发占用的端口（excludeForwardID 对应转发的端口不计入）
@@ -121,12 +159,21 @@ func tunnelCreate(c *Ctx) any {
 		inNodes = append(inNodes, ct)
 	}
 	reserved := map[int64]map[int64]bool{}
+	reserved443 := map[int64][]port443Reservation{}
 	assignPort := func(ct *ChainTunnel) {
-		p := nodePortForChain(ct.NodeID, reserved)
-		if reserved[ct.NodeID] == nil {
-			reserved[ct.NodeID] = map[int64]bool{}
+		proto := strOr(ct.Protocol, "")
+		p := nodePortForChain(ct.NodeID, ct.ChainType, proto, reserved, reserved443)
+		if p == 443 {
+			reserved443[ct.NodeID] = append(reserved443[ct.NodeID], port443Reservation{
+				chainType: ct.ChainType,
+				protocol:  normalizeProtocol(proto),
+			})
+		} else {
+			if reserved[ct.NodeID] == nil {
+				reserved[ct.NodeID] = map[int64]bool{}
+			}
+			reserved[ct.NodeID][p] = true
 		}
-		reserved[ct.NodeID][p] = true
 		ct.Port = &p
 	}
 	if tunnelType == 2 {
@@ -216,7 +263,8 @@ func tunnelCreate(c *Ctx) any {
 	}
 	// 下发配置（下游优先：出口 -> 中间跳逆序 -> 入口），避免入口提前连向尚未开启监听的下游节点；
 	// 任何一步失败都整体回滚（删除已下发的 chain/service 和数据库记录）
-	var chainOK, serviceOK []int64
+	var chainOK []int64
+	var serviceOK []createdChainSvc
 	rollback := func(r *AgentResult) R {
 		rollbackCreateTunnel(tunnelID, chainOK, serviceOK)
 		return fail(r.Msg)
@@ -235,12 +283,13 @@ func tunnelCreate(c *Ctx) any {
 		}
 		return list
 	}
-	// 1. 出口节点：监听 Service（保持正常运行状态，暂停仅在上游转发链摘除）
+	// 1. 出口节点：监听 Service（若 443 被系统外部占用自动降级为高可靠随机端口）
 	for _, out := range outNodes {
-		if r := agentAddChainService(out.NodeID, out, nodes, 0); !r.ok() {
+		r, created, svcName := addChainServiceWithFallback(out, nodes, 0)
+		if !r.ok() {
 			return rollback(r)
 		}
-		serviceOK = append(serviceOK, out.NodeID)
+		serviceOK = append(serviceOK, createdChainSvc{nodeID: out.NodeID, svcName: svcName, created: created})
 	}
 	// 2. 中间跳（从靠近出口的一跳往前）：Chain 指向下一跳活跃节点 + 监听 Service
 	for i := len(hops) - 1; i >= 0; i-- {
@@ -255,10 +304,11 @@ func tunnelCreate(c *Ctx) any {
 				return rollback(r)
 			}
 			chainOK = append(chainOK, ct.NodeID)
-			if r := agentAddChainService(ct.NodeID, ct, nodes, retries); !r.ok() {
+			r, created, svcName := addChainServiceWithFallback(ct, nodes, retries)
+			if !r.ok() {
 				return rollback(r)
 			}
-			serviceOK = append(serviceOK, ct.NodeID)
+			serviceOK = append(serviceOK, createdChainSvc{nodeID: ct.NodeID, svcName: svcName, created: created})
 		}
 	}
 	// 3. 入口节点：Chain 指向第一跳活跃节点，没有中间跳时直接指向出口活跃节点
@@ -281,12 +331,14 @@ func tunnelCreate(c *Ctx) any {
 	return ok()
 }
 
-func rollbackCreateTunnel(tunnelID int64, chainNodes, serviceNodes []int64) {
+func rollbackCreateTunnel(tunnelID int64, chainNodes []int64, serviceNodes []createdChainSvc) {
 	for _, n := range chainNodes {
 		agentDeleteChains(n, fmt.Sprintf("chains_%d", tunnelID))
 	}
-	for _, n := range serviceNodes {
-		agentDeleteService(n, []string{fmt.Sprintf("%d_tls", tunnelID)})
+	for _, s := range serviceNodes {
+		if s.created && !hasOtherTunnelUsingService(s.nodeID, tunnelID, s.svcName) {
+			agentDeleteService(s.nodeID, []string{s.svcName})
+		}
 	}
 	mustExec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", tunnelID)
 	mustExec("DELETE FROM tunnel WHERE id = ?", tunnelID)
@@ -365,19 +417,24 @@ func deleteTunnelInternal(id int64) {
 	cleanupTunnelDNSPolicyOnDelete(id)
 	mustExec("DELETE FROM tunnel WHERE id = ?", id)
 	chainName := fmt.Sprintf("chains_%d", id)
-	svc := []string{fmt.Sprintf("%d_tls", id)}
-	for _, ct := range listChains("WHERE tunnel_id = ?", id) {
+	chains := listChains("WHERE tunnel_id = ?", id)
+	mustExec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", id)
+	for _, ct := range chains {
+		svcName := chainServiceName(ct)
 		switch ct.ChainType {
 		case 1:
 			agentDeleteChains(ct.NodeID, chainName)
 		case 2:
 			agentDeleteChains(ct.NodeID, chainName)
-			agentDeleteService(ct.NodeID, svc)
+			if !hasOtherTunnelUsingService(ct.NodeID, id, svcName) {
+				agentDeleteService(ct.NodeID, []string{svcName})
+			}
 		default:
-			agentDeleteService(ct.NodeID, svc)
+			if !hasOtherTunnelUsingService(ct.NodeID, id, svcName) {
+				agentDeleteService(ct.NodeID, []string{svcName})
+			}
 		}
 	}
-	mustExec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", id)
 }
 
 func tunnelForUser(c *Ctx) any {

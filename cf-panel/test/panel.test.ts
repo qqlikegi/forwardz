@@ -3480,4 +3480,245 @@ describe("ForwardZ CF Panel End-to-End", () => {
     expect(resumeCalls).toHaveLength(1);
     expect(resumeCalls[0].data.services).toHaveLength(10);
   });
+
+  it("uses 443 with same-protocol exit reuse, falls back to random reliable ports on conflict, and never touches entry forward ports", async () => {
+    const st = await apiPost<{ needSetup: boolean }>("/api/v1/setup/status");
+    const adminToken = st.data?.needSetup
+      ? (
+          await apiPost<{ token: string }>("/api/v1/setup/init", {
+            username: "dnsadmin",
+            password: "DnsPassword#2026",
+          })
+        ).data.token
+      : (
+          await apiPost<{ token: string }>("/api/v1/user/login", {
+            username: "dnsadmin",
+            password: "DnsPassword#2026",
+          })
+        ).data.token;
+
+    // 创建 1 个入口节点 + 2 个默认 1000-65535 的出口节点（其中 exitBusy443 模拟 443 被 nginx 占用）
+    expect(
+      (
+        await apiPost(
+          "/api/v1/node/create",
+          { name: "Port443In", serverIp: "10.90.0.1", port: "40000-40020" },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    expect(
+      (
+        await apiPost(
+          "/api/v1/node/create",
+          { name: "Port443OutFree", serverIp: "10.90.0.2", port: "1000-65535" },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+    expect(
+      (
+        await apiPost(
+          "/api/v1/node/create",
+          { name: "Port443OutBusy", serverIp: "10.90.0.3", port: "1000-65535" },
+          adminToken,
+        )
+      ).code,
+    ).toBe(0);
+
+    const nodes = (
+      await apiPost<Array<{ id: number; name: string }>>("/api/v1/node/list", {}, adminToken)
+    ).data;
+    const inNode = nodes.find((n) => n.name === "Port443In")!;
+    const outFree = nodes.find((n) => n.name === "Port443OutFree")!;
+    const outBusy = nodes.find((n) => n.name === "Port443OutBusy")!;
+    const secretOf = async (id: number) =>
+      /-s (\S+)/.exec((await apiPost<string>("/api/v1/node/install", { id }, adminToken)).data)![1];
+
+    const agIn = await connectFakeAgent(await secretOf(inNode.id));
+    const createdSvcsOnFree = new Set<string>();
+    const agFree = await connectFakeAgent(await secretOf(outFree.id), (cmd) => {
+      if (cmd.type === "AddService" && Array.isArray(cmd.data)) {
+        const name = String(cmd.data[0]?.name ?? "");
+        if (createdSvcsOnFree.has(name)) {
+          return { message: `service ${name} already exists` };
+        }
+        createdSvcsOnFree.add(name);
+      }
+      if (cmd.type === "DeleteService" && Array.isArray(cmd.data?.services)) {
+        for (const s of cmd.data.services) createdSvcsOnFree.delete(String(s));
+      }
+      return {};
+    });
+    const agBusy = await connectFakeAgent(await secretOf(outBusy.id), (cmd) => {
+      if ((cmd.type === "AddService" || cmd.type === "UpdateService") && Array.isArray(cmd.data)) {
+        const addr = String(cmd.data[0]?.addr ?? "");
+        if (addr.endsWith(":443")) {
+          return {
+            message: `create service ${cmd.data[0]?.name} failed: listen tcp ${addr}: bind: address already in use`,
+          };
+        }
+      }
+      return {};
+    });
+
+    try {
+      // 1. 新建 AnyTLS 隧道 1（同时指向空闲 443 的 outFree 与外部占用 443 的 outBusy）
+      expect(
+        (
+          await apiPost(
+            "/api/v1/tunnel/create",
+            {
+              name: "AnyTLS-443-A",
+              type: 2,
+              flow: 2,
+              trafficRatio: 1,
+              inNodeId: [{ nodeId: inNode.id, chainType: 1 }],
+              chainNodes: [],
+              outNodeId: [
+                { nodeId: outFree.id, chainType: 3, protocol: "anytls", strategy: "round" },
+                { nodeId: outBusy.id, chainType: 3, protocol: "anytls", strategy: "round" },
+              ],
+            },
+            adminToken,
+          )
+        ).code,
+      ).toBe(0);
+
+      // 创建一条转发规则，记录其入口端口，后续编辑隧道协议/出口时入口端口必须原封不动
+      let tunnels = (
+        await apiPost<
+          Array<{
+            id: number;
+            name: string;
+            outNodeId: Array<{ nodeId: number; port: number; protocol: string }>;
+          }>
+        >("/api/v1/tunnel/list", {}, adminToken)
+      ).data;
+      const tA = tunnels.find((t) => t.name === "AnyTLS-443-A")!;
+      const tAOutFree = tA.outNodeId.find((o) => o.nodeId === outFree.id)!;
+      const tAOutBusy = tA.outNodeId.find((o) => o.nodeId === outBusy.id)!;
+      expect(tAOutFree.port).toBe(443);
+      // outBusy 的 443 被模拟 nginx 占用 -> 自动无感降级到 10000–32767 高可靠随机端口（绝不是 1000）
+      expect(tAOutBusy.port).toBeGreaterThanOrEqual(10000);
+      expect(tAOutBusy.port).toBeLessThanOrEqual(32767);
+
+      // 入口添加转发规则，验证入口端口仍在入口自身范围内（40000），不受隧道 443 策略影响
+      expect(
+        (
+          await apiPost(
+            "/api/v1/forward/create",
+            { name: "入口保活转发", tunnelId: tA.id, remoteAddr: "1.1.1.1:443", strategy: "fifo" },
+            adminToken,
+          )
+        ).code,
+      ).toBe(0);
+      const fwdsBefore = (
+        await apiPost<Array<{ id: number; name: string; inPort: number }>>("/api/v1/forward/list", {}, adminToken)
+      ).data;
+      const origForward = fwdsBefore.find((f) => f.name === "入口保活转发")!;
+      expect(origForward.inPort).toBe(40000);
+
+      // 2. 新建第 2 条同协议 AnyTLS 隧道指向 outFree -> 自动复用 443 共享监听 shared_443_anytls_tls
+      expect(
+        (
+          await apiPost(
+            "/api/v1/tunnel/create",
+            {
+              name: "AnyTLS-443-B",
+              type: 2,
+              flow: 2,
+              trafficRatio: 1,
+              inNodeId: [{ nodeId: inNode.id, chainType: 1 }],
+              chainNodes: [],
+              outNodeId: [{ nodeId: outFree.id, chainType: 3, protocol: "anytls", strategy: "round" }],
+            },
+            adminToken,
+          )
+        ).code,
+      ).toBe(0);
+
+      // 3. 新建第 3 条不同协议（tls）隧道指向 outFree -> 443 已被 anytls 复用，自动随机分配 10000–32767 高可靠端口
+      expect(
+        (
+          await apiPost(
+            "/api/v1/tunnel/create",
+            {
+              name: "TLS-Fallback-C",
+              type: 2,
+              flow: 2,
+              trafficRatio: 1,
+              inNodeId: [{ nodeId: inNode.id, chainType: 1 }],
+              chainNodes: [],
+              outNodeId: [{ nodeId: outFree.id, chainType: 3, protocol: "tls", strategy: "round" }],
+            },
+            adminToken,
+          )
+        ).code,
+      ).toBe(0);
+
+      tunnels = (
+        await apiPost<
+          Array<{
+            id: number;
+            name: string;
+            outNodeId: Array<{ nodeId: number; port: number; protocol: string }>;
+          }>
+        >("/api/v1/tunnel/list", {}, adminToken)
+      ).data;
+      const tB = tunnels.find((t) => t.name === "AnyTLS-443-B")!;
+      const tC = tunnels.find((t) => t.name === "TLS-Fallback-C")!;
+      expect(tB.outNodeId[0].port).toBe(443);
+      expect(tC.outNodeId[0].port).toBeGreaterThanOrEqual(10000);
+      expect(tC.outNodeId[0].port).toBeLessThanOrEqual(32767);
+
+      // 4. 删除隧道 B 时，outFree 仍有隧道 A 在复用 shared_443_anytls_tls -> 绝不删除共享监听
+      const freeLenBeforeDelB = agFree.received.length;
+      expect((await apiPost("/api/v1/tunnel/delete", { id: tB.id }, adminToken)).code).toBe(0);
+      expect(
+        agFree.received
+          .slice(freeLenBeforeDelB)
+          .some((m) => m.type === "DeleteService" && m.data?.services?.includes("shared_443_anytls_tls")),
+      ).toBe(false);
+
+      // 5. 编辑隧道 A 切换到 MTLS 再切回 AnyTLS：已有入口转发端口 40000 必须原封不动，且 outBusy 仍能自动避开 443 冲突成功保存
+      const editRes = await apiPost(
+        "/api/v1/tunnel/update",
+        {
+          id: tA.id,
+          name: "AnyTLS-443-A",
+          type: 2,
+          flow: 2,
+          trafficRatio: 1,
+          inNodeId: [{ nodeId: inNode.id, chainType: 1 }],
+          chainNodes: [],
+          outNodeId: [
+            { nodeId: outFree.id, chainType: 3, protocol: "mtls", strategy: "round" },
+            { nodeId: outBusy.id, chainType: 3, protocol: "mtls", strategy: "round" },
+          ],
+        },
+        adminToken,
+      );
+      expect(editRes.code).toBe(0);
+
+      const fwdsAfter = (
+        await apiPost<Array<{ id: number; name: string; inPort: number }>>("/api/v1/forward/list", {}, adminToken)
+      ).data;
+      expect(fwdsAfter.find((f) => f.id === origForward.id)?.inPort).toBe(40000);
+
+      // 清理临时隧道
+      expect((await apiPost("/api/v1/tunnel/delete", { id: tA.id }, adminToken)).code).toBe(0);
+      expect((await apiPost("/api/v1/tunnel/delete", { id: tC.id }, adminToken)).code).toBe(0);
+      // 最后一条使用 443 的隧道删掉后，outFree 上的 shared_443_mtls_tls 应被正确清理
+      expect(
+        agFree.received.some(
+          (m) => m.type === "DeleteService" && m.data?.services?.includes("shared_443_mtls_tls"),
+        ),
+      ).toBe(true);
+    } finally {
+      agIn.close();
+      agFree.close();
+      agBusy.close();
+    }
+  });
 });

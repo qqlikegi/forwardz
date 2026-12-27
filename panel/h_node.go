@@ -263,6 +263,7 @@ func entryIPs(tunnelID int64) string {
 }
 
 // planPortMoves 端口范围修改后，为不在新范围内的隧道端口 / 转发端口挑选新端口
+// 仅改变隧道通信端口策略（优先 443 复用，否则高可靠随机）；入口转发端口完全保留原有顺序与稳定性
 func planPortMoves(nodeID int64, newRange string) (chainMoves, portMoves map[int64]int64) {
 	chainMoves, portMoves = map[int64]int64{}, map[int64]int64{}
 	allowed := map[int64]bool{}
@@ -270,44 +271,92 @@ func planPortMoves(nodeID int64, newRange string) (chainMoves, portMoves map[int
 	for _, p := range ports {
 		allowed[p] = true
 	}
+	eligible443 := isPort443Eligible(newRange, ports)
 	used := map[int64]bool{}
 	var needChain []*ChainTunnel
 	var needPort []*ForwardPort
+	var active443Chains []port443Reservation
+	forwardUses443 := false
+
+	for _, fp := range listForwardPorts("WHERE node_id = ? ORDER BY id", nodeID) {
+		if allowed[fp.Port] {
+			used[fp.Port] = true
+			if fp.Port == 443 {
+				forwardUses443 = true
+			}
+		} else {
+			needPort = append(needPort, fp)
+		}
+	}
 	for _, ct := range listChains("WHERE node_id = ? ORDER BY id", nodeID) {
 		if ct.Port == nil {
 			continue
 		}
-		if allowed[*ct.Port] {
+		keep443 := *ct.Port == 443 &&
+			ct.ChainType != 1 &&
+			isTLS443Protocol(strOr(ct.Protocol, "")) &&
+			eligible443 &&
+			!forwardUses443
+		if keep443 {
+			used[443] = true
+			active443Chains = append(active443Chains, port443Reservation{
+				chainType: ct.ChainType,
+				protocol:  normalizeProtocol(strOr(ct.Protocol, "")),
+			})
+		} else if allowed[*ct.Port] {
 			used[*ct.Port] = true
 		} else if ct.ChainType != 1 {
 			needChain = append(needChain, ct)
 		}
 	}
-	for _, fp := range listForwardPorts("WHERE node_id = ? ORDER BY id", nodeID) {
-		if allowed[fp.Port] {
-			used[fp.Port] = true
-		} else {
-			needPort = append(needPort, fp)
-		}
-	}
-	var free []int64
+
+	var freeForForwards []int64
 	for _, p := range ports {
 		if !used[p] {
-			free = append(free, p)
+			freeForForwards = append(freeForForwards, p)
 		}
 	}
-	if need := len(needChain) + len(needPort); need > len(free) {
-		throw(fmt.Sprintf("新端口范围不够用：需要重新分配 %d 个端口（隧道 %d 个、转发 %d 个），新范围内只有 %d 个空闲端口",
-			need, len(needChain), len(needPort), len(free)))
+	if len(needPort) > len(freeForForwards) {
+		throw(fmt.Sprintf("新端口范围不够用：需要重新分配 %d 个转发端口，新范围内只有 %d 个空闲端口",
+			len(needPort), len(freeForForwards)))
 	}
-	i := 0
+	for i, fp := range needPort {
+		p := freeForForwards[i]
+		portMoves[fp.ID] = p
+		used[p] = true
+		if p == 443 {
+			forwardUses443 = true
+		}
+	}
+
 	for _, ct := range needChain {
-		chainMoves[*ct.ID] = free[i]
-		i++
-	}
-	for _, fp := range needPort {
-		portMoves[fp.ID] = free[i]
-		i++
+		proto := normalizeProtocol(strOr(ct.Protocol, ""))
+		can443 := isTLS443Protocol(proto) && eligible443 && !forwardUses443
+		if can443 && len(active443Chains) > 0 {
+			if ct.ChainType != 3 {
+				can443 = false
+			} else {
+				for _, o := range active443Chains {
+					if o.chainType != 3 || o.protocol != proto {
+						can443 = false
+						break
+					}
+				}
+			}
+		}
+		if can443 {
+			chainMoves[*ct.ID] = 443
+			used[443] = true
+			active443Chains = append(active443Chains, port443Reservation{chainType: ct.ChainType, protocol: proto})
+			continue
+		}
+		p, ok := pickRandomReliablePort(ports, used, nil)
+		if !ok {
+			throw(fmt.Sprintf("新端口范围不够用：需要重新分配 %d 个隧道端口、%d 个转发端口，新范围内空闲端口不足",
+				len(needChain), len(needPort)))
+		}
+		chainMoves[*ct.ID] = p
+		used[p] = true
 	}
 	return
 }

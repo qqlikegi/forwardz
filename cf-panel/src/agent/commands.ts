@@ -1,5 +1,6 @@
 import { sha256Hex } from "../crypto";
 import type { ChainTunnelRow, ForwardRow, NodeRow, TunnelRow } from "../db/queries";
+import { chainServiceName, isSharedExit443 } from "../utils/tunnel-port";
 import { processServerAddress, speedToLimitRate, speedToMBps } from "../utils/validation";
 
 export interface AgentResult {
@@ -85,6 +86,17 @@ export function anytlsPassword(tunnelId: number, nodeSecret: string | null | und
   return sha256Hex(`forwardz-anytls:${tunnelId}:${nodeSecret ?? ""}`).slice(0, 32);
 }
 
+/** 结合是否共享出口 443 派生 AnyTLS 认证密钥：共享 443 出口按节点密钥派生，保证多隧道无冲突复用 */
+export function anytlsPasswordForChain(
+  ct: Pick<ChainTunnelRow, "tunnelId" | "chainType" | "port" | "protocol">,
+  nodeSecret: string | null | undefined,
+): string {
+  if (isSharedExit443(ct)) {
+    return sha256Hex(`forwardz-anytls:shared:443:${nodeSecret ?? ""}`).slice(0, 32);
+  }
+  return anytlsPassword(ct.tunnelId, nodeSecret);
+}
+
 /** 根据下一跳节点数量计算自动故障切换重试次数（单节点不重试，多节点最多重试 3 次） */
 export function chainRetries(nextCount: number): number {
   if (nextCount <= 1) return 0;
@@ -109,7 +121,7 @@ export function chainData(
       dialerMeta["mux.keepaliveTimeout"] = MUX_KEEPALIVE_TIMEOUT;
     }
     if (proto === "anytls") {
-      dialerMeta.password = anytlsPassword(ct.tunnelId, n.secret);
+      dialerMeta.password = anytlsPasswordForChain(ct, n.secret);
     }
     if (Object.keys(dialerMeta).length > 0) {
       dialer.metadata = dialerMeta;
@@ -173,13 +185,13 @@ export function chainServiceData(
     listenerMeta["mux.keepaliveTimeout"] = MUX_KEEPALIVE_TIMEOUT;
   }
   if (proto === "anytls") {
-    listenerMeta.password = anytlsPassword(ct.tunnelId, n.secret);
+    listenerMeta.password = anytlsPasswordForChain(ct, n.secret);
   }
   if (Object.keys(listenerMeta).length > 0) {
     listener.metadata = listenerMeta;
   }
   const svc: Record<string, unknown> = {
-    name: `${ct.tunnelId}_tls`,
+    name: chainServiceName(ct),
     addr: `${n.tcpListenAddr}:${ct.port ?? 0}`,
     listener,
   };

@@ -31,6 +31,12 @@ import { newFingerprint, simpleUUID } from "../crypto";
 import type { ChainTunnelRow, ForwardPortRow, NodeRow, PanelDB } from "../db/queries";
 import { FINGERPRINT_KEY, FINGERPRINT_RE } from "../db/schema";
 import {
+  isPort443Eligible,
+  isTls443Protocol,
+  normalizeProtocol,
+  pickRandomReliablePort,
+} from "../utils/tunnel-port";
+import {
   fail,
   notBlank,
   notNull,
@@ -652,40 +658,82 @@ function planPortMoves(
   const portMoves = new Map<number, number>();
   const ports = parsePorts(newRange);
   const allowed = new Set<number>(ports);
+  const eligible443 = isPort443Eligible(newRange, ports);
   const used = new Set<number>();
   const needChain: ChainTunnelRow[] = [];
   const needPort: ForwardPortRow[] = [];
+  const active443Chains: Array<{ chainType: number; protocol: string }> = [];
+  let forwardUses443 = false;
 
-  for (const ct of db.listChains("WHERE node_id = ? ORDER BY id", nodeId)) {
-    if (ct.port === null) continue;
-    if (allowed.has(ct.port)) {
-      used.add(ct.port);
-    } else if (ct.chainType !== 1) {
-      needChain.push(ct);
-    }
-  }
+  // 先扫描入口转发端口：在范围内的绝对不动，保持原有分配稳定性
   for (const fp of db.listForwardPorts("WHERE node_id = ? ORDER BY id", nodeId)) {
     if (allowed.has(fp.port)) {
       used.add(fp.port);
+      if (fp.port === 443) forwardUses443 = true;
     } else {
       needPort.push(fp);
     }
   }
 
-  const free = ports.filter((p) => !used.has(p));
-  const need = needChain.length + needPort.length;
-  if (need > free.length) {
+  for (const ct of db.listChains("WHERE node_id = ? ORDER BY id", nodeId)) {
+    if (ct.port === null) continue;
+    const keep443 =
+      ct.port === 443 &&
+      ct.chainType !== 1 &&
+      isTls443Protocol(ct.protocol) &&
+      eligible443 &&
+      !forwardUses443;
+    if (keep443) {
+      used.add(443);
+      active443Chains.push({ chainType: ct.chainType, protocol: normalizeProtocol(ct.protocol) });
+    } else if (allowed.has(ct.port)) {
+      used.add(ct.port);
+    } else if (ct.chainType !== 1) {
+      needChain.push(ct);
+    }
+  }
+
+  // 先处理需要迁移的入口转发端口（保留原有顺序分配策略，绝不改变入口规则逻辑）
+  const freeForForwards = ports.filter((p) => !used.has(p));
+  if (needPort.length > freeForForwards.length) {
     throwBiz(
-      `新端口范围不够用：需要重新分配 ${need} 个端口（隧道 ${needChain.length} 个、转发 ${needPort.length} 个），新范围内只有 ${free.length} 个空闲端口`,
+      `新端口范围不够用：需要重新分配 ${needPort.length} 个转发端口，新范围内只有 ${freeForForwards.length} 个空闲端口`,
     );
   }
-  let idx = 0;
+  for (let i = 0; i < needPort.length; i++) {
+    const p = freeForForwards[i];
+    portMoves.set(needPort[i].id, p);
+    used.add(p);
+    if (p === 443) forwardUses443 = true;
+  }
+
+  // 再处理需要迁移的隧道通信端口：TLS 加密协议优先 443（允许同协议出口复用），否则高可靠随机端口
   for (const ct of needChain) {
-    if (ct.id !== null) chainMoves.set(ct.id, free[idx++]);
+    if (ct.id === null) continue;
+    const proto = normalizeProtocol(ct.protocol);
+    const can443 =
+      isTls443Protocol(proto) &&
+      eligible443 &&
+      !forwardUses443 &&
+      (active443Chains.length === 0 ||
+        (ct.chainType === 3 &&
+          active443Chains.every((o) => o.chainType === 3 && o.protocol === proto)));
+    if (can443) {
+      chainMoves.set(ct.id, 443);
+      used.add(443);
+      active443Chains.push({ chainType: ct.chainType, protocol: proto });
+      continue;
+    }
+    const picked = pickRandomReliablePort(ports, used);
+    if (picked === null) {
+      throwBiz(
+        `新端口范围不够用：需要重新分配 ${needChain.length} 个隧道端口、${needPort.length} 个转发端口，新范围内空闲端口不足`,
+      );
+    }
+    chainMoves.set(ct.id, picked);
+    used.add(picked);
   }
-  for (const fp of needPort) {
-    portMoves.set(fp.id, free[idx++]);
-  }
+
   return { chainMoves, portMoves };
 }
 

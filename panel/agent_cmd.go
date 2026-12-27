@@ -71,6 +71,15 @@ func anytlsPassword(tunnelID int64, nodeSecret string) string {
 	return hex.EncodeToString(sum[:])[:32]
 }
 
+// anytlsPasswordForChain 结合是否共享出口 443 派生 AnyTLS 密钥，确保同协议多隧道复用 443 无冲突
+func anytlsPasswordForChain(ct *ChainTunnel, nodeSecret string) string {
+	if isSharedExit443(ct) {
+		sum := sha256.Sum256([]byte(fmt.Sprintf("forwardz-anytls:shared:443:%s", nodeSecret)))
+		return hex.EncodeToString(sum[:])[:32]
+	}
+	return anytlsPassword(ct.TunnelID, nodeSecret)
+}
+
 // chainRetries 根据下一跳节点数量计算自动故障切换重试次数（单节点不重试，多节点最多重试 3 次）
 func chainRetries(nextCount int) int {
 	if nextCount <= 1 {
@@ -98,7 +107,7 @@ func chainData(nodeID int64, next []*ChainTunnel, nodes map[int64]*Node) map[str
 			dialerMeta["mux.keepaliveTimeout"] = muxKeepaliveTimeout
 		}
 		if proto == "anytls" {
-			dialerMeta["password"] = anytlsPassword(ct.TunnelID, n.secret())
+			dialerMeta["password"] = anytlsPasswordForChain(ct, n.secret())
 		}
 		if len(dialerMeta) > 0 {
 			dialer["metadata"] = dialerMeta
@@ -150,13 +159,13 @@ func chainServiceData(nodeID int64, ct *ChainTunnel, nodes map[int64]*Node, retr
 		listenerMeta["mux.keepaliveTimeout"] = muxKeepaliveTimeout
 	}
 	if proto == "anytls" {
-		listenerMeta["password"] = anytlsPassword(ct.TunnelID, n.secret())
+		listenerMeta["password"] = anytlsPasswordForChain(ct, n.secret())
 	}
 	if len(listenerMeta) > 0 {
 		listener["metadata"] = listenerMeta
 	}
 	svc := map[string]any{
-		"name":     fmt.Sprintf("%d_tls", ct.TunnelID),
+		"name":     chainServiceName(ct),
 		"addr":     fmt.Sprintf("%s:%d", n.TCPListenAddr, ct.port()),
 		"listener": listener,
 	}

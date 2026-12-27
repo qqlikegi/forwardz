@@ -299,7 +299,7 @@ function limiterFP(m: Record<string, unknown>): string {
   return arr.map(strVal).join(",");
 }
 
-const PANEL_SERVICE_RE = /^(\d+_\d+_\d+_(tcp|udp)|\d+_tls)$/;
+const PANEL_SERVICE_RE = /^(\d+_\d+_\d+_(tcp|udp)|\d+_tls|shared_443_[a-z0-9]+_tls)$/;
 const PANEL_CHAIN_RE = /^chains_\d+$/;
 const PANEL_LIMITER_RE = /^(\d+|u_\d+(_t_\d+)?)$/;
 
@@ -700,6 +700,7 @@ export async function ensureTunnelSynced(
   forceUpdateNodeIds?: ReadonlySet<number>,
   failedNodeIds?: Set<number>,
   skipNodeIds?: ReadonlySet<number>,
+  tlsServiceNameByNode?: ReadonlyMap<number, string>,
 ): Promise<string[]> {
   const errs: string[] = [];
   const onlineIds = Array.from(new Set(nodeIds))
@@ -707,7 +708,7 @@ export async function ensureTunnelSynced(
     .filter((id) => !skipNodeIds?.has(id) && messenger.nodeOnline(id));
   if (onlineIds.length === 0) return errs;
 
-  const tlsName = `${tunnelId}_tls`;
+  const defaultTlsName = `${tunnelId}_tls`;
   const chainName = `chains_${tunnelId}`;
 
   const isTunnelForwardService = (name: string): boolean => {
@@ -746,6 +747,7 @@ export async function ensureTunnelSynced(
         }
       });
 
+      const tlsName = tlsServiceNameByNode?.get(id) ?? defaultTlsName;
       if (want.services.has(tlsName) && !touchedSvc?.has(tlsName)) {
         const d = want.services.get(tlsName)!;
         if (forceUpdate) {

@@ -1,10 +1,11 @@
 import {
   agentAddChains,
-  agentAddChainService,
   agentDeleteChains,
   agentDeleteService,
   type AgentMessenger,
   chainRetries,
+  chainServiceData,
+  okIf,
   resultOk,
 } from "../agent/commands";
 import { isNodePaused, loadNodePauseMap } from "../agent/node-pause";
@@ -45,6 +46,17 @@ import {
   purgeLatencyKey,
   recordLatencySamples,
 } from "./latency";
+import {
+  allocateTunnelChainPort,
+  canUsePort443OnNode,
+  chainServiceName,
+  isBindConflictError,
+  normalizeProtocol,
+  pickRandomReliablePort,
+  type Port443Reservation,
+  shouldKeepExistingTunnelPort,
+  usedPortsExcludingTunnel,
+} from "../utils/tunnel-port";
 import {
   fail,
   failCode,
@@ -99,7 +111,10 @@ function parseChainForm(raw: unknown, defaultType: number): ChainTunnelRow {
 function nodePortForChain(
   db: PanelDB,
   nodeId: number,
+  chainType: number,
+  protocol: string | null | undefined,
   reserved: Map<number, Set<number>>,
+  reserved443: Map<number, Port443Reservation[]>,
 ): number {
   const node = db.getNode(nodeId);
   if (!node) throwBiz("节点不存在");
@@ -108,10 +123,81 @@ function nodePortForChain(
   if (res) {
     for (const p of res) used.add(p);
   }
-  for (const p of parsePorts(node.port)) {
-    if (!used.has(p)) return p;
-  }
+  const picked = allocateTunnelChainPort({
+    db,
+    nodeId,
+    nodePortRange: node.port,
+    chainType,
+    protocol,
+    usedPorts: used,
+    reserved443,
+  });
+  if (picked !== null) return picked;
   throwBiz("节点端口已满，无可用端口");
+}
+
+async function addChainServiceWithFallback(
+  db: PanelDB,
+  messenger: AgentMessenger,
+  ct: ChainTunnelRow,
+  nodes: Map<number, NodeRow>,
+  retries = 0,
+): Promise<{ ok: boolean; msg: string; created: boolean; svcName: string }> {
+  const node = nodes.get(ct.nodeId)!;
+  const tried = new Set<number>();
+  const maxAttempts = ct.port === 443 ? 4 : 1;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const svcName = chainServiceName(ct);
+    const raw = await messenger.sendMsg(
+      ct.nodeId,
+      [chainServiceData(ct.nodeId, ct, nodes, retries)],
+      "AddService",
+    );
+    const created = resultOk(raw);
+    const r = okIf(raw, "exists");
+    if (resultOk(r)) {
+      return { ok: true, msg: "OK", created, svcName };
+    }
+
+    // 443 被出口机系统层进程（如 nginx/caddy）占用或无权限绑定时，自动无感降级到高可靠随机端口
+    if (ct.port === 443 && isBindConflictError(r.msg)) {
+      tried.add(443);
+      const used = usedPortsExcludingTunnel(db, ct.nodeId, ct.tunnelId);
+      const fallback = pickRandomReliablePort(parsePorts(node.port), used, tried);
+      if (fallback === null) {
+        return { ok: false, msg: r.msg, created: false, svcName };
+      }
+      tried.add(fallback);
+      ct.port = fallback;
+      if (ct.id !== null) {
+        db.sql.exec("UPDATE chain_tunnel SET port = ? WHERE id = ?", fallback, ct.id);
+      }
+      continue;
+    }
+
+    return { ok: false, msg: r.msg, created: false, svcName };
+  }
+  return {
+    ok: false,
+    msg: "节点端口分配冲突，请检查可用端口范围",
+    created: false,
+    svcName: chainServiceName(ct),
+  };
+}
+
+function hasOtherTunnelUsingService(
+  db: PanelDB,
+  nodeId: number,
+  excludeTunnelId: number,
+  svcName: string,
+): boolean {
+  for (const other of db.listChains("WHERE node_id = ? AND tunnel_id != ?", nodeId, excludeTunnelId)) {
+    if (other.chainType !== 1 && chainServiceName(other) === svcName) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function handleTunnelCreate(
@@ -166,14 +252,24 @@ export async function handleTunnelCreate(
     }
 
     const reserved = new Map<number, Set<number>>();
+    const reserved443 = new Map<number, Port443Reservation[]>();
     const assignPort = (ct: ChainTunnelRow) => {
-      const p = nodePortForChain(deps.db, ct.nodeId, reserved);
-      let s = reserved.get(ct.nodeId);
-      if (!s) {
-        s = new Set();
-        reserved.set(ct.nodeId, s);
+      const p = nodePortForChain(deps.db, ct.nodeId, ct.chainType, ct.protocol, reserved, reserved443);
+      if (p === 443) {
+        let list = reserved443.get(ct.nodeId);
+        if (!list) {
+          list = [];
+          reserved443.set(ct.nodeId, list);
+        }
+        list.push({ chainType: ct.chainType, protocol: normalizeProtocol(ct.protocol) });
+      } else {
+        let s = reserved.get(ct.nodeId);
+        if (!s) {
+          s = new Set();
+          reserved.set(ct.nodeId, s);
+        }
+        s.add(p);
       }
-      s.add(p);
       ct.port = p;
     };
 
@@ -268,21 +364,23 @@ export async function handleTunnelCreate(
     }
 
     const chainOK: number[] = [];
-    const serviceOK: number[] = [];
+    const serviceOK: Array<{ nodeId: number; svcName: string; created: boolean }> = [];
     const rollback = async (msg: string): Promise<R> => {
       for (const n of chainOK) {
         await agentDeleteChains(deps.messenger, n, `chains_${tunnelId}`);
       }
-      for (const n of serviceOK) {
-        await agentDeleteService(deps.messenger, n, [`${tunnelId}_tls`]);
+      for (const s of serviceOK) {
+        if (s.created && !hasOtherTunnelUsingService(deps.db, s.nodeId, tunnelId, s.svcName)) {
+          await agentDeleteService(deps.messenger, s.nodeId, [s.svcName]);
+        }
       }
       deps.db.sql.exec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", tunnelId);
       deps.db.sql.exec("DELETE FROM tunnel WHERE id = ?", tunnelId);
       return fail(msg);
     };
 
-    // 先在下游（出口 → 中间跳逆序）开好隧道监听端口，最后再向入口下发转发链；
-    // 若下游存在已暂停节点，上游链会自动排除该节点，但被暂停节点自身监听保持正常状态。
+    // 先在下游（出口 → 中间跳逆序）开好隧道监听端口（若 443 被系统外部占用自动无感降级到随机高可靠端口），
+    // 最后再向入口下发转发链；若下游存在已暂停节点，上游链会自动排除该节点，但被暂停节点自身监听保持正常状态。
     const pausedMap = loadNodePauseMap(deps.db);
     const pauseNow = Date.now();
     const activeNext = (list: ChainTunnelRow[]): ChainTunnelRow[] => {
@@ -291,9 +389,9 @@ export async function handleTunnelCreate(
     };
 
     for (const out of outNodes) {
-      const r = await agentAddChainService(deps.messenger, out.nodeId, out, nodes);
-      if (!resultOk(r)) return rollback(r.msg);
-      serviceOK.push(out.nodeId);
+      const r = await addChainServiceWithFallback(deps.db, deps.messenger, out, nodes, 0);
+      if (!r.ok) return rollback(r.msg);
+      serviceOK.push({ nodeId: out.nodeId, svcName: r.svcName, created: r.created });
     }
     for (let i = hops.length - 1; i >= 0; i--) {
       const rawNext = i + 1 < hops.length ? hops[i + 1] : outNodes;
@@ -303,9 +401,9 @@ export async function handleTunnelCreate(
         const r1 = await agentAddChains(deps.messenger, ct.nodeId, next, nodes);
         if (!resultOk(r1)) return rollback(r1.msg);
         chainOK.push(ct.nodeId);
-        const r2 = await agentAddChainService(deps.messenger, ct.nodeId, ct, nodes, retries);
-        if (!resultOk(r2)) return rollback(r2.msg);
-        serviceOK.push(ct.nodeId);
+        const r2 = await addChainServiceWithFallback(deps.db, deps.messenger, ct, nodes, retries);
+        if (!r2.ok) return rollback(r2.msg);
+        serviceOK.push({ nodeId: ct.nodeId, svcName: r2.svcName, created: r2.created });
       }
     }
     for (const inn of inNodes) {
@@ -449,9 +547,12 @@ export async function handleTunnelUpdate(
       nodes.set(n.id, n);
     }
 
-    // 端口规划
+    // 端口规划：
+    // - 隧道通信端口（chainType=2/3）：TLS 族协议默认 443 并支持同协议出口复用，否则从高可靠端口段随机分配；
+    // - 入口转发端口（forward_port）：完全保持原有逻辑，已有转发端口原封不动，绝不影响存量转发规则。
     const oldHeld = new Map<number, Set<number>>();
     const oldPort = new Map<number, number>();
+    const oldProto = new Map<number, string | null>();
     for (const ct of oldChains) {
       if (ct.port !== null && ct.chainType !== 1) {
         let s = oldHeld.get(ct.nodeId);
@@ -461,25 +562,23 @@ export async function handleTunnelUpdate(
         }
         s.add(ct.port);
         oldPort.set(ct.nodeId, ct.port);
+        oldProto.set(ct.nodeId, ct.protocol);
       }
     }
 
     const usedCache = new Map<number, Set<number>>();
     const rangeCache = new Map<number, number[]>();
     const inRange = new Map<number, Set<number>>();
+    const reserved443 = new Map<number, Port443Reservation[]>();
     const prepare = (nid: number) => {
       if (usedCache.has(nid)) return;
-      const u = deps.db.usedPorts(nid, 0);
-      const held = oldHeld.get(nid);
-      if (held) {
-        for (const p of held) u.delete(p);
-      }
+      const u = usedPortsExcludingTunnel(deps.db, nid, id);
       usedCache.set(nid, u);
       const r = parsePorts(nodes.get(nid)!.port);
       rangeCache.set(nid, r);
       inRange.set(nid, new Set(r));
     };
-    const take = (nid: number, prefer: number): number | null => {
+    const takeForwardPort = (nid: number, prefer: number): number | null => {
       prepare(nid);
       const u = usedCache.get(nid)!;
       if (prefer > 0 && inRange.get(nid)!.has(prefer) && !u.has(prefer)) {
@@ -497,9 +596,57 @@ export async function handleTunnelUpdate(
 
     for (const ct of newChains) {
       if (ct.chainType === 1) continue;
-      const p = take(ct.nodeId, oldPort.get(ct.nodeId) ?? 0);
-      if (p === null) return fail(`节点 ${nodes.get(ct.nodeId)!.name} 端口已满，无可用端口`);
+      prepare(ct.nodeId);
+      const node = nodes.get(ct.nodeId)!;
+      const u = usedCache.get(ct.nodeId)!;
+      const parsed = rangeCache.get(ct.nodeId)!;
+      const allowedSet = inRange.get(ct.nodeId)!;
+      const can443 = canUsePort443OnNode(
+        deps.db,
+        ct.nodeId,
+        ct.chainType,
+        ct.protocol,
+        id,
+        reserved443,
+      );
+      const prevP = oldPort.get(ct.nodeId) ?? 0;
+      const keepOld = shouldKeepExistingTunnelPort({
+        oldPort: prevP,
+        oldProtocol: oldProto.get(ct.nodeId) ?? null,
+        newProtocol: ct.protocol,
+        chainType: ct.chainType,
+        nodePortRange: node.port,
+        parsedPorts: parsed,
+        inRange: allowedSet,
+        usedWithoutSelf: u,
+        canUse443: can443,
+      });
+
+      const p = keepOld
+        ? prevP
+        : allocateTunnelChainPort({
+            db: deps.db,
+            nodeId: ct.nodeId,
+            nodePortRange: node.port,
+            parsedPorts: parsed,
+            chainType: ct.chainType,
+            protocol: ct.protocol,
+            usedPorts: u,
+            excludeTunnelId: id,
+            reserved443,
+          });
+      if (p === null) return fail(`节点 ${node.name} 端口已满，无可用端口`);
       ct.port = p;
+      if (p === 443) {
+        let list = reserved443.get(ct.nodeId);
+        if (!list) {
+          list = [];
+          reserved443.set(ct.nodeId, list);
+        }
+        list.push({ chainType: ct.chainType, protocol: normalizeProtocol(ct.protocol) });
+      } else {
+        u.add(p);
+      }
     }
 
     const entrySet = new Set(inNodes.map((ct) => ct.nodeId));
@@ -521,7 +668,7 @@ export async function handleTunnelUpdate(
       if (prefer === 0 && fps.length > 0) prefer = fps[0].port;
       for (const ct of inNodes) {
         if (have.has(ct.nodeId)) continue;
-        const p = take(ct.nodeId, prefer);
+        const p = takeForwardPort(ct.nodeId, prefer);
         if (p === null) {
           return fail(
             `入口节点 ${nodes.get(ct.nodeId)!.name} 的空闲端口不够分配给隧道下已有的 ${forwards.length} 个转发`,
@@ -577,6 +724,7 @@ export async function handleTunnelUpdate(
     deps.db.sql.exec(`UPDATE tunnel SET ${sets.join(", ")} WHERE id = ?`, ...args);
     deps.db.sql.exec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", id);
     for (const ct of newChains) {
+      ct.tunnelId = id;
       deps.db.sql.exec(
         "INSERT INTO chain_tunnel (tunnel_id, chain_type, node_id, port, strategy, inx, protocol) VALUES (?, ?, ?, ?, ?, ?, ?)",
         id,
@@ -587,6 +735,7 @@ export async function handleTunnelUpdate(
         ct.inx,
         ct.protocol,
       );
+      ct.id = deps.db.lastInsertId();
     }
     for (const fpId of dels) {
       deps.db.sql.exec("DELETE FROM forward_port WHERE id = ?", fpId);
@@ -600,7 +749,7 @@ export async function handleTunnelUpdate(
       );
     }
 
-    const after = desiredStates(deps.db, affected);
+    let after = desiredStates(deps.db, affected);
     const dirtyBefore = loadDirtySyncNodes(deps.db);
     const pausedMap = loadNodePauseMap(deps.db);
     const pauseNow = Date.now();
@@ -608,9 +757,13 @@ export async function handleTunnelUpdate(
     const pausedSkipIds = new Set<number>(
       affected.filter((nid) => isNodePaused(pausedMap, nid, pauseNow)),
     );
+    const tlsSvcByNode = new Map<number, string>();
+    for (const ct of newChains) {
+      if (ct.chainType !== 1) tlsSvcByNode.set(ct.nodeId, chainServiceName(ct));
+    }
     const failedIds = new Set<number>();
     const touched = newPushTouched();
-    const errs = await pushChanges(
+    let errs = await pushChanges(
       deps.messenger,
       before,
       after,
@@ -631,8 +784,71 @@ export async function handleTunnelUpdate(
         dirtyBefore,
         failedIds,
         pausedSkipIds,
+        tlsSvcByNode,
       )),
     );
+
+    // 若出口/中转节点尝试绑定 443 时被系统外部进程（如 nginx/caddy）占用，自动无感降级到高可靠随机端口并重推
+    if (errs.length > 0) {
+      const conflictChains = newChains.filter((ct) => {
+        if (ct.chainType === 1 || ct.port !== 443) return false;
+        const svcName = chainServiceName(ct);
+        const prefix = `节点${ct.nodeId} `;
+        return errs.some((e) => e.startsWith(prefix) && e.includes(svcName) && isBindConflictError(e));
+      });
+      if (conflictChains.length > 0) {
+        const beforeFallback = after;
+        let downgraded = false;
+        const conflictNodeSet = new Set<number>();
+        for (const ct of conflictChains) {
+          const node = nodes.get(ct.nodeId)!;
+          const used = usedPortsExcludingTunnel(deps.db, ct.nodeId, id);
+          const fallback = pickRandomReliablePort(parsePorts(node.port), used, new Set([443]));
+          if (fallback !== null && ct.id !== null) {
+            ct.port = fallback;
+            deps.db.sql.exec("UPDATE chain_tunnel SET port = ? WHERE id = ?", fallback, ct.id);
+            tlsSvcByNode.set(ct.nodeId, chainServiceName(ct));
+            conflictNodeSet.add(ct.nodeId);
+            downgraded = true;
+          }
+        }
+        if (downgraded) {
+          errs = errs.filter((e) => {
+            for (const nid of conflictNodeSet) {
+              if (e.startsWith(`节点${nid} `) && isBindConflictError(e)) return false;
+            }
+            return true;
+          });
+          for (const nid of conflictNodeSet) failedIds.delete(nid);
+          after = desiredStates(deps.db, affected);
+          const fbTouched = newPushTouched();
+          errs.push(
+            ...(await pushChanges(
+              deps.messenger,
+              beforeFallback,
+              after,
+              fbTouched,
+              failedIds,
+              pausedSkipIds,
+            )),
+          );
+          errs.push(
+            ...(await ensureTunnelSynced(
+              deps.messenger,
+              id,
+              tunnelNodeIds,
+              tunnelForwardIds,
+              after,
+              fbTouched,
+              conflictNodeSet,
+              failedIds,
+              pausedSkipIds,
+              tlsSvcByNode,
+            )),
+          );
+        }
+      }
+    }
     const dirtyToMark = new Set<number>([...failedIds, ...pausedSkipIds]);
     const okIds = affected.filter(
       (nid) => !pausedSkipIds.has(nid) && deps.messenger.nodeOnline(nid) && !failedIds.has(nid),
@@ -711,18 +927,23 @@ export async function deleteTunnelInternal(deps: TunnelRouteDeps, id: number): P
   deps.db.sql.exec("DELETE FROM tunnel WHERE id = ?", id);
 
   const chainName = `chains_${id}`;
-  const svc = [`${id}_tls`];
-  for (const ct of deps.db.listChains("WHERE tunnel_id = ?", id)) {
+  const chains = deps.db.listChains("WHERE tunnel_id = ?", id);
+  deps.db.sql.exec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", id);
+  for (const ct of chains) {
+    const svcName = chainServiceName(ct);
     if (ct.chainType === 1) {
       await agentDeleteChains(deps.messenger, ct.nodeId, chainName);
     } else if (ct.chainType === 2) {
       await agentDeleteChains(deps.messenger, ct.nodeId, chainName);
-      await agentDeleteService(deps.messenger, ct.nodeId, svc);
+      if (!hasOtherTunnelUsingService(deps.db, ct.nodeId, id, svcName)) {
+        await agentDeleteService(deps.messenger, ct.nodeId, [svcName]);
+      }
     } else {
-      await agentDeleteService(deps.messenger, ct.nodeId, svc);
+      if (!hasOtherTunnelUsingService(deps.db, ct.nodeId, id, svcName)) {
+        await agentDeleteService(deps.messenger, ct.nodeId, [svcName]);
+      }
     }
   }
-  deps.db.sql.exec("DELETE FROM chain_tunnel WHERE tunnel_id = ?", id);
 }
 
 export async function handleTunnelDelete(
